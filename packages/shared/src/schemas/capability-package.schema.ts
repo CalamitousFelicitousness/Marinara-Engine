@@ -1633,7 +1633,25 @@ const capabilityPackageManifestBaseSchema = z
 // 1.832: the host's `components` gain the shared Tabs (`pill` and `underline`) and SearchInput.
 //        Not a soft seam: an older Engine leaves it undefined, so a package that uses it
 //        declares it. No permission.
-export const supportedCapabilityApi = Object.freeze({ major: 1, minor: 832 } as const);
+// 1.833: `persistence.listGameStates(chatId)` reads the committed World State snapshot of each message's active
+//        swipe, in message order (`getGameState` still returns only the newest). Read-only, behind `chat-read`.
+//        Soft seam: an older Engine leaves it undefined, so a package feature-detects it and declares 1.833
+//        only when it cannot work without it.
+// 1.834: `runtime.sprites` lists a character's or persona's saved sprites, applies the artwork rule (selected
+//        sprite, a saved sprite that already shows the request, saved sprites as references, nothing) and reads
+//        one sprite's bytes. Read-only. Soft seam: an older Engine leaves it undefined, so a package
+//        feature-detects it and declares 1.834 only when it cannot work without it. No permission.
+// 1.835: `services.tts.ttsService.prepareAudio(text, options)` makes a line's clip into the shared audio cache
+//        without playing it, so a later speak or speakSequence with the same text, cacheKey, voice, speaker, tone
+//        and audioConnectionId starts at once. Soft seam: an older Engine leaves it undefined, so a package
+//        feature-detects it and declares 1.835 only when it cannot work without it. No permission.
+// 1.836: the host's `components` gain the shared Popover: a layer anchored to an element that flips, stays inside
+//        the window, and closes on Escape, an outside press and back, topmost layer first. Not a soft seam, as
+//        1.830. No permission.
+// 1.837: how a ruleset sheet shows a skill's or save's rank (`sheet.rankDisplay`: its check value, its tier's
+//        name, dots, Roman numerals or its number). Not a soft seam: an Engine that cannot read it refuses the
+//        whole ruleset file. No permission.
+export const supportedCapabilityApi = Object.freeze({ major: 1, minor: 837 } as const);
 
 const capabilityApiVersionSchema = z
   .object({

@@ -177,6 +177,19 @@ PID is dead is reclaimed automatically at next boot with a
 
 ## Known-failing specs: do not chase these
 
+**Regression suite measured 2026-11-30 after the upstream sync, app running:
+1995/2048 on a full run.** 37 timeouts passed at `--concurrency 2` except
+`game-assets-link-hardening`; of 16 failures, 8 passed alone. Besides the three
+in the table below and `server-signal-shutdown`, five new upstream lanes fail on
+this Windows machine, identically on a clean `upstream/staging` worktree
+(`55a7274a25`):
+
+- `chat/sillytavern-import-fidelity` (`presetsWithSettings` 2, expected 1, line 235)
+- `connections/builtin-embedding-model` (embedding `null`, line 143)
+- `decision/decision-media` (`\hub\valen` against `/hub/valen`, line 204)
+- `launcher/termux-client-build` (rolldown as x86_64 Android exits 1, line 355)
+- `professor-mari/sandbox-secrets` (a real `.git` still reports, line 667)
+
 **Regression suite measured 2026-11-18 after the upstream sync, app running:
 1887/1981 on a full run; 83 of the 94 were timeouts under load and pass at
 `--concurrency 2`.** Three fail on their own, each proved against clean

@@ -37,6 +37,16 @@ export const GLOBAL_GALLERY_FILE_RATE_LIMIT = {
   timeWindow: 60_000,
 } as const;
 
+/**
+ * Custom notification sound: the file is read on every notification ping (and a media element may ask for it in
+ * ranges), the status is read when Settings opens, and upload/remove are clicks. One bucket sized for several tabs
+ * pinging at once; a scripted loop meets a wall.
+ */
+export const NOTIFICATION_SOUND_RATE_LIMIT = {
+  max: 600,
+  timeWindow: 60_000,
+} as const satisfies MarinaraRouteRateLimit;
+
 /** Status pages poll about once a second during a download or start; sized for a few tabs or devices at once. */
 export const STATUS_POLL_RATE_LIMIT = {
   max: 600,
@@ -51,6 +61,12 @@ export const CONNECTION_TEST_RATE_LIMIT = {
 
 /** Quick answers call a model per request; a person asks a few per minute, never in a loop. */
 export const PROFESSOR_MARI_QUICK_RATE_LIMIT = {
+  max: 30,
+  timeWindow: 60_000,
+} as const satisfies MarinaraRouteRateLimit;
+
+/** Gallery and Mari image regeneration reads local files, runs sharp, and calls a paid image provider. */
+export const GALLERY_IMAGE_REGENERATE_RATE_LIMIT = {
   max: 30,
   timeWindow: 60_000,
 } as const satisfies MarinaraRouteRateLimit;
@@ -143,6 +159,18 @@ export const ADMIN_EXPUNGE_RATE_LIMIT = {
 
 export const ADMIN_RESTART_RATE_LIMIT = {
   max: 5,
+  timeWindow: 60_000,
+} as const satisfies MarinaraRouteRateLimit;
+
+/** Push notification settings: privileged reads and writes of the ntfy address, topic and switches. */
+export const PUSH_NOTIFICATION_SETTINGS_RATE_LIMIT = {
+  max: 30,
+  timeWindow: 60_000,
+} as const satisfies MarinaraRouteRateLimit;
+
+/** A test notification goes out to the ntfy server, so it gets a small allowance of its own. */
+export const PUSH_NOTIFICATION_TEST_RATE_LIMIT = {
+  max: 6,
   timeWindow: 60_000,
 } as const satisfies MarinaraRouteRateLimit;
 

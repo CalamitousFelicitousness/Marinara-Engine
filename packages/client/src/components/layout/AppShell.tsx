@@ -46,11 +46,11 @@ import { openGlobalSearch } from "../../lib/chat-insights";
 import { requestChatSummaryOpen } from "../../lib/chat-floating-ui-events";
 import { TrackerPanelWindow } from "../../features/tracker-panel/components/TrackerPanelWindow";
 import {
-  closeTrackerPanelWindow,
-  openTrackerPanelWindow,
-  TrackerPanelDetachedWindow,
-  type TrackerPanelWindowTarget,
-} from "../../features/tracker-panel/components/TrackerPanelDetachedWindow";
+  closeDetachedWindow,
+  openDetachedWindow,
+  DetachedWindow,
+  type DetachedWindowTarget,
+} from "../ui/DetachedWindow";
 import { TrackerWindowProvider } from "../../features/tracker-panel/components/TrackerWindowContext";
 import { usePersonaPortraitSaveCoordinator } from "../../features/tracker-panel/hooks/use-persona-portrait-save";
 import { motion, AnimatePresence } from "framer-motion";
@@ -70,6 +70,7 @@ import {
 import { useTranslation as useUiTranslation } from "react-i18next";
 import { TRACKER_PANEL_BUBBLE_ID, useFloatingWindowStore } from "../../stores/floating-window.store";
 import { closeTrackerPanel } from "../../lib/tracker-panel-surface";
+import { isModalOverlayOpen } from "../../lib/layer-stack";
 
 const ChatArea = preloadedLazy(() => import("../chat/ChatArea").then((module) => module.ChatArea));
 const CharacterEditor = preloadedLazy(() =>
@@ -118,7 +119,12 @@ const TRACKER_WINDOW_GAP_PX = 12;
 // Below the TopBar, whose height a sideways phone shortens (--mari-topbar-height in globals.css).
 const MOBILE_SHELL_PANEL_TOP_CLASS = "top-[calc(env(safe-area-inset-top)_+_var(--mari-topbar-height,3rem))]";
 // Phone sheets fill the width the shell has: a phone turned sideways keeps its camera insets clear.
-const MOBILE_SHELL_PANEL_X_CLASS = "left-(--mari-shell-inset-left) right-(--mari-shell-inset-right)";
+// Overlay sheets keep out of the camera side and of Prof. Mari's side dock (#9818: she docks from 1024px, where a wide
+// sidebar setting already switches the shell to this layout). AppShell sets --mari-dock-left/right while she is docked.
+const MOBILE_SHELL_INSET_LEFT = "calc(var(--mari-shell-inset-left) + var(--mari-dock-left, 0px))";
+const MOBILE_SHELL_INSET_RIGHT = "calc(var(--mari-shell-inset-right) + var(--mari-dock-right, 0px))";
+const MOBILE_SHELL_PANEL_X_CLASS =
+  "left-[calc(var(--mari-shell-inset-left)+var(--mari-dock-left,0px))] right-[calc(var(--mari-shell-inset-right)+var(--mari-dock-right,0px))]";
 const MOBILE_SHELL_PANEL_BOTTOM_PADDING_CLASS =
   "pb-[min(max(var(--mari-safe-area-inset-bottom,env(safe-area-inset-bottom)),0.5rem),3rem)]";
 const CENTER_COMPACT_WIDTH = 768;
@@ -291,7 +297,9 @@ export function AppShell({
       ) {
         return;
       }
-      if (useUIStore.getState().modal || useDialogStore.getState().dialog) return;
+      // Not over another layer: a dialog, a modal window or Search (Ctrl+K) keeps the keyboard.
+      const ui = useUIStore.getState();
+      if (ui.modal || ui.omnibarOpen || useDialogStore.getState().dialog || isModalOverlayOpen()) return;
 
       event.preventDefault();
       openGlobalSearch();
@@ -480,6 +488,7 @@ export function AppShell({
   const setSidebarWidth = useUIStore((s) => s.setSidebarWidth);
   const rightPanelOpen = useUIStore((s) => s.rightPanelOpen);
   const sidebarSide = useUIStore((s) => s.sidebarSide);
+  const mariFloatDock = useUIStore((s) => s.mariFloatDock);
   const sharedSidebarWidth = useUIStore(selectSharedSidebarWidth);
   const setRightPanelWidth = useUIStore((s) => s.setRightPanelWidth);
   const closeRightPanel = useUIStore((s) => s.closeRightPanel);
@@ -522,9 +531,9 @@ export function AppShell({
   }, [closeAgentDetail, openRightPanel]);
   const [sidebarDragWidth, setSidebarDragWidth] = useState<number | null>(null);
   const liveSidebarWidth = sidebarDragWidth ?? sharedSidebarWidth;
-  const [trackerPanelWindowTarget, setTrackerPanelWindowTarget] = useState<TrackerPanelWindowTarget | null>(null);
-  const trackerPanelWindowTargetRef = useRef<TrackerPanelWindowTarget | null>(null);
-  const trackerPanelDockingPopupRef = useRef<TrackerPanelWindowTarget["popup"] | null>(null);
+  const [trackerPanelWindowTarget, setDetachedWindowTarget] = useState<DetachedWindowTarget | null>(null);
+  const trackerPanelWindowTargetRef = useRef<DetachedWindowTarget | null>(null);
+  const trackerPanelDockingPopupRef = useRef<DetachedWindowTarget["popup"] | null>(null);
   const detachTrackerPanelPendingRef = useRef(false);
   const [trackerPanelHost, setTrackerPanelHost] = useState(createTrackerPanelHost);
   const trackerPanelWasDetachedRef = useRef(false);
@@ -618,11 +627,21 @@ export function AppShell({
   }, [rightPanelEverOpened]);
 
   const desktopReservedSidebarWidth = desktopSidebarOpen ? liveSidebarWidth : 0;
-  const desktopCenterWidth = Math.max(0, viewportWidth - desktopReservedSidebarWidth);
+  // #9818: Prof. Mari docked at a side is a third sidebar, outermost: the app makes room for her.
+  // Reserved in the overlay shell too: she can dock from 1024px, where a wide sidebar setting already switches the
+  // shell to its phone layout.
+  const mariDockLeft = mariFloatDock?.side === "left" ? mariFloatDock.width : 0;
+  const mariDockRight = mariFloatDock?.side === "right" ? mariFloatDock.width : 0;
+  /** Prof. Mari docked outside the sidebar on its side: the sidebar and its resize handle start after her. */
+  const mariDockSameSide = sidebarOnLeft ? mariDockLeft : mariDockRight;
+  const desktopCenterWidth = Math.max(0, viewportWidth - desktopReservedSidebarWidth - mariDockLeft - mariDockRight);
   const centerSqueezedByPanels =
-    !isMobile && desktopSidebarOpen && viewportWidth > 0 && desktopCenterWidth < CENTER_COMPACT_WIDTH;
-  const chatUiInsetLeft = sidebarOnLeft ? Math.round(desktopReservedSidebarWidth) : 0;
-  const chatUiInsetRight = sidebarOnLeft ? 0 : Math.round(desktopReservedSidebarWidth);
+    !isMobile &&
+    (desktopSidebarOpen || mariDockLeft + mariDockRight > 0) &&
+    viewportWidth > 0 &&
+    desktopCenterWidth < CENTER_COMPACT_WIDTH;
+  const chatUiInsetLeft = (sidebarOnLeft ? Math.round(desktopReservedSidebarWidth) : 0) + mariDockLeft;
+  const chatUiInsetRight = (sidebarOnLeft ? 0 : Math.round(desktopReservedSidebarWidth)) + mariDockRight;
 
   const chatUiInsetPublishedRef = useRef(false);
   useLayoutEffect(() => {
@@ -858,6 +877,7 @@ export function AppShell({
 
   const sidebarResize = usePanelResize({
     edge: sidebarOnLeft ? "left" : "right",
+    edgeOffset: mariDockSameSide,
     width: sharedSidebarWidth,
     min: SHARED_SIDEBAR_WIDTH_MIN,
     max: SHARED_SIDEBAR_WIDTH_MAX,
@@ -933,10 +953,10 @@ export function AppShell({
     const target = trackerPanelWindowTargetRef.current;
     if (target) {
       trackerPanelDockingPopupRef.current = target.popup;
-      closeTrackerPanelWindow(target);
+      closeDetachedWindow(target);
       trackerPanelWindowTargetRef.current = null;
     }
-    setTrackerPanelWindowTarget(null);
+    setDetachedWindowTarget(null);
   }, []);
 
   const detachTrackerPanel = useCallback(async () => {
@@ -945,7 +965,7 @@ export function AppShell({
     detachTrackerPanelPendingRef.current = true;
 
     try {
-      const target = await openTrackerPanelWindow({
+      const target = await openDetachedWindow({
         title: localizeUi("ui.layout.appshell.detachedTrackerPanelTitle"),
         width: trackerPanelWidth,
       });
@@ -954,7 +974,7 @@ export function AppShell({
         return;
       }
       trackerPanelWindowTargetRef.current = target;
-      setTrackerPanelWindowTarget(target);
+      setDetachedWindowTarget(target);
     } catch {
       toast.error(localizeUi("ui.layout.appshell.trackerPanelWindowFailed"));
     } finally {
@@ -962,14 +982,14 @@ export function AppShell({
     }
   }, [localizeUi, trackerPanelWidth]);
 
-  const handleTrackerPanelWindowClosed = useCallback((closedTarget: TrackerPanelWindowTarget) => {
+  const handleTrackerPanelWindowClosed = useCallback((closedTarget: DetachedWindowTarget) => {
     if (trackerPanelDockingPopupRef.current === closedTarget.popup) {
       trackerPanelDockingPopupRef.current = null;
       return;
     }
     if (trackerPanelWindowTargetRef.current?.popup !== closedTarget.popup) return;
     trackerPanelWindowTargetRef.current = null;
-    setTrackerPanelWindowTarget(null);
+    setDetachedWindowTarget(null);
     closeTrackerPanel();
   }, []);
 
@@ -1004,9 +1024,9 @@ export function AppShell({
   }, [activeChat?.mode, activeChatId, setTrackerPanelOpen, trackerPanelModeAvailable, trackerPanelOpen]);
   useEffect(() => {
     if (!trackerPanelWindowTarget || (trackerPanelActive && trackerPanelModeAvailable)) return;
-    closeTrackerPanelWindow(trackerPanelWindowTarget);
+    closeDetachedWindow(trackerPanelWindowTarget);
     trackerPanelWindowTargetRef.current = null;
-    setTrackerPanelWindowTarget(null);
+    setDetachedWindowTarget(null);
   }, [trackerPanelActive, trackerPanelModeAvailable, trackerPanelWindowTarget]);
   const trackerPanelPortal =
     trackerPanelActive &&
@@ -1046,6 +1066,11 @@ export function AppShell({
         "mari-app mari-app-background-paint fixed inset-0 flex overflow-hidden",
         showAmbientDecor && "retro-scanlines noise-bg geometric-grid",
       )}
+      style={
+        mariDockLeft || mariDockRight
+          ? ({ "--mari-dock-left": `${mariDockLeft}px`, "--mari-dock-right": `${mariDockRight}px` } as CSSProperties)
+          : undefined
+      }
     >
       {/* Y2K decorative stars */}
       {showAmbientDecor && (
@@ -1171,7 +1196,7 @@ export function AppShell({
       )}
 
       {trackerPanelWindowTarget && trackerPanelActive && trackerPanelModeAvailable && (
-        <TrackerPanelDetachedWindow
+        <DetachedWindow
           host={trackerPanelHost}
           target={trackerPanelWindowTarget}
           onClosed={handleTrackerPanelWindowClosed}
@@ -1253,8 +1278,7 @@ export function AppShell({
               )}
               style={
                 {
-                  "--mari-right-panel-width":
-                    "calc(100vw - var(--mari-shell-inset-left) - var(--mari-shell-inset-right))",
+                  "--mari-right-panel-width": `calc(100vw - ${MOBILE_SHELL_INSET_LEFT} - ${MOBILE_SHELL_INSET_RIGHT})`,
                 } as CSSProperties
               }
             >
@@ -1352,8 +1376,8 @@ export function AppShell({
           style={{
             ...sidebarResize.separatorProps.style,
             ...(sidebarOnLeft
-              ? { left: desktopSidebarOpen ? liveSidebarWidth : 0 }
-              : { right: desktopSidebarOpen ? Math.max(0, liveSidebarWidth - 4) : 0 }),
+              ? { left: mariDockSameSide + (desktopSidebarOpen ? liveSidebarWidth : 0) }
+              : { right: mariDockSameSide + (desktopSidebarOpen ? Math.max(0, liveSidebarWidth - 4) : 0) }),
           }}
         />
       )}
@@ -1390,6 +1414,14 @@ export function AppShell({
           <OnboardingTutorial />
         </Suspense>
       )}
+      {/* Room for Prof. Mari docked at a side (#9818); the omnibar draws her window over it. Outermost on its side,
+          so where she sits never depends on the sidebar. use-mari-float resizes it by hand during a drag. */}
+      <div
+        aria-hidden="true"
+        data-component="MariDockSpace"
+        className="mari-dock-space shrink-0"
+        style={{ width: mariDockLeft || mariDockRight, order: mariDockLeft ? -2 : 1 }}
+      />
       <GlobalOmnibar />
       <div data-component="MobileMusicWidgetLayer" className="contents">
         {isMobile && musicDjInstalled ? (

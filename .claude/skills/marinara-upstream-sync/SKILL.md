@@ -82,6 +82,16 @@ this Windows box, Node and git writes on F: intermittently fail with `UNKNOWN`;
 one left a stale `.git/index.lock`. Retry the write, and remove a lock only when
 its timestamp is minutes old and no writing git process runs.
 
+On 2026-11-30: 758 commits, v2.5.2 to v2.5.3, 133 overlapping files, 41 conflicts,
+merge through `55a7274a25`. Four read-only preview agents, one per area, were
+then resumed to resolve their own areas in the working tree, each owning a
+disjoint file list with no git writes or builds; the main session kept
+`en.json` and ran every check. Two new traps (see **Upstream moved a block
+within the same file** and **Upstream allowlists what it copies**). One retired
+name (`TTS_SOURCES`) surfaced only in `server-build` inside `pnpm check`,
+because client `tsc -b` does not cover the server: run `pnpm lint` straight
+after resolving as well.
+
 ## Merge, never rebase
 
 The remote layout assumes a merge. `staging` tracks `upstream/staging` for
@@ -358,6 +368,31 @@ function, and the fork's floor became dead code, restoring the low-memory
 failure the fork had fixed. Only the shared regression lane conflicted. When a
 fork commit and an upstream PR in the same window share a subject, read the
 merged source, not just the conflicts.
+
+### Upstream moved a block within the same file
+
+When upstream moves a block further down a file it also edits, the conflict
+shows the fork's version at the old spot against an empty upstream side, and
+upstream's moved copy merges cleanly at the new spot carrying upstream's logic.
+Taking upstream's empty side compiles and silently drops the fork's version;
+keeping the fork's side declares everything twice, which `tsc` catches.
+
+The 2026-11-30 case: #9602 moved ChatMessage's TTS block below
+`displayMacroContext` so Speak could read macro-resolved text. The clean copy
+read `useTTSConfig()` (the app-level record the fork does not speak from)
+instead of `useEffectiveTTSConfig()`. A one-sided conflict whose other side is
+empty is the signal: grep the merged file for the block's first declaration and
+port the fork's version to wherever it now lives. The same PR's gate in
+`ConversationMessage.tsx` read the wrong record with no conflict at all.
+
+### Upstream allowlists what it copies
+
+An upstream function that builds an output from a fixed field list drops every
+field the fork stores outside that list, and nothing fails. On 2026-11-30
+`allowlistCharacterRowsForContext` (`agent-tracker-context.ts`) cut the fork's
+nested tracker extras from every agent context block. Grep new upstream code in
+fork-extended areas for field-name arrays and `for (const field of ...)` copies,
+and ask what the fork keeps beside those fields.
 
 ### Upstream reuses a key or helper the fork deleted
 

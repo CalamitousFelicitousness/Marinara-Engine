@@ -150,7 +150,8 @@ assert.ok(
 const headerDestinationIds = [
   ...(mariHeaderChrome.match(/const headerDestinations = \[[\s\S]*?\] as const/u)?.[0] ?? "").matchAll(/id: "(\w+)"/gu),
 ].map((match) => match[1]);
-assert.deepEqual(headerDestinationIds, ["skills", "memories", "context", "chats"]);
+// Changes (her open changes, with Undo and Keep) sits before Chats, so Chats still closes the row.
+assert.deepEqual(headerDestinationIds, ["skills", "memories", "context", "approvals", "chats"]);
 
 // ── #5742: the chip row is reachable by mouse and shows its overflow ────────
 const chipsComponent = readSource("packages/client/src/components/chat/MariSuggestionChips.tsx");
@@ -199,8 +200,8 @@ assert.ok(browserHubFlat.includes('{mobileShell && mobileBookmarksOpen && active
 assert.doesNotMatch(browserHub, /BookmarksOnOtherTabs/u);
 assert.ok("home.browser.bookmarksCompact" in enJson);
 
-// Tabs that overflow fold into a three-dots menu instead of scrolling. Home is never folded, the open tab stays
-// in the row, and the trigger is a sibling of the tablist (which may only contain tabs).
+// Tabs that overflow fold into a three-dots menu instead of scrolling. Home has no tab (the top bar has it), the
+// open tab stays in the row, and the trigger is a sibling of the tablist (which may only contain tabs).
 const tabListStart = browserHubFlat.indexOf('data-component="HomeBrowserHub.TabList"');
 const tabMenuTrigger = browserHubFlat.indexOf('data-component="HomeBrowserHub.TabMenuTrigger"');
 assert.ok(tabListStart > 0 && tabMenuTrigger > tabListStart, "the folded-tab trigger follows the tablist");

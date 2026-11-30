@@ -5,6 +5,7 @@ import { randomUUID } from "crypto";
 import { logger, logDebugOverride } from "../../lib/logger.js";
 import {
   BUILT_IN_AGENTS,
+  findImageStyleProfile,
   DEFAULT_AGENT_TOOLS,
   getCustomAgentResultCapability,
   customAgentHasCapability,
@@ -79,6 +80,7 @@ import { utilitySidecarService } from "../../services/utility-sidecar/utility-si
 import { buildUtilitySidecarEntry } from "../../services/utility-sidecar/utility-sidecar.provider.js";
 import {
   DECISION_PROMPT_QUESTION_LIMIT_SETTINGS_KEY,
+  normalizeNameAliases,
   parseDecisionPromptQuestionLimit,
   readImageAppearanceOverride,
   UTILITY_SIDECAR_CONNECTION_ID,
@@ -118,6 +120,15 @@ import type {
   IllustratorPersonaReference,
 } from "../../services/image/illustrator-references.js";
 import { createCharacterGalleryStorage } from "../../services/storage/character-gallery.storage.js";
+import {
+  backgroundAgentGalleryOwners,
+  backgroundAgentHandleFor,
+  backgroundAgentStoredValues,
+  buildBackgroundAgentCandidates,
+  loadGalleryBackgroundAgentCandidates,
+  resolveBackgroundAgentChoice,
+  type BackgroundAgentCandidate,
+} from "../../services/generation/background-agent-candidates.js";
 import { createPersonaGalleryStorage } from "../../services/storage/persona-gallery.storage.js";
 import { createPromptsStorage } from "../../services/storage/prompts.storage.js";
 import { findLastUserMessageIdBefore } from "../../services/generation/message-history.js";
@@ -131,6 +142,7 @@ import {
   resolveConnectionImageQuality,
 } from "../../services/image/image-generation-defaults.js";
 import { injectMemoryRecallContext } from "../../services/generation/memory-recall-context.js";
+import { buildCommittedTrackerSections } from "../../services/generation/committed-tracker-context.js";
 import { buildDirectorSecretPlotAgent } from "../../services/generation/director-secret-plot-runtime.js";
 import {
   appendTrackerLorebookBatchContextKey,
@@ -153,6 +165,7 @@ import {
 } from "../../services/image/spatial-location-reference.js";
 import { persistGeneratedImageToEntityGalleries } from "../../services/image/generated-image-entity-gallery.js";
 import { resolveImageConnectionFallback } from "../../services/generation/media-connection-fallback.js";
+import { readLorebookReferenceImages } from "../../services/generation/lorebook-image-prompt.js";
 import type { GenerationFallbackNotifier } from "../../services/generation/fallback-notification.js";
 import { createReplyFallbackNotifier } from "./fallback-notification.js";
 import { mediaProviderLanesEnabled } from "../../services/image/image-generation-queue.js";
@@ -160,6 +173,7 @@ import { generateIllustratorImageVariants } from "../../services/image/illustrat
 import {
   WRITER_REFERENCE_MEMORY_KEY,
   collectWriterReferencePictures,
+  imageConnectionTakesEntryPictures,
   imageModelGetsReferencePictures,
   readWriterReferenceNames,
   writerVisionKey,
@@ -198,7 +212,7 @@ import {
   resolveLorebookGenerationTriggers,
   resolveLorebookTokenBudget,
 } from "../../services/generation/lorebook-generation-runtime.js";
-import type { Lorebook, LorebookEntry } from "@marinara-engine/shared";
+import { BACKGROUND_CHOICE_NOTE_KEY, type Lorebook, type LorebookEntry } from "@marinara-engine/shared";
 import type { GameStateForScanning } from "../../services/lorebook/keyword-scanner.js";
 import { filterRelevantLorebooks } from "../../services/lorebook/index.js";
 import { storedContentForTextlessScanEntries } from "../../services/lorebook/lorebook-scan-compaction.js";
@@ -280,6 +294,7 @@ import {
   validateSpriteExpressionEntries,
 } from "./expression-agent-utils.js";
 import {
+  buildIllustratorPromptSources,
   suppressesReferencePromptLine,
   mergeIllustratorNegativePrompt,
   illustratorPromptTemplateOwnsComposition,
@@ -327,7 +342,11 @@ import {
   resolveEffectiveAgentSettings,
 } from "../../services/generation/agent-resolution.js";
 import { resolveAgentGenerationTools } from "../../services/generation/tool-resolution-runtime.js";
-import { generateTrackerPortrait, trackerPortraitStyleProfileId } from "../../services/image/tracker-portrait.js";
+import {
+  generateTrackerPortrait,
+  trackerPortraitRewriteOption,
+  trackerPortraitStyleProfileId,
+} from "../../services/image/tracker-portrait.js";
 import type { GameNpc } from "@marinara-engine/shared";
 import {
   applyAgentResultEffect,
@@ -621,29 +640,6 @@ function getGameImageStylePrompt(chat: any, chatMeta: Record<string, unknown>): 
   if (((chat as any).mode ?? "conversation") !== "game") return "";
   const setupConfig = parseSettingsRecord(chatMeta.gameSetupConfig);
   return resolveGameSetupArtStylePrompt(setupConfig);
-}
-
-function buildIllustratorImagePrompt(args: {
-  gameArtStylePrompt: string;
-  style: string;
-  imagePrompt: string;
-  imagePositivePrompt: string;
-}): string {
-  const imagePrompt = args.imagePrompt.trim();
-  const imagePromptLower = imagePrompt.toLowerCase();
-  const prefixParts: string[] = [];
-  const seen = new Set<string>();
-
-  for (const part of [args.gameArtStylePrompt, args.style]) {
-    const trimmed = part.trim();
-    const key = trimmed.toLowerCase();
-    if (!trimmed || seen.has(key) || imagePromptLower.includes(key)) continue;
-    seen.add(key);
-    prefixParts.push(trimmed);
-  }
-
-  const fullPrompt = [...prefixParts, imagePrompt].join(", ");
-  return args.imagePositivePrompt ? `${fullPrompt}, ${args.imagePositivePrompt}` : fullPrompt;
 }
 
 async function resolveManualIllustratorStyleInstruction(args: {
@@ -1135,6 +1131,7 @@ async function buildRetryAgentContext(args: {
     charInfo.push({
       id: cid,
       name: (charData.name as string | undefined) ?? "Unknown",
+      nameAliases: normalizeNameAliases(extensions.nameAliases),
       world: cardPromptText(extensions.world) || undefined,
       description: cardPromptText(charData.description),
       personality: cardPromptText(charData.personality) || undefined,
@@ -1564,12 +1561,18 @@ async function buildRetryAgentContext(args: {
     agentContext.memory._writableLorebooks = [...writableLorebooks.values()];
   }
 
+  // The saved tracker state this context reads, located as the turn sees it, and the message it
+  // belongs to (undefined: the latest).
+  let trackerStateRow: Parameters<typeof buildCommittedTrackerSections>[0]["latestGameState"] = null;
+  let trackerStateMessageId: string | undefined;
   if (historicalGameStateAnchor) {
     const snap = await gameStateStore.getByChatAndMessage(
       chatId,
       historicalGameStateAnchor.messageId,
       historicalGameStateAnchor.swipeIndex,
     );
+    trackerStateRow = projectGameSnapshotLocation(snap, retryOwnerSpatialProjection);
+    trackerStateMessageId = historicalGameStateAnchor.messageId;
     if (snap) {
       const parsedGameState = parseGameStateRow(snap as Record<string, unknown>);
       agentContext.gameState =
@@ -1583,12 +1586,31 @@ async function buildRetryAgentContext(args: {
       preferLatestVisible: true,
       visibleAnchor,
     });
+    trackerStateRow = projectGameSnapshotLocation(latestGS, retryOwnerSpatialProjection);
+    trackerStateMessageId = typeof lastAssistant?.id === "string" ? lastAssistant.id : undefined;
     if (latestGS) {
       const parsedGameState = parseGameStateRow(latestGS as Record<string, unknown>);
       agentContext.gameState =
         projectGameSnapshotLocation(parsedGameState, retryOwnerSpatialProjection) ?? parsedGameState;
     }
   }
+  // `{{agent::TYPE}}` in retried templates reads the trackers' state saved on that same message (#9658).
+  const activeTrackerTypes = resolveActiveRetryAgentTypes(chatMode, chatMeta);
+  const readsTrackerState = !!historicalGameStateAnchor || useLatestGameStateFallback;
+  const agentsStore = createAgentsStorage(db);
+  const beholderConfig =
+    readsTrackerState && chatMode === "roleplay" && activeTrackerTypes.has("beholder")
+      ? await agentsStore.getByType("beholder")
+      : null;
+  agentContext.trackerMacroData = buildCommittedTrackerSections({
+    chatEnableAgents: isChatAgentsEnabled(chatMeta),
+    activeAgentIds: activeTrackerTypes,
+    latestGameState: trackerStateRow,
+    beholderState: beholderConfig
+      ? await agentsStore.getPreviousOutput(beholderConfig.id, chatId, trackerStateMessageId)
+      : null,
+    wrapFormat,
+  });
 
   // CYOA re-rolls: inject the previous choices so the agent generates a fresh,
   // meaningfully different set instead of repeating the last batch. Mirrors
@@ -1681,8 +1703,14 @@ async function buildRetryAgentContext(args: {
     }
   }
 
-  // If the background agent is being retried, load available backgrounds into context
-  if (resolvedAgentTypes.has("background")) {
+  // If the background agent (or a custom agent allowed to change backgrounds) is being retried, load the
+  // available backgrounds into context: a background answer is only applied when it is on this list.
+  if (
+    resolvedAgentTypes.has("background") ||
+    resolvedAgents.some(
+      (agent) => !isBuiltInAgentType(agent.type) && customAgentHasCapability(agent.settings, "change_backgrounds"),
+    )
+  ) {
     try {
       const { readdirSync, readFileSync, existsSync } = await import("fs");
       const { join, extname } = await import("path");
@@ -1721,8 +1749,39 @@ async function buildRetryAgentContext(args: {
             source: "game_asset" as const,
           })),
       );
-      agentContext.memory._availableBackgrounds = availableBackgrounds;
-      agentContext.memory._currentBackground = currentBackground;
+      // Same list as on generation: gallery backgrounds by their places, no unreadable unlabelled files.
+      const galleryCandidates =
+        (chat as { mode?: unknown }).mode === "roleplay"
+          ? await loadGalleryBackgroundAgentCandidates({
+              // The whole chat roster (an inactive character's room is still a place the story can go),
+              // plus the user's identity: a character-backed one by its character gallery.
+              ...backgroundAgentGalleryOwners({
+                roster: [
+                  ...(await resolveCharacterNameMap(allCharacterIds, (id) => chars.getById(id, chatId)).catch(
+                    () => new Map<string, string>(),
+                  )),
+                ].map(([id, name]) => ({ id, name })),
+                active: agentContext.characters.map((character) => ({ id: character.id, name: character.name })),
+                identity: personaContext.identitySource
+                  ? {
+                      source: personaContext.identitySource,
+                      id: personaContext.identityId,
+                      name: personaContext.personaName,
+                    }
+                  : null,
+              }),
+              characterGallery: createCharacterGalleryStorage(db),
+              personaGallery: createPersonaGalleryStorage(db),
+            }).catch(() => [])
+          : [];
+      const { candidates, leftOut } = buildBackgroundAgentCandidates({
+        library: availableBackgrounds,
+        gallery: galleryCandidates,
+        chatMetadata: chatMeta,
+      });
+      agentContext.memory._availableBackgrounds = candidates;
+      agentContext.memory._unlabelledBackgroundsLeftOut = leftOut.length;
+      agentContext.memory._currentBackground = backgroundAgentHandleFor(currentBackground, candidates);
     } catch (err) {
       logger.warn(err, "[retry-agents] Failed to load available backgrounds for retry");
     }
@@ -1734,7 +1793,8 @@ async function buildRetryAgentContext(args: {
       illustratorBackgroundGenerationEnabled((chat as { mode?: unknown }).mode, chatMeta))
   ) {
     agentContext.memory._illustratorBackgroundGenerationEnabled = true;
-    agentContext.memory._currentBackground = currentBackground;
+    // Raw value for the Illustrator; _currentBackground stays the Background agent's handle.
+    agentContext.memory._illustratorCurrentBackground = currentBackground;
   }
 
   if (resolvedAgentTypes.has("illustrator") && forceIllustratorImageGeneration) {
@@ -3390,6 +3450,8 @@ async function applyRetryResultEffects(args: {
     return updated;
   };
 
+  const characterTrackerSettings =
+    resolvedAgents.find((entry) => entry.resolved.type === "character-tracker")?.resolved.settings ?? null;
   const retryTrackerEffects: TrackerEffectTarget = {
     db: app.db,
     canEditTrackers: (trackerResult) => customAgentCanApplyRetryResult(trackerResult, resolvedAgents, "edit_trackers"),
@@ -3399,9 +3461,9 @@ async function applyRetryResultEffects(args: {
       cards: agentContext.characters,
       history: (agentContext.characterTrackerHistory ?? []) as unknown as Array<Record<string, unknown>>,
       gameNpcs: Array.isArray(chatMeta.gameNpcs) ? (chatMeta.gameNpcs as GameNpc[]) : [],
-      settings: resolvedAgents.find((entry) => entry.resolved.type === "character-tracker")?.resolved.settings ?? null,
+      settings: characterTrackerSettings,
       loadBaseline: loadRetryTargetGameStateSnapshot,
-      save: (presentCharacters) => updateRetryTargetGameStateSnapshot({ presentCharacters }),
+      save: (presentCharacters, movedKeys) => updateRetryTargetGameStateSnapshot({ presentCharacters, ...movedKeys }),
       // The portraits finish after this route has answered and its signal has fired, so these skip the abort checks.
       loadForBackgroundSave: () =>
         retryMessageId
@@ -3419,6 +3481,7 @@ async function applyRetryResultEffects(args: {
           styleProfileId: trackerPortraitStyleProfileId(chatMeta),
           character,
           includeOutfit,
+          rewritePrompt: trackerPortraitRewriteOption(characterTrackerSettings, chatMeta, chat.connectionId),
           debugMode,
           onFallback,
         }),
@@ -3871,26 +3934,34 @@ async function applyRetryResultEffects(args: {
               imgConnFull.imagePromptInstructions,
             ];
             // A style that was only the copied Style text is dropped; the prompt keeps the subject.
-            const writerStyle = removeCopiedPromptGuidance(style, writerGuidance, { allowEmpty: true });
-            let fullPrompt = buildIllustratorImagePrompt({
+            const promptMode = findImageStyleProfile(
+              imageSettings.styleProfiles,
+              styleProfileId || imageDefaults?.styleProfileId,
+            ).promptMode;
+            const writerStyle = removeCopiedPromptGuidance(style, writerGuidance, { allowEmpty: true, promptMode });
+            const writerSources = buildIllustratorPromptSources({
               gameArtStylePrompt,
-              style: writerStyle,
-              imagePrompt: removeCopiedPromptGuidance(imagePrompt, writerGuidance),
+              generatedStyle: writerStyle,
+              imagePrompt: removeCopiedPromptGuidance(imagePrompt, writerGuidance, { promptMode }),
               imagePositivePrompt,
+              promptMode,
             });
+            let fullPrompt = writerSources.prompt;
             const requestedNegativePrompt = [negativePrompt, savedNegativePrompt].filter(Boolean).join(", ");
 
             // Collect optional character visual context. Prefer avatar portraits
             // for references, then fall back to full-body sprites.
             const subjectOnly = illustratorPromptReviewOverride?.subjectOnly === true;
-            const useAvatarRefs =
-              !subjectOnly &&
-              (usesChatIllustratorSettings && typeof chatMeta.illustratorUseAvatarReferences === "boolean"
+            const avatarReferencesOn =
+              usesChatIllustratorSettings && typeof chatMeta.illustratorUseAvatarReferences === "boolean"
                 ? chatMeta.illustratorUseAvatarReferences
-                : imagePromptAgent?.resolved.settings?.useAvatarReferences === true) &&
-              // The image model gets none for "Prompt writer", or for "Automatic" when it cannot take them.
+                : imagePromptAgent?.resolved.settings?.useAvatarReferences === true;
+            // The image model gets none for "Prompt writer", or for "Automatic" when it cannot take them.
+            const imageModelGetsReferences =
+              !subjectOnly &&
               (!usesChatIllustratorSettings ||
                 imageModelGetsReferencePictures(chatMeta, imagePromptAgent?.resolved.settings, imgConnFull));
+            const useAvatarRefs = imageModelGetsReferences && avatarReferencesOn;
             const includeCharacterAppearance =
               !subjectOnly &&
               (usesChatIllustratorSettings && typeof chatMeta.illustratorIncludeCharacterAppearance === "boolean"
@@ -3993,6 +4064,37 @@ async function applyRetryResultEffects(args: {
               fullPrompt += `\n\n${SPATIAL_LOCATION_REFERENCE_PROMPT_LINE}`;
               logger.debug("[retry-agents] Illustrator sending the current Maps location reference image first");
             }
+            // Activated entries' pictures fill what the cap leaves, when the connection takes them (#9698). The
+            // stored scan does not record which Outlets were used, so Outlet pictures stay out of a retry.
+            // "Reference pictures go to" shows, and holds them back, only with avatar references on.
+            const lorebookReferences =
+              !subjectOnly &&
+              (!avatarReferencesOn || imageModelGetsReferences) &&
+              imageConnectionTakesEntryPictures(imgConnFull)
+                ? await readLorebookReferenceImages(
+                    (
+                      await Promise.all(
+                        (agentContext.activatedLorebookEntries ?? []).map((entry) =>
+                          lorebooksStore.getEntry(entry.id).catch(() => null),
+                        ),
+                      )
+                    ).flatMap((row) => {
+                      const entry = row as unknown as LorebookEntry | null;
+                      return entry?.images?.length ? [{ ...entry, images: entry.images }] : [];
+                    }),
+                    6 - mergedReferenceImages.length,
+                  )
+                : null;
+            assertRetryActive();
+            if (lorebookReferences?.referenceLine) {
+              referenceImages = [...mergedReferenceImages, ...lorebookReferences.images];
+              if (!suppressReferencePromptLine) fullPrompt += `\n\n${lorebookReferences.referenceLine}`;
+              logger.debug(
+                "[retry-agents] Illustrator sending %d lorebook reference(s) for: %s",
+                lorebookReferences.images.length,
+                lorebookReferences.labels.join("; "),
+              );
+            }
 
             const compiledPrompt = compileImagePrompt({
               kind: "illustration",
@@ -4001,15 +4103,17 @@ async function applyRetryResultEffects(args: {
               styleProfiles: imageSettings.styleProfiles,
               styleProfileId,
               imageDefaults,
-              generatedStyle: writerStyle,
+              generatedStyle: writerSources.generatedStyle,
               omitProfileStyleText:
                 illData._styleProfileInstructionApplied === true ||
                 typeof agentContext.memory._illustratorImageStyleInstruction === "string",
               omitProfileSubjectTags: illustratorPromptTemplateOwnsComposition(
                 imagePromptAgent?.resolved.promptTemplate ?? "",
+                promptMode,
               ),
             });
             const finalNegativePrompt = mergeIllustratorNegativePrompt(
+              compiledPrompt.profile.promptMode,
               compiledPrompt.prompt,
               compiledPrompt.negativePrompt,
               requestedNegativePrompt,
@@ -4028,12 +4132,16 @@ async function applyRetryResultEffects(args: {
                   styleProfiles: imageSettings.styleProfiles,
                   styleProfileId,
                   imageDefaults: imageFallback.imageDefaults,
-                  generatedStyle: writerStyle,
+                  generatedStyle: writerSources.generatedStyle,
                   omitProfileStyleText:
                     illData._styleProfileInstructionApplied === true ||
                     typeof agentContext.memory._illustratorImageStyleInstruction === "string",
                   omitProfileSubjectTags: illustratorPromptTemplateOwnsComposition(
                     imagePromptAgent?.resolved.promptTemplate ?? "",
+                    findImageStyleProfile(
+                      imageSettings.styleProfiles,
+                      styleProfileId || imageFallback.imageDefaults?.styleProfileId,
+                    ).promptMode,
                   ),
                 })
               : null;
@@ -4042,6 +4150,7 @@ async function applyRetryResultEffects(args: {
                 ? resolveIllustratorPromptSubmission({
                     generatedPrompt: fallbackCompiledPrompt.prompt,
                     generatedNegativePrompt: mergeIllustratorNegativePrompt(
+                      fallbackCompiledPrompt.profile.promptMode,
                       fallbackCompiledPrompt.prompt,
                       fallbackCompiledPrompt.negativePrompt,
                       requestedNegativePrompt,
@@ -4189,12 +4298,14 @@ async function applyRetryResultEffects(args: {
                 height: imgHeight,
                 generation: buildChatImageGenerationRecord({
                   prompt: promptSubmission.prompt,
-                  connectionId: imgConnFull.id,
+                  connectionId: imageResult.effectiveConnection?.connectionId ?? imgConnFull.id,
                   negativePrompt: promptSubmission.negativePrompt,
                   characterPrompts: illustratorCharacterPrompts,
                   referenceCharacterIds: useAvatarRefs ? referenceResolution.characterIds : [],
                   referencePersonaId: useAvatarRefs ? referenceResolution.personaId : null,
                   locationImageId: spatialLocationReferenceImage ? retryOwnerSpatialProjection?.referenceImageId : null,
+                  lorebookImagePaths: lorebookReferences?.paths,
+                  seed: imageResult.seed,
                 }),
               });
               assertRetryActive();
@@ -4202,6 +4313,7 @@ async function applyRetryResultEffects(args: {
                 enabled: imageSettings.autoSaveToGalleries,
                 sourceFilePath: filePath,
                 sourceChatImageId: galleryEntry?.id,
+                generation: galleryEntry?.generation,
                 characterIds: referenceResolution.characterIds,
                 personaIds: referenceResolution.personaId ? [referenceResolution.personaId] : [],
                 characterGallery: createCharacterGalleryStorage(app.db),
@@ -4537,7 +4649,9 @@ async function applyRetryResultEffects(args: {
         chatMetadata: freshMeta,
         currentBackground:
           backgroundBeforeGeneration ??
-          (typeof agentContext.memory._currentBackground === "string" ? agentContext.memory._currentBackground : null),
+          (typeof agentContext.memory._illustratorCurrentBackground === "string"
+            ? agentContext.memory._illustratorCurrentBackground
+            : null),
         illustratorAgent: illustratorEntry.resolved,
         assistantResponse: agentContext.mainResponse ?? "",
         decisionReason: backgroundDecisionReason,
@@ -5370,9 +5484,11 @@ export async function registerRetryAgentsRoute(
         const retryImageAppearanceOverrides: Record<string, string> = {};
         // Fetch concurrently: this runs inside the request path and each lookup
         // touches storage, so a sequential await per character adds up on a large
-        // cast. A miss or failure is a no-op (no override).
+        // cast. A miss or failure is a no-op (no override). Read chat-scoped, so a
+        // chat's Appearance alternative brings its own image tags (#9605), as on the
+        // first run (character-prompt-context.ts).
         const retryCharRows = await Promise.all(
-          agentContext.characters.map((character) => chars.getById(character.id).catch(() => null)),
+          agentContext.characters.map((character) => chars.getById(character.id, chatId).catch(() => null)),
         );
         agentContext.characters.forEach((character, index) => {
           const charRow = retryCharRows[index];
@@ -5411,7 +5527,7 @@ export async function registerRetryAgentsRoute(
           !retryImageAppearanceOverrides[retryIdentityIdForOverride] &&
           agentContext.memory._userIdentitySource === "character"
         ) {
-          const identityRow = await chars.getById(retryIdentityIdForOverride).catch(() => null);
+          const identityRow = await chars.getById(retryIdentityIdForOverride, chatId).catch(() => null);
           const identityData = identityRow ? (parseSettingsRecord(identityRow.data) as Record<string, unknown>) : {};
           const identityOverride = readImageAppearanceOverride(
             identityData.extensions && typeof identityData.extensions === "object"
@@ -5802,6 +5918,51 @@ export async function registerRetryAgentsRoute(
             // No sprite catalog loaded — drop expressions entirely so unvalidated data is never forwarded
             spriteData.expressions = [];
           }
+        }
+      }
+
+      // The Background agent answers with a handle: send what the chat stores (file name or gallery URL), or nothing.
+      for (const result of results) {
+        if (!result.success || result.type !== "background_change") continue;
+        // A custom agent without the background permission never changes the background.
+        if (!customAgentCanEmitRetryResult(result, resolvedAgents)) continue;
+        if (!result.data || typeof result.data !== "object") continue;
+        const bgData = result.data as { chosen?: unknown; reason?: unknown };
+        const candidates = agentContext.memory._availableBackgrounds as BackgroundAgentCandidate[] | undefined;
+        if (typeof bgData.chosen !== "string") continue;
+        if (!candidates) {
+          // No list to check the answer against: keep the current background.
+          logger.warn(
+            '[retry-agents] Background choice "%s" dropped: the background list could not be loaded',
+            bgData.chosen,
+          );
+          bgData.chosen = null;
+          continue;
+        }
+        const handle = bgData.chosen;
+        bgData.chosen = backgroundAgentStoredValues(candidates).has(handle)
+          ? handle
+          : resolveBackgroundAgentChoice(handle, candidates);
+        if (!bgData.chosen) {
+          logger.warn('[retry-agents] Background agent chose "%s", which is not listed; ignored', handle);
+          continue;
+        }
+        // Stop or disconnect: no more background writes for this retry.
+        if (abortController.signal.aborted) return;
+        const reason =
+          typeof bgData.reason === "string" ? bgData.reason.replace(/\s+/gu, " ").trim().slice(0, 200) : "";
+        try {
+          await chats.patchMetadata(chatId, {
+            background: bgData.chosen,
+            [BACKGROUND_CHOICE_NOTE_KEY]: {
+              background: bgData.chosen,
+              by: "background-agent",
+              reason,
+              at: new Date().toISOString(),
+            },
+          });
+        } catch {
+          /* the client still shows and saves the pick */
         }
       }
 

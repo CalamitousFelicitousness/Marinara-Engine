@@ -1,10 +1,14 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { openJobsPage } from "./connections-panel.js";
 import { seedUIState } from "./ui-state-fixture.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 
-test("Add models for ElevenLabs opens the audio editor instead of a blank modal", async ({ page, request }, info) => {
+test("Add models for an old ElevenLabs row opens the Voice job picker instead of a blank modal", async ({
+  page,
+  request,
+}, info) => {
   const response = await request.post("/api/connections", {
     data: {
       name: "ElevenLabs voice regression",
@@ -22,26 +26,36 @@ test("Add models for ElevenLabs opens the audio editor instead of a blank modal"
   try {
     await seedUIState(page, { hasCompletedOnboarding: true, sidebarOpen: false, rightPanelOpen: false });
     await page.addInitScript((value) => localStorage.setItem("marinara:whats-new:seen-version", value), version);
+    await page.route("**/api/connections/*/models*", (route) =>
+      route.fulfill({
+        json: {
+          models: [
+            { id: "eleven_multilingual_v2", name: "Eleven Multilingual v2" },
+            { id: "eleven_v3", name: "Eleven v3" },
+          ],
+        },
+      }),
+    );
     await page.goto("/");
     await page.evaluate(async (accountId) => {
       const { openAddModels } = await import("/src/lib/add-connection.ts" as string);
       openAddModels({ accountId });
     }, row.accountId);
+    // #16: an old Voice row has no models to add; the Voice job's picker opens, not the Model window.
+    const picker = page.getByRole("dialog", { name: "Model for Voice" });
+    await expect(picker).toBeVisible();
+    // The picker browses the account's TTS catalog (ids like eleven_v3), not only its saved row.
+    await expect(picker.locator('[data-switcher-entry="eleven_v3"]').filter({ visible: true })).toBeVisible();
     await expect(page.locator("[data-add-connection-step]")).toHaveCount(0);
-    await expect(page.getByText("Default voice", { exact: true }).first()).toBeVisible();
-    await expect
-      .poll(() =>
-        page.evaluate(async () => {
-          const { useUIStore } = await import("/src/stores/ui.store.ts" as string);
-          return useUIStore.getState().connectionDetailId;
-        }),
-      )
-      .toBe(row.id);
-    // A speech Model picks its model beside its source, so the generic picker stays out.
-    await expect(page.locator("[data-connection-model-picker]")).toHaveCount(0);
+    expect(
+      await page.evaluate(async () => {
+        const { useUIStore } = await import("/src/stores/ui.store.ts" as string);
+        return useUIStore.getState().connectionDetailId;
+      }),
+    ).toBeNull();
     for (const width of [390, 768, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.screenshot({ path: info.outputPath(`elevenlabs-editor-${width}.png`) });
+      await page.screenshot({ path: info.outputPath(`elevenlabs-voice-picker-${width}.png`) });
     }
     expect(errors).toEqual([]);
   } finally {
@@ -49,6 +63,7 @@ test("Add models for ElevenLabs opens the audio editor instead of a blank modal"
     await request.delete(`/api/connection-accounts/${row.accountId}`);
   }
 });
+
 
 test("A voice job with Text to Speech off offers Turn on", async ({ page, request }) => {
   const response = await request.post("/api/connections", {
@@ -77,10 +92,8 @@ test("A voice job with Text to Speech off offers Turn on", async ({ page, reques
     });
     await page.addInitScript((value) => localStorage.setItem("marinara:whats-new:seen-version", value), version);
     await page.goto("/");
-    const voice = page
-      .locator("[data-connections-panel]")
-      .filter({ visible: true })
-      .locator('[data-defaults-role="voice"]');
+    // Speech switched off with a voice connection set is a problem: Voice is a row on the Jobs page with its fix.
+    const voice = (await openJobsPage(page)).locator('[data-defaults-role="voice"]');
     await voice.getByRole("button", { name: "Turn on", exact: true }).click();
     await expect.poll(async () => (await (await request.get("/api/tts/config")).json()).enabled).toBe(true);
   } finally {

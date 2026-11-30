@@ -22,8 +22,16 @@ type SpeakableMessage = Pick<Message, "id" | "chatId" | "role" | "characterId" |
 /**
  * The Speak button of a message: the same voices, connection and cache keys as autoplay (ChatArea), so a message that
  * autoplayed replays from cache. `enabled` is false while text to speech is off, and the button stays hidden.
+ * `spokenContent` is the message text with its macros resolved as the message shows them ({{user}} → the name);
+ * without it the stored text is read.
  */
-export function useMessageSpeech(message: SpeakableMessage, characterMap?: CharacterMap, personaInfo?: PersonaInfo) {
+export function useMessageSpeech(
+  message: SpeakableMessage,
+  characterMap?: CharacterMap,
+  personaInfo?: PersonaInfo,
+  spokenContent?: string,
+) {
+  const text = spokenContent ?? message.content;
   const { data: effectiveTts } = useEffectiveTTSConfig();
   const ttsConfig = effectiveTts?.config;
   const audioConnectionId = effectiveTts?.resolvedConnectionId ?? null;
@@ -47,7 +55,7 @@ export function useMessageSpeech(message: SpeakableMessage, characterMap?: Chara
           : undefined;
     const fallbackId = ownUserMessage ? (mappedUserPersona ? persona?.id : undefined) : message.characterId;
     const built = buildTTSVoiceRequests(
-      message.content,
+      text,
       ttsConfig,
       fallbackSpeaker,
       fallbackId,
@@ -64,10 +72,10 @@ export function useMessageSpeech(message: SpeakableMessage, characterMap?: Chara
     characterMap,
     enabled,
     message.characterId,
-    message.content,
     message.id,
     message.role,
     persona,
+    text,
     ttsConfig,
   ]);
 

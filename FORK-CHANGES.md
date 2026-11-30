@@ -1633,6 +1633,48 @@ and `packages/client/src/localization/locales/en.json`.
 
 Covered by `scripts/regressions/chat/chat-branch-preview.regression.ts`.
 
+### Sync with upstream, 2026-11-30
+
+758 upstream commits, merge base `52abdf1e1d`, through `55a7274a25`. v2.5.2 to v2.5.3, storage format 11 on
+both sides. 133 overlapping files, 41 conflicts.
+
+- **Spoken macros (#9602).** Upstream moved ChatMessage's TTS block below `displayMacroContext`; the
+  fork's effective-config block moved with it, `spokenContent` gated on `speechEnabled`.
+  `ConversationMessage` gates on `useEffectiveTTSConfig`, `useMessageSpeech` takes `spokenContent` beside
+  the connection cache key, and ChatArea autoplay passes `text` in the options-object call. `prepareAudio`
+  (#9585) already runs through `getAudioBlob`.
+- **Jobs page (#9760).** Taken, with Web search kept in `JOB_SETTINGS`. Sound effects and Music on the
+  shared Music & Sound Effects default show that model as their own with a hint, and legacy speech and
+  Web search without admin access are not muted, so `summarizeJobs` sorts them as own model. Docs point
+  at the Jobs page.
+- **Generation parameters (#9604, #9840).** Upstream's refusal memory is taken; a refused field is
+  stripped even under a chat Override. `onRequestBody` runs once per attempt inside
+  `postChatCompletions`, so Peek's trace shows the body that was answered. Min P shows for NanoGPT and
+  Arli (`MIN_P_PROVIDERS`). The dry run keeps reading `resolveGenerationParameterRuntime`; the Claude
+  4.5/4.6 rule no longer sets `topK`.
+- **Author's notes (#9682, #9931).** Every active note, presets included, goes to Peek's injected blocks
+  and to `sharedReferenceSources`. Multiswipe candidates 2..N store labelled `cachedPrompt` parts.
+- **Floating windows (#9610, #9837).** The Tracker Panel keeps its own pop-out under upstream's
+  `DetachedWindow` names, not `FloatingWindow`'s `poppable`. `usePanelResize` takes `edgeOffset`, so the
+  sidebar drag subtracts Prof. Mari's same-side dock. `ui.store.ts` keeps `parameterTraceView` beside
+  upstream's `mariFloat*`; the Mari window size settings are gone with upstream's floating Mari.
+- **Trackers (#9734, #9542, #9817).** Scene portraits land in the compact, featured and collapsed cards;
+  the portrait mutations read `renderedCharactersRef`. `scenePortraitPath` and `idAliases` are known
+  PresentCharacter keys, not extras. `allowlistCharacterRowsForContext` appends `readCharacterExtras`, so
+  nested extras still reach agents; upstream's `agent-tracker-context` canary uses nested data. Preset
+  apply layers the card onto an NPC row that already tracks it instead of appending a blank card row.
+- **Ported by hand.** Profile import's local speech servers loop over `TTS_SOURCE_IDS`
+  (`backup.routes.ts`). `buildAgentPromptMacroContext` keeps `presetVariables` beside upstream's tracker
+  `agentData`. The Min P e2e test seeds `chatParameterOverrides`.
+- **e2e.** Add models on an audio row opens the Voice job picker (#16), so upstream's test for it replaces
+  the fork's audio-editor one. Upstream's "game chat inherits connection send switches" test drives a
+  Send switch the chat panel does not have and is in `REPLACED_DESIGN_TESTS`.
+- **Not taken.** Upstream's PCM settings-card test and `e2e/tts-request-timeout.e2e.ts`.
+
+Patches in upstream files from this sync: `openai.provider.ts`, `generation-parameter-relevance.ts`,
+`provider-generation-runtime.ts`, `agent-tracker-context.ts`, `tracker-extras.ts`, `use-panel-resize.ts`,
+`backup.routes.ts`, `ConversationMessage.tsx`.
+
 ### Sync with upstream, 2026-11-19
 
 214 upstream commits, merge base `8b8939d931`, through `52abdf1e1d`. 29 conflicts.

@@ -10,6 +10,7 @@ import {
 } from "../decision/picture-decisions.js";
 import {
   buildChatImageGenerationRecord,
+  findImageStyleProfile,
   extractLeadingThinkingBlocks,
   readImageAppearanceOverride,
 } from "@marinara-engine/shared";
@@ -46,9 +47,11 @@ import {
 } from "./illustrator-prompt-runtime.js";
 import { resolveImageConnectionFallback } from "./media-connection-fallback.js";
 import { resolveBaseUrl } from "./connection-base-url.js";
+import { readLorebookReferenceImages, type LorebookImageEntry } from "./lorebook-image-prompt.js";
+import { imageConnectionTakesEntryPictures } from "../image/writer-reference-pictures.js";
 
 type CharactersStore = {
-  getById(id: string, chatId?: string): Promise<{ data: unknown } | null>;
+  getById(id: string, chatId?: string): Promise<{ id: string; data: unknown; avatarPath?: string | null } | null>;
   list(): Promise<Array<{ id: string; data: unknown; avatarPath?: string | null }>>;
 };
 
@@ -131,6 +134,8 @@ export async function handleConversationSelfieCommand(args: {
   /** A reviewed prompt: it replaces the written one and is sent as is. */
   promptOverride?: string | null;
   negativePromptOverride?: string | null;
+  /** The reply's activated lorebook entries with pictures; only a character's own [selfie] has them. */
+  lorebookImageEntries?: readonly LorebookImageEntry[];
 }): Promise<boolean> {
   if (args.command.type !== "selfie") return false;
   const command = args.command as SelfieCommand;
@@ -292,11 +297,11 @@ async function generateSelfie(
     // sentence of them it copied word for word is not image-model text (#7357).
     imagePrompt = /^<(?:think|thinking|reasoning)\b/iu.test(answer)
       ? ""
-      : removeCopiedPromptGuidance(answer, [
-          styleGuidance,
-          imgConnFull.imagePromptInstructions,
-          characterImageInstructions,
-        ]);
+      : removeCopiedPromptGuidance(
+          answer,
+          [styleGuidance, imgConnFull.imagePromptInstructions, characterImageInstructions],
+          { promptMode: findImageStyleProfile(imageSettings.styleProfiles, styleProfileId).promptMode },
+        );
     // An empty prompt used to end the selfie without a word; say why instead.
     if (!imagePrompt) {
       throw new Error(
@@ -333,6 +338,7 @@ async function generateSelfie(
     });
     const referenceResolution = await resolveIllustratorCharacterReferences({
       charactersStore: args.chars,
+      chatProjection: { chatId: args.chatId, getById: args.chars.getById },
       characterGallery: createCharacterGalleryStorage(args.db),
       chatCharacters: args.charInfo.map((character) => ({
         id: character.id,
@@ -366,6 +372,17 @@ async function generateSelfie(
       }
       logger.debug("[selfie] Sending character reference for: %s", referenceResolution.referenceNames.join(", "));
     }
+  }
+  // Activated entries' pictures fill what the cap leaves, when the connection takes them (#9698). The picture
+  // check below still compares against the character reference only.
+  const lorebookReferences = imageConnectionTakesEntryPictures(imgConnFull)
+    ? await readLorebookReferenceImages(args.lorebookImageEntries, 6 - (selfieReferenceImages?.length ?? 0))
+    : null;
+  let selfieRequestReferenceImages = selfieReferenceImages;
+  if (lorebookReferences?.referenceLine) {
+    selfieRequestReferenceImages = [...(selfieReferenceImages ?? []), ...lorebookReferences.images];
+    if (!suppressReferencePromptLine) finalSelfiePrompt += `\n\n${lorebookReferences.referenceLine}`;
+    logger.debug("[selfie] Sending lorebook reference(s) for: %s", lorebookReferences.labels.join("; "));
   }
 
   const galleryStore = createGalleryStorage(args.db);
@@ -411,7 +428,7 @@ async function generateSelfie(
       comfyWorkflow: imgConnFull.comfyuiWorkflow || undefined,
       imageDefaults,
       quality: resolveConnectionImageQuality(imgConnFull),
-      referenceImages: selfieReferenceImages,
+      referenceImages: selfieRequestReferenceImages,
       signal: args.signal,
       fallback: imageFallback,
       onFallback: reportFallback,
@@ -477,15 +494,18 @@ async function generateSelfie(
       height: selfieHeight,
       generation: buildChatImageGenerationRecord({
         prompt: selfieSubmission.prompt,
-        connectionId: imgConnFull.id,
+        connectionId: imageResult.effectiveConnection?.connectionId ?? imgConnFull.id,
         negativePrompt: selfieSubmission.negativePrompt,
         referenceCharacterIds: selfieReferenceCharacterIds,
+        lorebookImagePaths: lorebookReferences?.paths,
+        seed: imageResult.seed,
       }),
     });
     await persistGeneratedImageToEntityGalleries({
       enabled: imageSettings.autoSaveToGalleries,
       sourceFilePath: filePath,
       sourceChatImageId: galleryEntry?.id,
+      generation: galleryEntry?.generation,
       characterIds: selfieResolvedCharacterIds,
       characterGallery: createCharacterGalleryStorage(args.db),
       personaGallery: createPersonaGalleryStorage(args.db),

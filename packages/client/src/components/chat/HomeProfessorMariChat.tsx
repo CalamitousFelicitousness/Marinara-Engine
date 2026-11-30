@@ -15,6 +15,7 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { professorMariWorkspaceStatusKeys } from "../../hooks/use-professor-mari-workspace-status";
+import { useDismiss } from "../../hooks/use-dismiss";
 import { useMariPresence, useMarkMariRunSeen } from "../../hooks/use-mari-presence";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { AlertTriangle, MessageCircle } from "lucide-react";
@@ -56,12 +57,13 @@ import { characterKeys, useCharacterListRows, usePersonas } from "../../hooks/us
 import { getCharacterDisplayIdentity } from "../../lib/character-display";
 import { buildCharacterPreviewModel, type CharacterPreviewModel } from "../../lib/character-preview";
 import { buildLorebookPreviewModel } from "../../lib/lorebook-preview";
-import { completeInline } from "../../lib/inline-completion";
+import { completeInlineAt } from "../../lib/inline-completion";
 import { resolveMariRestStory, type MariStoryState } from "../../lib/mari-work-animations";
 import { lorebookKeys, useLorebooks } from "../../hooks/use-lorebooks";
 import { useMariComposerReferences } from "../../hooks/use-mari-composer-references";
 import { useMariDocs } from "../../hooks/use-mari-docs";
 import { agentKeys, useAgentConfigs } from "../../hooks/use-agents";
+import { useCapabilityAgentRegistry } from "../../hooks/use-capability-packages";
 import type { MariCommandId } from "../../lib/mari-commands";
 import { presetKeys, usePresets } from "../../hooks/use-presets";
 import { useMariWorkspaceContext } from "../../hooks/use-mari-workspace-context";
@@ -84,6 +86,7 @@ import {
   shouldAppendMariArrival,
   shouldOfferProfessorMariStarterSuggestions,
   shouldShowProfessorMariConnectionHint,
+  withValidSuggestionAction,
   withoutProfessorMariContextFacet,
   type ProfessorMariContextFacet,
 } from "../../lib/professor-mari-presentation";
@@ -224,6 +227,7 @@ import { isHardStepFailure } from "./mari/mari-tool-presentation";
 import { MariSeesPanel } from "./mari/MariSeesPanel";
 import type { MariReplacedMessage } from "./mari/MariImageLightbox";
 import { MariChatsPanel } from "./mari/MariChatsPanel";
+import { MariChangesPanel } from "./mari/MariChangesPanel";
 import { MariComposer } from "./mari/MariComposer";
 import { MariQuestionCard } from "./mari/MariQuestionCard";
 import { MariTodoList } from "./mari/MariTodoList";
@@ -287,17 +291,6 @@ const NO_CHIPS: MariSuggestionChip[] = [];
 /** The newest page of her thread. The first load starts it beside the arrival routing, not after it. */
 function fetchMariThreadMessages(id: string, signal?: AbortSignal) {
   return api.get<Message[]>(`/chats/${id}/messages?limit=80`, { signal });
-}
-
-/**
- * #8651: a chip's chat action can name a chat the app does not list (her own thread, an id she made up). Running it
- * closed her window and the chat view fell back to Home, every time; such a chip asks her instead, and so does one
- * whose chat the list has not confirmed yet (still loading, or failed).
- */
-function withOpenableChatAction(chip: MariSuggestionChip, chats: readonly { id: string }[] | undefined) {
-  const action = chip.action;
-  if (action?.kind !== "chat" && action?.kind !== "peek-prompt") return chip;
-  return chats?.some((chat) => chat.id === action.chatId) ? chip : { ...chip, action: undefined };
 }
 
 /** Points her context at an editor field, with the field's current text as its draft. */
@@ -400,6 +393,7 @@ export function HomeProfessorMariChat({
   const completionPresets = usePresets();
   const referenceChats = useChats();
   const referenceAgents = useAgentConfigs();
+  const capabilityAgents = useCapabilityAgentRegistry();
   const referenceDocs = useMariDocs();
   const completionCandidates = useMemo(
     () => [
@@ -434,10 +428,7 @@ export function HomeProfessorMariChat({
       ),
     [completionLorebooks.data],
   );
-  const draftSuffix = useMemo(() => completeInline(draft, completionCandidates), [completionCandidates, draft]);
-  const acceptDraftCompletion = useCallback(() => {
-    if (draftSuffix) setDraft((current) => current + draftSuffix);
-  }, [draftSuffix, setDraft]);
+  const draftCompletion = useMemo(() => completeInlineAt(draft, completionCandidates), [completionCandidates, draft]);
   const [attachments, setAttachments] = useState<ProfessorMariAttachment[]>([]);
   const [composerScroll, setComposerScroll] = useState({ left: 0, top: 0 });
   const [handoffContext, setHandoffContext] = useState<ProfessorMariAskContext | null>(() => initialAskContext ?? null);
@@ -475,6 +466,14 @@ export function HomeProfessorMariChat({
   const keyboardOpen = useChatKeyboardOpen();
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const headerMenuRef = useRef<HTMLDivElement>(null);
+  const headerMenuWrapperRef = useMemo(
+    () => ({
+      get current() {
+        return headerMenuRef.current?.parentElement ?? null;
+      },
+    }),
+    [],
+  );
   const headerCompact = keyboardOpen || headerMenuOpen;
   const chatHistoryOpen = workspaceDestination === "chats";
   // R52: the slot is empty by default. A user who never opens a panel sees a
@@ -541,7 +540,8 @@ export function HomeProfessorMariChat({
   const [mobileFocusMode, setMobileFocusMode] = useState(false);
   const hasLoadedRef = useRef(false);
   const notifiedApprovalIdsRef = useRef<Set<string>>(new Set());
-  const lastAutoOpenedApprovalKeyRef = useRef("");
+  const seenReviewIdsRef = useRef<Set<string>>(new Set());
+  const reviewsPrimedRef = useRef(false);
   const activeChatIdRef = useRef<string | null>(cachedThread?.chatId ?? null);
   const messagesRef = useRef<Message[]>(messages);
   const messageLoadAbortRef = useRef<AbortController | null>(null);
@@ -871,8 +871,17 @@ export function HomeProfessorMariChat({
     [chatId, loadedMessagesChatId, mariTodos, mariTodosChatId, messages, serverTodos],
   );
   const visibleSuggestionChips = useMemo(() => {
+    const targets = {
+      chats: referenceChats.data,
+      characters: completionCharacters.data,
+      personas: completionPersonas.data,
+      lorebooks: completionLorebooks.data,
+      presets: completionPresets.data,
+      agents: referenceAgents.data,
+      capabilityAgents: capabilityAgents.data,
+    };
     const storeChipsForChat = (mariChipsChatId === chatId && mariChips.length > 0 ? mariChips : savedChips).map(
-      (chip) => withOpenableChatAction(chip, referenceChats.data),
+      (chip) => withValidSuggestionAction(chip, targets),
     );
     return pendingDeferredMutations && !storeChipsForChat.some((chip) => chip.id === MARI_AUTHORIZATION_ACCEPT_CHIP.id)
       ? withHeldChangeDeclineChip([
@@ -889,11 +898,17 @@ export function HomeProfessorMariChat({
             ? MARI_STARTER_CHIPS
             : [];
   }, [
+    capabilityAgents.data,
     chatId,
+    completionCharacters.data,
+    completionLorebooks.data,
+    completionPersonas.data,
+    completionPresets.data,
     mariChips,
     mariChipsChatId,
     pendingDeferredMutations,
     professorMariSuggestionsEnabled,
+    referenceAgents.data,
     referenceChats.data,
     savedChips,
     starterSuggestionsAvailable,
@@ -1851,10 +1866,10 @@ export function HomeProfessorMariChat({
   // Scrolled up to read: a small round arrow above the composer brings you back to the newest line.
   // Same-value state updates bail out, so this re-renders only when the pill appears or leaves.
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
-  const transcriptGlideCleanupRef = useRef<(() => void) | null>(null);
+  const transcriptFollowRef = useRef<ReturnType<typeof followTranscriptGrowth> | null>(null);
   const setTranscriptStackNode = useCallback((node: HTMLDivElement | null) => {
-    transcriptGlideCleanupRef.current?.();
-    transcriptGlideCleanupRef.current = node?.parentElement
+    transcriptFollowRef.current?.stop();
+    transcriptFollowRef.current = node?.parentElement
       ? followTranscriptGrowth(
           node.parentElement,
           node,
@@ -1866,9 +1881,12 @@ export function HomeProfessorMariChat({
       : null;
   }, []);
 
+  const lastTranscriptScrollTopRef = useRef(0);
   const handleTranscriptScroll = useCallback(() => {
     const node = scrollRef.current;
     if (!node) return;
+    const movedDown = node.scrollTop > lastTranscriptScrollTopRef.current;
+    lastTranscriptScrollTopRef.current = node.scrollTop;
     if (suppressNextScrollEventRef.current) {
       suppressNextScrollEventRef.current = false;
       return;
@@ -1879,6 +1897,7 @@ export function HomeProfessorMariChat({
       event: "user-scroll",
       nearBottom: isProfessorMariTranscriptNearBottom(node),
       following: transcriptFollowOutputRef.current,
+      movedDown,
     });
     transcriptFollowOutputRef.current = decision.following;
     setShowJumpToLatest(!transcriptFollowOutputRef.current);
@@ -1907,6 +1926,8 @@ export function HomeProfessorMariChat({
       following: transcriptFollowOutputRef.current,
     });
     transcriptFollowOutputRef.current = decision.following;
+    // A pin from just before the send (the question replacing her welcome) must not turn following back on.
+    transcriptFollowRef.current?.unpin();
     setShowJumpToLatest(false);
     if (decision.scrollTo === "top") {
       // Instant, not smooth: a multi-frame animation would fire more than the one "scroll" event the
@@ -1968,27 +1989,13 @@ export function HomeProfessorMariChat({
     };
   }, [mobileFocusMode]);
 
-  useEffect(() => {
-    if (!connectionMenuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (connectionButtonRef.current?.contains(target) || connectionMenuRef.current?.contains(target)) return;
-      setConnectionMenuOpen(false);
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [connectionMenuOpen]);
+  useDismiss(connectionMenuRef, connectionMenuOpen, () => setConnectionMenuOpen(false), {
+    openerRef: connectionButtonRef,
+  });
 
-  useEffect(() => {
-    if (!permissionsMenuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (permissionsButtonRef.current?.contains(target) || permissionsMenuRef.current?.contains(target)) return;
-      setPermissionsMenuOpen(false);
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [permissionsMenuOpen]);
+  useDismiss(permissionsMenuRef, permissionsMenuOpen, () => setPermissionsMenuOpen(false), {
+    openerRef: permissionsButtonRef,
+  });
 
   // The composer's mode and connection menus sit inside the omnibar dialog:
   // Escape closes the menu first, and only a second Escape reaches the dialog.
@@ -2009,24 +2016,9 @@ export function HomeProfessorMariChat({
     chatRowMenuId !== null,
   );
   const onHeaderMenuKeyDown = useInDialogFocusScope(headerMenuRef, () => setHeaderMenuOpen(false), headerMenuOpen);
-  useEffect(() => {
-    if (!headerMenuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (event.target instanceof Node && !headerMenuRef.current?.parentElement?.contains(event.target)) {
-        setHeaderMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [headerMenuOpen]);
-  useEffect(() => {
-    if (!chatRowMenuId) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (event.target instanceof Node && !chatRowMenuRef.current?.contains(event.target)) setChatRowMenuId(null);
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [chatRowMenuId]);
+  // The trigger sits next to the popover in one wrapper; a press on it closes the menu rather than toggling it again.
+  useDismiss(headerMenuRef, headerMenuOpen, () => setHeaderMenuOpen(false), { openerRef: headerMenuWrapperRef });
+  useDismiss(chatRowMenuRef, chatRowMenuId !== null, () => setChatRowMenuId(null));
 
   // #5725: the server-authoritative Permissions Mode. Display rides the status
   // payload; writes go through the dedicated validated PUT. The change applies
@@ -2131,6 +2123,7 @@ export function HomeProfessorMariChat({
 
   const closeChatWindow = useCallback(() => {
     setConnectionMenuOpen(false);
+    setPermissionsMenuOpen(false);
     setWorkspaceDestination("chat");
     setMobileFocusMode(false);
     setChatWindowOpen(false);
@@ -2181,10 +2174,13 @@ export function HomeProfessorMariChat({
     setWorkspaceDestination(next ? "chats" : "chat");
   }, [chatHistoryOpen, isBusy, localizeUi]);
 
+  // Home closes the Home page's chat window. Her omnibar window is not that one: floating or docked (#9818) it stays
+  // open beside the app, and closing it here sent her back to the search.
   useEffect(() => {
+    if (omnibarMode) return;
     window.addEventListener("marinara:home-professor-mari-close", closeChatWindow);
     return () => window.removeEventListener("marinara:home-professor-mari-close", closeChatWindow);
-  }, [closeChatWindow]);
+  }, [closeChatWindow, omnibarMode]);
 
   // The omnibar can hand us a past conversation to open. The effect lives after
   // handleSelectProfessorChat so it can call it directly.
@@ -2194,6 +2190,8 @@ export function HomeProfessorMariChat({
   const handleRestart = useCallback(async () => {
     const chat = await startMariThread(arrivalThreadRef.current ?? null);
     await api.post("/professor-mari/workspace/reset", { clearHistory: true });
+    setArrivalChoiceChatId(null);
+    setAppendedArrival(null);
     setMessages([]);
     setLoadedMessagesChatId(chat.id);
     setDraft("");
@@ -2534,6 +2532,8 @@ export function HomeProfessorMariChat({
     setConnectionMenuOpen,
     setMessages,
     setSending,
+    setWorkspaceTimeline,
+    workspaceRunIdRef,
   });
   // #9387: the server already swapped the picture in her saved reply; show it here without reloading the thread,
   // which would drop a turn that is still streaming.
@@ -2553,6 +2553,16 @@ export function HomeProfessorMariChat({
           : item,
       ),
     );
+    const latest = messagesRef.current.at(-1);
+    if (latest?.id === replaced.id) {
+      const updatedLatest: Message = {
+        ...latest,
+        content: replaced.content,
+        extra: { ...toMessageExtra(latest), ...replaced.extra } as Message["extra"],
+      };
+      const trace = getMessageWorkspaceTrace(updatedLatest);
+      if (trace) setWorkspaceTimeline(timelineItemsFromTrace(trace, updatedLatest));
+    }
   }, []);
   const handleSubmit = async (
     overrideText?: string,
@@ -3040,7 +3050,13 @@ export function HomeProfessorMariChat({
   // first visible review, as every other door into this pane already did.
   const openPendingApprovals = useCallback(
     (reviewId?: string | null) => {
-      setRequestedReviewId(reviewId ?? visiblePendingChangeReviews[0]?.id ?? null);
+      // Without a review named, the newest one that waits on you (never the oldest open Undo, far up the chat).
+      setRequestedReviewId(
+        reviewId ??
+          newestReview(visiblePendingChangeReviews.filter(isMariReviewWaiting))?.id ??
+          newestReview(visiblePendingChangeReviews)?.id ??
+          null,
+      );
       setWorkspaceDestination("chat");
       void refreshWorkspaceStatus();
     },
@@ -3076,7 +3092,7 @@ export function HomeProfessorMariChat({
     } else if (id === "permissions") {
       setConnectionMenuOpen(false);
       setPermissionsMenuOpen(true);
-    } else openPendingApprovals();
+    } else setWorkspaceDestination("approvals");
   };
   // An `@` field pick: she takes that field (its text as it is now) and the editor shows it.
   const focusEditorField = (field: { id: string; label: string }) => {
@@ -3392,7 +3408,11 @@ export function HomeProfessorMariChat({
             key={`delete-group:${first.id}`}
             id={`mari-workspace-review-${first.id}`}
             data-review-id={first.id}
-            className={cn("mari-inline-review", highlightedReviewId === first.id && "mari-inline-review--jump")}
+            data-review-ids={deletes.map(({ approval }) => approval.id).join(" ")}
+            className={cn(
+              "mari-inline-review",
+              deletes.some(({ approval }) => approval.id === highlightedReviewId) && "mari-inline-review--jump",
+            )}
           >
             <DeleteReviewCard
               approvals={deletes.map(({ approval }) => approval)}
@@ -3521,13 +3541,37 @@ export function HomeProfessorMariChat({
     ],
   );
 
+  // The review list on screen when the chat changes still belongs to the chat before; only a list fetched
+  // after the switch can say what this chat already had.
+  const staleReviewListRef = useRef<MariWorkspacePendingApproval[] | undefined>(undefined);
+  const workspaceStatusRef = useRef(workspaceStatus);
+  workspaceStatusRef.current = workspaceStatus;
+  useLayoutEffect(() => {
+    seenReviewIdsRef.current = new Set();
+    reviewsPrimedRef.current = false;
+    staleReviewListRef.current = workspaceStatusRef.current?.pendingApprovals;
+  }, [chatId]);
+  // A new review that waits on you (a held change, a delete, an install) is brought into view once. An
+  // applied change is not: its card is already in her reply at the bottom, and jumping to the first open
+  // review took the reader to the oldest of a chat's open Undo copies, far up the conversation.
   useEffect(() => {
-    if (visiblePendingChangeReviewKey && visiblePendingChangeReviewKey !== lastAutoOpenedApprovalKeyRef.current) {
-      lastAutoOpenedApprovalKeyRef.current = visiblePendingChangeReviewKey;
-      setRequestedReviewId(visiblePendingChangeReviews[0]?.id ?? null);
-      setWorkspaceDestination("chat");
+    const seen = seenReviewIdsRef.current;
+    // The first list a chat loads is history, not news. It is read whole, even while a run hides the
+    // cards, so a review that was already there never counts as new when the run ends.
+    if (!reviewsPrimedRef.current) {
+      const loaded = workspaceStatus?.pendingApprovals;
+      if (!loaded || loaded === staleReviewListRef.current) return;
+      for (const approval of loaded) seen.add(approval.id);
+      reviewsPrimedRef.current = true;
+      return;
     }
-  }, [visiblePendingChangeReviewKey, visiblePendingChangeReviews]);
+    const fresh = visiblePendingChangeReviews.filter((approval) => !seen.has(approval.id));
+    for (const approval of visiblePendingChangeReviews) seen.add(approval.id);
+    const waiting = newestReview(fresh.filter(isMariReviewWaiting));
+    if (!waiting) return;
+    setRequestedReviewId(waiting.id);
+    setWorkspaceDestination("chat");
+  }, [visiblePendingChangeReviews, workspaceStatus?.pendingApprovals]);
 
   // R14: the newest unresolved failure is one card at the end of the turn: what broke, Retry, Retry with
   // another model, and Dismiss. Older failures are one quiet "Failed · reason" line (runFailedLine).
@@ -3597,7 +3641,10 @@ export function HomeProfessorMariChat({
     const deadline = Date.now() + 3000;
     const tryFocus = () => {
       if (cancelled) return;
-      const review = document.getElementById(`mari-workspace-review-${targetId}`);
+      // A delete grouped with others is shown by the group's one card.
+      const review =
+        document.getElementById(`mari-workspace-review-${targetId}`) ??
+        document.querySelector<HTMLElement>(`[data-review-ids~="${CSS.escape(targetId)}"]`);
       if (!review) {
         if (Date.now() < deadline) rafId = window.requestAnimationFrame(tryFocus);
         return;
@@ -3801,6 +3848,7 @@ export function HomeProfessorMariChat({
         oneShotContext={oneShotContext}
         reviewsByTurn={reviewsByTurn}
         runRestart={runRestart}
+        openChangeCount={visiblePendingChangeReviews.length}
         setHeaderMenuOpen={setHeaderMenuOpen}
         setWorkspaceDestination={setWorkspaceDestination}
         workspaceDestination={workspaceDestination}
@@ -3897,7 +3945,8 @@ export function HomeProfessorMariChat({
                   embeddedTab ? "max-w-none" : "max-w-none sm:max-w-5xl",
                 )}
                 onKeyDown={(event) => {
-                  if (event.key !== "Escape") return;
+                  // An IME cancels its composition with Escape: that key must not leave the open item (and drop its edits).
+                  if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
                   const hasDetail =
                     (workspaceDestination === "context" && Boolean(selectedContextId)) ||
                     (workspaceDestination === "skills" && Boolean(selectedSkillId)) ||
@@ -3963,6 +4012,10 @@ export function HomeProfessorMariChat({
                         memoriesMenuOpen={memoriesMenuOpen}
                         omnibarMode={omnibarMode}
                         openPendingApprovals={openPendingApprovals}
+                        changesOpen={workspaceDestination === "approvals"}
+                        toggleChangesPage={() =>
+                          setWorkspaceDestination((current) => (current === "approvals" ? "chat" : "approvals"))
+                        }
                         runRestart={runRestart}
                         setConnectionMenuOpen={setConnectionMenuOpen}
                         setHandoffContext={setHandoffContext}
@@ -4021,6 +4074,7 @@ export function HomeProfessorMariChat({
                           mariPresentationState={mariPresentationState}
                           messages={messages}
                           omnibarMode={omnibarMode}
+                          onImageReplaced={handleImageReplaced}
                           openActionResult={openActionResult}
                           openReferencedResource={openReferencedResource}
                           renderArrival={renderArrival}
@@ -4053,7 +4107,6 @@ export function HomeProfessorMariChat({
                           onSendPendingNow={(id) => void sendPendingNow(id)}
                           workspaceStatus={workspaceStatus}
                           refreshWorkspaceStatus={refreshWorkspaceStatus}
-                          acceptDraftCompletion={acceptDraftCompletion}
                           attachComposerDock={attachComposerDock}
                           attachedContext={attachedContext}
                           attachmentInputRef={attachmentInputRef}
@@ -4067,7 +4120,8 @@ export function HomeProfessorMariChat({
                           connectionMenuRef={connectionMenuRef}
                           connectionOptions={connectionOptions}
                           draft={draft}
-                          draftSuffix={draftSuffix}
+                          draftSuffix={draftCompletion?.suffix ?? ""}
+                          draftSuffixStart={draftCompletion?.start ?? -1}
                           pickerOpen={composerReferences.pickerOpen}
                           onPickerAction={composerReferences.onPickerAction}
                           onActiveTokenChange={composerReferences.onActiveTokenChange}
@@ -4081,7 +4135,6 @@ export function HomeProfessorMariChat({
                           }}
                           referenceUi={{
                             ...composerReferences.referenceUi,
-                            canLinkCompletion: composerReferences.canLinkCompletion,
                           }}
                           effectiveConnection={effectiveConnection}
                           effectiveConnectionId={effectiveConnectionId}
@@ -4242,6 +4295,28 @@ export function HomeProfessorMariChat({
                             />
                           </Suspense>
                         </motion.div>
+                      ) : workspaceDestination === "approvals" ? (
+                        <motion.div
+                          key="professor-mari-changes"
+                          initial={{ opacity: 0, x: 8 }}
+                          animate={{ opacity: 1, x: 0 }}
+                          exit={{ opacity: 0, x: 8 }}
+                          transition={paneTransition}
+                          className={MARI_PANEL_SLOT_CLASS}
+                        >
+                          <MariChangesPanel
+                            reviews={pendingChangeReviews}
+                            busy={approvalBusyId !== null}
+                            onClose={() => setWorkspaceDestination("chat")}
+                            onShow={(reviewId) => openPendingApprovals(reviewId)}
+                            onAnswer={(approvals, keep) =>
+                              void answerAll(
+                                approvals.map((approval) => ({ approval })),
+                                keep,
+                              )
+                            }
+                          />
+                        </motion.div>
                       ) : workspaceDestination === "context" ? (
                         <motion.section
                           key="professor-mari-context"
@@ -4280,4 +4355,13 @@ export function HomeProfessorMariChat({
       </AnimatePresence>
     </>
   );
+}
+
+/** The latest requested of these reviews. The server lists database reviews before change reviews, so
+ *  list order is not time order. */
+function newestReview<T extends { requestedAt: string }>(reviews: readonly T[]): T | undefined {
+  let newest: T | undefined;
+  for (const review of reviews)
+    if (!newest || Date.parse(review.requestedAt) >= Date.parse(newest.requestedAt)) newest = review;
+  return newest;
 }

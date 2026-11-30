@@ -110,6 +110,7 @@ import {
   SPICYAPI_IMAGE_MODELS,
   VIDEO_GENERATION_SOURCES,
   inferImageSource,
+  imageConnectionMakesTransparentPicture,
   isOpenAIGptImageModel,
   isOpenAIGptImage25Model,
   resolveOpenAIImageQuality,
@@ -118,6 +119,7 @@ import {
   hasPlanUsageWindows,
   supportsSubscriptionUsageWidget,
   IMAGE_DEFAULTS_STORAGE_KEY,
+  novelAiRecommendedSettings,
   VIDEO_DEFAULTS_STORAGE_KEY,
   COMFYUI_SAMPLER_OPTIONS,
   COMFYUI_SCHEDULER_OPTIONS,
@@ -532,6 +534,7 @@ export function ConnectionEditor({
   const [localMaxTokensOverride, setLocalMaxTokensOverride] = useState<number | null>(null);
   /** "" = Automatic (the catalog decides), else "reads" or "text". */
   const [localImageInput, setLocalImageInput] = useState<"" | "reads" | "text">("");
+  const [localImageTransparency, setLocalImageTransparency] = useState<"" | "supported" | "unsupported">("");
   const [localClaudeFastMode, setLocalClaudeFastMode] = useState(false);
   const [localTreatAsLocalEndpoint, setLocalTreatAsLocalEndpoint] = useState(false);
   const [localDefaultParametersEnabled, setLocalDefaultParametersEnabled] = useState(false);
@@ -721,6 +724,9 @@ export function ConnectionEditor({
     setLocalAudioGenerationFormat(c.audioGenerationFormat === "chat_completions" ? "chat_completions" : "binary");
     setLocalMaxTokensOverride(typeof c.maxTokensOverride === "number" ? (c.maxTokensOverride as number) : null);
     setLocalImageInput(c.imageInput === "reads" || c.imageInput === "text" ? c.imageInput : "");
+    setLocalImageTransparency(
+      c.imageTransparency === "supported" || c.imageTransparency === "unsupported" ? c.imageTransparency : "",
+    );
     setLocalClaudeFastMode(c.claudeFastMode === "true" || c.claudeFastMode === true);
     setLocalTreatAsLocalEndpoint(c.treatAsLocalEndpoint === "true" || c.treatAsLocalEndpoint === true);
     const imageCaptioningDefaults = parseConnectionImageCaptioningDefaults(c.defaultParameters);
@@ -857,6 +863,15 @@ export function ConnectionEditor({
   const supportsGptImageQuality =
     localProvider === "image_generation" && selectedImageService === "openai" && isOpenAIGptImageModel(localModel);
   const effectiveImageGenerationQuality = resolveOpenAIImageQuality(localImageGenerationQuality, localModel);
+  /** What Automatic means for this Model: whether it is one known to draw see-through pictures. */
+  const imageTransparencyAutomatic =
+    localProvider === "image_generation" &&
+    imageConnectionMakesTransparentPicture({
+      source: selectedImageService || localModel,
+      baseUrl: localBaseUrl,
+      serviceHint: selectedImageService || localModel,
+      model: localModel,
+    });
   const selectedVideoService =
     localProvider === "video_generation"
       ? localVideoGenerationSource || localVideoService || effectiveVideoGenerationSource
@@ -1074,7 +1089,8 @@ export function ConnectionEditor({
       maxRequestsPerMinute: localMaxRequestsPerMinute,
       enableCaching: localEnableCaching,
       anthropicExtendedCacheTtl:
-        (localProvider === "anthropic" && localEnableCaching) || localProvider === "claude_subscription"
+        ((localProvider === "anthropic" || localProvider === "openrouter") && localEnableCaching) ||
+        localProvider === "claude_subscription"
           ? localAnthropicExtendedCacheTtl
           : false,
       cachingAtDepth: localCachingAtDepth,
@@ -1097,6 +1113,7 @@ export function ConnectionEditor({
       imagePromptInstructions: isImageProvider ? normalizeImagePromptInstructions(localImagePromptInstructions) : null,
       videoPromptInstructions: isVideoProvider ? normalizeVideoPromptInstructions(localVideoPromptInstructions) : null,
       imageGenerationQuality: isImageProvider ? effectiveImageGenerationQuality : "auto",
+      imageTransparency: isImageProvider ? localImageTransparency || null : null,
       videoGenerationSource: isVideoProvider ? selectedVideoProvider || null : null,
       videoService: isVideoProvider
         ? selectedVideoProvider === "swarmui"
@@ -1285,6 +1302,7 @@ export function ConnectionEditor({
     effectiveImageGenerationQuality,
     localMaxTokensOverride,
     localImageInput,
+    localImageTransparency,
     localClaudeFastMode,
     localTreatAsLocalEndpoint,
     localDefaultParametersEnabled,
@@ -1404,7 +1422,8 @@ export function ConnectionEditor({
       defaultParameters,
       enableCaching: localEnableCaching,
       anthropicExtendedCacheTtl:
-        (localProvider === "anthropic" && localEnableCaching) || localProvider === "claude_subscription"
+        ((localProvider === "anthropic" || localProvider === "openrouter") && localEnableCaching) ||
+        localProvider === "claude_subscription"
           ? localAnthropicExtendedCacheTtl
           : false,
       cachingAtDepth: localCachingAtDepth,
@@ -1450,6 +1469,7 @@ export function ConnectionEditor({
       imagePromptInstructions: isImageProvider ? normalizeImagePromptInstructions(localImagePromptInstructions) : null,
       videoPromptInstructions: isVideoProvider ? normalizeVideoPromptInstructions(localVideoPromptInstructions) : null,
       imageGenerationQuality: isImageProvider ? effectiveImageGenerationQuality : "auto",
+      imageTransparency: isImageProvider ? localImageTransparency || null : null,
       comfyuiWorkflow:
         isImageProvider || (isVideoProvider && (videoProvider === "comfyui" || videoProvider === "swarmui"))
           ? localComfyuiWorkflow || null
@@ -1503,6 +1523,7 @@ export function ConnectionEditor({
     localImagePromptInstructions,
     localVideoPromptInstructions,
     effectiveImageGenerationQuality,
+    localImageTransparency,
     localComfyuiWorkflow,
     localClaudeFastMode,
     selectedImageDefaultsService,
@@ -3800,6 +3821,36 @@ export function ConnectionEditor({
             </FieldGroup>
           )}
 
+          {/* ── Transparent backgrounds ── */}
+          {localProvider === "image_generation" && (
+            <FieldGroup
+              label={t("connections.editor.imageTransparency.label")}
+              help={t("connections.editor.imageTransparency.help")}
+            >
+              <Select
+                label={t("connections.editor.imageTransparency.label")}
+                value={localImageTransparency}
+                onChange={(next) => {
+                  setLocalImageTransparency((next ?? "") as "" | "supported" | "unsupported");
+                  markDirty();
+                }}
+                className="mari-chrome-field h-11 w-full px-3 text-xs md:h-9"
+                options={[
+                  {
+                    value: "",
+                    label: t(
+                      imageTransparencyAutomatic
+                        ? "connections.editor.imageTransparency.autoSupported"
+                        : "connections.editor.imageTransparency.autoUnsupported",
+                    ),
+                  },
+                  { value: "supported", label: t("connections.editor.imageTransparency.supported") },
+                  { value: "unsupported", label: t("connections.editor.imageTransparency.unsupported") },
+                ]}
+              />
+            </FieldGroup>
+          )}
+
           {localProvider === "image_generation" &&
             !["comfyui", "swarmui", "runpod_comfyui", "automatic1111", "drawthings", "pollinations"].includes(
               selectedImageService,
@@ -3985,7 +4036,7 @@ export function ConnectionEditor({
             </FieldGroup>
           )}
 
-          {/* ── Prompt Caching (Anthropic + compatible OpenRouter models) ── */}
+          {/* ── Prompt Caching (Anthropic, and Claude, Gemini and Qwen on OpenRouter) ── */}
           {(localProvider === "anthropic" || localProvider === "openrouter") && (
             <FieldGroup label={localizeUi("ui.connections.connectioneditor.promptCaching")}>
               <SettingsSwitch
@@ -4004,7 +4055,7 @@ export function ConnectionEditor({
                       "ui.connections.connectioneditor.onOpenrouterAddsCacheControlForModelsThatSupportExplicitCaching",
                     )}
               </p>
-              {localProvider === "anthropic" && localEnableCaching && (
+              {localEnableCaching && (
                 <div className="mt-2 space-y-2">
                   <SettingsSwitch
                     label={localizeUi("ui.connections.connectioneditor.extendedTokenCaching1Hour")}
@@ -4606,11 +4657,16 @@ function ImageGenerationDefaultsPanel({
                 </>
               ) : (
                 <>
+                  {/* Left empty, each sends NovelAI's own default for the connection's model. */}
                   <NumberSetting
                     label={localizeUi("ui.connections.imagegenerationdefaultspanel.steps")}
                     value={novelai.steps}
                     min={1}
                     max={150}
+                    placeholder={localizeUi("ui.connections.imagegenerationdefaultspanel.novelaiAutomaticValue", {
+                      value: novelAiRecommendedSettings(model).steps,
+                    })}
+                    onClear={() => updateNovelAi({ steps: null })}
                     onCommit={(steps) => updateNovelAi({ steps })}
                   />
                   <NumberSetting
@@ -4619,6 +4675,10 @@ function ImageGenerationDefaultsPanel({
                     min={0}
                     max={30}
                     integer={false}
+                    placeholder={localizeUi("ui.connections.imagegenerationdefaultspanel.novelaiAutomaticValue", {
+                      value: novelAiRecommendedSettings(model).promptGuidance,
+                    })}
+                    onClear={() => updateNovelAi({ promptGuidance: null })}
                     onCommit={(promptGuidance) => updateNovelAi({ promptGuidance })}
                   />
                   <NumberSetting
@@ -4778,6 +4838,14 @@ function ImageGenerationDefaultsPanel({
                   )}
                   checked={novelai.dynamicResolutionBySubjectCount}
                   onChange={(checked) => updateNovelAi({ dynamicResolutionBySubjectCount: checked })}
+                  className="border border-[var(--border)] px-3 py-2"
+                  labelClassName="text-[var(--foreground)]"
+                />
+                <SettingsCheckbox
+                  label={localizeUi("ui.connections.imagegenerationdefaultspanel.novelaiBackgroundDataset")}
+                  description={localizeUi("ui.connections.imagegenerationdefaultspanel.novelaiBackgroundDatasetHelp")}
+                  checked={novelai.backgroundDataset}
+                  onChange={(checked) => updateNovelAi({ backgroundDataset: checked })}
                   className="border border-[var(--border)] px-3 py-2"
                   labelClassName="text-[var(--foreground)]"
                 />
@@ -5359,25 +5427,36 @@ function NumberSetting({
   min,
   max,
   integer = true,
+  placeholder,
+  onClear,
   onCommit,
 }: {
   label: string;
-  value: number;
+  /** Null shows the field empty, with `placeholder`. */
+  value: number | null;
   min: number;
   max: number;
   integer?: boolean;
+  placeholder?: string;
+  /** Given, an emptied field is committed as unset rather than reset. */
+  onClear?: () => void;
   onCommit: (value: number) => void;
 }) {
-  const [draft, setDraft] = useState(String(value));
+  const shown = value === null ? "" : String(value);
+  const [draft, setDraft] = useState(shown);
 
   useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
+    setDraft(shown);
+  }, [shown]);
 
   const commit = () => {
+    if (onClear && !draft.trim()) {
+      onClear();
+      return;
+    }
     const parsed = Number(draft);
     if (!Number.isFinite(parsed)) {
-      setDraft(String(value));
+      setDraft(shown);
       return;
     }
     const clamped = Math.min(max, Math.max(min, integer ? Math.trunc(parsed) : parsed));
@@ -5394,6 +5473,7 @@ function NumberSetting({
         min={min}
         max={max}
         step={integer ? 1 : 0.05}
+        placeholder={placeholder}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {

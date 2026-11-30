@@ -13,8 +13,8 @@ export type TrackerSnapshotRow = { id: string; playerStats?: unknown; personaSta
 
 /**
  * What the tracker effects need from the route. Finding the snapshot stays with each route, because the two differ on
- * purpose: generate falls back to the sibling swipe and the generation baseline, retry projects the owner's location and
- * can run without an assistant message.
+ * purpose: generate falls back to the generation baseline (with the sibling swipe's locks on a regeneration); retry
+ * projects the owner's location and can run without an assistant message.
  */
 export interface TrackerEffectTarget {
   db: DB;
@@ -80,13 +80,17 @@ export interface CharacterTrackerTarget {
   settings: Record<string, unknown> | null;
   /** The snapshot the new character list merges onto. Reads only; `save` creates the row when needed. */
   loadBaseline: () => Promise<TrackerSnapshotRow | null>;
-  save: (presentCharacters: Array<Record<string, unknown>>) => Promise<unknown>;
+  /** `movedKeys` only when an NPC row was handed over to its card: the lock and hidden maps under the card id. */
+  save: (
+    presentCharacters: Array<Record<string, unknown>>,
+    movedKeys?: { fieldLocks: Record<string, boolean>; hiddenTrackerFields: Record<string, boolean> },
+  ) => Promise<unknown>;
   /** Re-reads this message's row after the portraits are drawn, when the route has already answered. */
   loadForBackgroundSave: () => Promise<TrackerSnapshotRow | null>;
   /** Saves the drawn portraits. Must not depend on the route's abort signal, which may have fired by then. */
   saveInBackground: (presentCharacters: Array<Record<string, unknown>>) => Promise<unknown>;
   drawPortrait: (
-    character: { name: string; appearance?: unknown; outfit?: unknown },
+    character: { name: string; appearance?: unknown; outfit?: unknown; mood?: unknown },
     options: { connectionId: string; includeOutfit: boolean },
   ) => Promise<string>;
 }

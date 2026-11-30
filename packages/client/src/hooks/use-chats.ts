@@ -66,6 +66,7 @@ import type {
   ParameterTrace,
   ChatPersonaAttributionsSummary,
   ReassignMessagePersonaInput,
+  PeekPromptMessage,
 } from "@marinara-engine/shared";
 
 import { useRollingBackfillStore } from "../stores/backfill.store";
@@ -702,6 +703,16 @@ export function useClearChatMemories(chatId: string | null) {
     onSuccess: () => {
       if (chatId) qc.invalidateQueries({ queryKey: chatKeys.memories(chatId) });
     },
+  });
+}
+
+/** Whether this chat's memories are embedded by Marinara's own (English-only) search model. */
+export function useChatMemoryEmbeddingSource(chatId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: [...chatKeys.memories(chatId ?? ""), "embedding-source"],
+    queryFn: () => api.get<{ ownSearch: boolean; model: string | null }>(`/chats/${chatId}/memories/embedding-source`),
+    enabled: !!chatId && enabled,
+    staleTime: 30_000,
   });
 }
 
@@ -2010,7 +2021,7 @@ export function usePeekPrompt() {
       const messageId = typeof request === "string" ? undefined : request.messageId;
       const current = typeof request !== "string" && request.current === true;
       return api.post<{
-        messages: Array<{ role: string; content: string }>;
+        messages: PeekPromptMessage[];
         chatMode?: string;
         parameters: unknown;
         source?: "cached" | "live_preview" | "raw_messages";

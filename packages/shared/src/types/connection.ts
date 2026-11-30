@@ -211,9 +211,9 @@ export interface APIConnection {
   fallbackForAgents: boolean;
   /** Whether provider-native prompt caching is enabled */
   enableCaching: boolean;
-  /** Anthropic and Claude Subscription: request a 1-hour prompt-cache TTL. */
+  /** Anthropic, Claude Subscription and Claude on OpenRouter: request a 1-hour prompt-cache TTL. */
   anthropicExtendedCacheTtl: boolean;
-  /** Conversation message depth for Anthropic cache breakpoints */
+  /** Conversation message depth for Anthropic cache breakpoints, also used for Claude and Qwen on OpenRouter */
   cachingAtDepth: number;
   /** Model to use for embedding generation (e.g. "text-embedding-3-small") */
   embeddingModel: string | null;
@@ -261,6 +261,8 @@ export interface APIConnection {
   decisionTimeoutMs?: number | null;
   /** Whether this chat Model reads images; null (Automatic) lets its catalog decide. */
   imageInput?: "reads" | "text" | null;
+  /** Whether this image Model draws see-through pictures; null (Automatic) lets the known models decide. */
+  imageTransparency?: "supported" | "unsupported" | null;
   /** Default voice id/name for speech synthesis on this audio connection. */
   audioVoice: string | null;
   /** Whether this audio connection may generate game sound effects (ElevenLabs only today). */

@@ -503,6 +503,73 @@ try {
   await app.inject({ method: "PUT", url: "/api/tracker-presets/auto-adopt", payload: { enabled: false } });
   await app.inject({ method: "PUT", url: "/api/tracker-presets/active", payload: { presetId: preset.id } });
 
+  // ── A card joining a chat that already tracks it as an NPC ──
+  // The Character Tracker re-keys the NPC row to the card; a second, blank card row would win that fold.
+  const chatTrackingNpcs = async (name: string, rows: Array<{ characterId: string; name: string }>) => {
+    const created = await chats.create({
+      name,
+      mode: "roleplay",
+      characterIds: [card.id],
+      groupId: null,
+      personaId: null,
+      promptPresetId: null,
+      connectionId: null,
+    });
+    assert.ok(created);
+    await gameStates.create({
+      chatId: created.id,
+      messageId: "",
+      swipeIndex: 0,
+      date: null,
+      time: null,
+      location: null,
+      weather: null,
+      temperature: null,
+      worldCustomFields: [],
+      presentCharacters: rows.map((row) => ({
+        ...row,
+        emoji: "🌙",
+        mood: "wary",
+        appearance: null,
+        outfit: null,
+        customFields: { Outfit: "torn cloak" },
+        stats: [],
+        thoughts: null,
+      })),
+      recentEvents: [],
+      playerStats: null,
+      personaStats: null,
+      fieldLocks: null,
+      hiddenTrackerFields: null,
+      committed: false,
+    } as never);
+    await applyTrackerPresetToChat(app as never, { chatId: created.id, mode: "roleplay", characterIds: [card.id] });
+    return latestCharacters(created.id);
+  };
+
+  const byName = await chatTrackingNpcs("NPC by name", [{ characterId: "npc-nova1", name: "nova" }]);
+  assert.deepEqual(byName.map((row) => row.characterId), ["npc-nova1"], "no card row is added beside the NPC row");
+  assert.equal(byName[0]!.customFields.Outfit, "torn cloak", "the tracked value stays");
+  assert.equal(byName[0]!.customFields.Familiar, "black cat", "the card layer reaches the NPC row");
+  assert.deepEqual(byName[0]!.stats.map((stat) => stat.name), ["Stamina", "Resolve"]);
+
+  const byPromotedId = await chatTrackingNpcs("NPC by id", [{ characterId: `npc-${card.id}`, name: "The Stranger" }]);
+  assert.deepEqual(
+    byPromotedId.map((row) => row.characterId),
+    [`npc-${card.id}`],
+    "an NPC row promoted to this card is matched by id",
+  );
+
+  const twins = await chatTrackingNpcs("Two NPCs", [
+    { characterId: "npc-a", name: "Nova" },
+    { characterId: "npc-b", name: "Nova" },
+  ]);
+  assert.deepEqual(
+    twins.map((row) => row.characterId),
+    ["npc-a", "npc-b", card.id],
+    "two candidate rows hand over neither, so the card gets its own row",
+  );
+
   // ── Deleting the active preset clears the global pointer ──
   const removed = await app.inject({ method: "DELETE", url: `/api/tracker-presets/${preset.id}` });
   assert.equal(removed.statusCode, 204);

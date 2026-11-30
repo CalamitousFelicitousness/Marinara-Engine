@@ -43,6 +43,12 @@ const character = {
 assert.deepEqual(Object.keys(readCharacterExtras(character)), ["clothing", "action_traces"]);
 assert.ok(KNOWN_PRESENT_CHARACTER_KEYS.has("customFields"), "flat custom fields are not extras");
 assert.ok(!KNOWN_PRESENT_CHARACTER_KEYS.has("clothing"), "a prompt-defined key is an extra");
+// Server-owned row fields are declared, so they never render, merge or lock as extras.
+assert.deepEqual(
+  readCharacterExtras({ ...character, scenePortraitPath: "/api/avatars/npc/c/scene.png", idAliases: ["nova_1"] }),
+  readCharacterExtras(character),
+  "scenePortraitPath and idAliases are not extras",
+);
 
 // ── Lock keys are dotted paths under the character's own prefix ──
 const prefix = characterTrackerLockPrefix({ characterId: "nova", name: "Nova" }, 0);

@@ -21,8 +21,17 @@ import {
 import { parseTextualToolCalls, stripTextualToolCalls } from "../textual-tool-call-parser.js";
 import {
   capabilityModelId,
+  bareCapabilityModelId,
+  isOpenAIAlwaysNoSamplingModel,
+  hasFixedCompatibleSampling,
+  lacksCompatibleReasoningEffort,
+  isCohereReasoningModel,
   impliesProxyThinking,
   isClaudeAdaptiveOnlyNoSamplingModel,
+  isClaudeNoSamplingModel,
+  isClaudeTemperatureOnlyModel,
+  isGeminiSamplingIgnoredModel,
+  isOpenAIAlwaysReasoningGpt5Model,
   isClaudeStrictRequestModel,
   isGeminiModel,
   isGeminiStrictRequestModel,
@@ -32,6 +41,7 @@ import {
   isOpenAIGpt56Model,
   isOpenAIGpt56SolProAlias,
   isOpenAIGpt6AlwaysReasoningModel,
+  isOpenAIGpt62OrLaterModel,
   isOpenAIGpt6Model,
   isXaiAutoReasoningModel,
   isXaiConfigurableReasoningModel,
@@ -41,9 +51,16 @@ import {
   supportsXhighReasoningEffort,
 } from "@marinara-engine/shared";
 import { debugJson, logger, logDebugOverride } from "../../../lib/logger.js";
+import {
+  detectRefusedParameterFields,
+  parameterRefusalService,
+  refusedParameterFields,
+  rememberRefusedParameterFields,
+} from "../parameter-refusals.js";
 import { isDebugAgentsEnabled } from "../../../config/runtime-config.js";
 import { getOpenCodeSessionId } from "../../../utils/opencode-session.js";
 import { isLocalInferenceBaseUrl } from "../../../middleware/ip-allowlist.js";
+import { normalizeCachingAtDepth } from "./anthropic.provider.js";
 import {
   applyGlmThinkingParameters,
   glm53CustomGatewayReasoningEffort,
@@ -276,11 +293,15 @@ export function isCustomGatewayReasoningModel(model: string): boolean {
 
 type ChatCompletionsWireMessage = Record<string, unknown> & { role?: unknown; content?: unknown };
 
+/** A message's content as content parts: a string becomes one text part, and an empty one none. */
+function wireContentParts(content: unknown): unknown[] {
+  if (Array.isArray(content)) return content;
+  return typeof content === "string" && content ? [{ type: "text", text: content }] : [];
+}
+
 function joinWireContent(first: unknown, second: unknown): unknown {
   if (typeof first === "string" && typeof second === "string") return [first, second].filter(Boolean).join("\n\n");
-  const parts = (content: unknown) =>
-    Array.isArray(content) ? content : typeof content === "string" && content ? [{ type: "text", text: content }] : [];
-  return [...parts(first), ...parts(second)];
+  return [...wireContentParts(first), ...wireContentParts(second)];
 }
 
 /**
@@ -395,6 +416,90 @@ function anthropicSafeWireMessages(
 /** The wire messages for an endpoint that refuses the `tool` role in history: every tool round is retold as text. */
 function toolRoleSafeWireMessages(messages: ChatCompletionsWireMessage[]): ChatCompletionsWireMessage[] {
   return anthropicSafeWireMessages(messages, true);
+}
+
+/**
+ * A chat's cache key: `marinara-` and 32 hex characters of a hash of the chat id, so the chat id itself never leaves
+ * the server. A request outside any chat has nothing to share a cache with and gets none.
+ */
+function chatCacheKey(): string | undefined {
+  const session = getOpenCodeSessionId();
+  return session.startsWith("marinara-chat-")
+    ? `marinara-${session.slice("marinara-chat-".length, "marinara-chat-".length + 32)}`
+    : undefined;
+}
+
+type OpenRouterCacheControl = { type: "ephemeral"; ttl?: "1h" };
+type OpenRouterCacheFamily = "claude" | "qwen" | "gemini" | "automatic";
+
+/**
+ * How OpenRouter caches a model (https://openrouter.ai/docs/guides/best-practices/prompt-caching):
+ * - `claude`: the top-level `cache_control` caches up to the last block and moves forward as the chat grows. Block
+ *   breakpoints (four at most, the top-level one included) keep the system prompt and older history cached when a
+ *   later part changes. Entries last 5 minutes, or 1 hour with `ttl: "1h"`.
+ * - `qwen`: Alibaba caches only the blocks a request marks, in Anthropic's syntax, for 5 minutes.
+ * - `gemini`: only the last marked block counts, and a mark in the first system message caches the whole system
+ *   prompt. A second mark makes OpenRouter bill the prompt twice, so a request carries exactly one.
+ * - `automatic`: OpenAI, DeepSeek, Grok, Kimi, GLM and the rest cache on their own.
+ */
+function openRouterCacheFamily(model: string): OpenRouterCacheFamily {
+  if (looksLikeClaudeModel(model)) return "claude";
+  if (isGeminiModel(model)) return "gemini";
+  return capabilityModelId(model).startsWith("qwen/") ? "qwen" : "automatic";
+}
+
+/** The content with `cache_control` on its last text part, or undefined when it has no text to mark. */
+function contentWithCacheBreakpoint(content: unknown, cacheControl: OpenRouterCacheControl): unknown[] | undefined {
+  const parts = wireContentParts(content);
+  for (let index = parts.length - 1; index >= 0; index--) {
+    const part = parts[index];
+    if (typeof part !== "object" || part === null) continue;
+    const { type, text } = part as Record<string, unknown>;
+    if (type === "text" && typeof text === "string" && text) {
+      return parts.map((item, itemIndex) => (itemIndex === index ? { ...part, cache_control: cacheControl } : item));
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The messages with OpenRouter's block cache breakpoints for `family`. Claude and Qwen get two, where the Anthropic
+ * provider puts them: the end of the system prompt, and the newest user or assistant text at least `cachingAtDepth`
+ * messages back from the newest message. Gemini gets one, at the end of the system prompt; its leading system messages
+ * become one message first, so the mark sits in the first system message as OpenRouter's guide shows.
+ */
+function withOpenRouterCacheBreakpoints(
+  messages: ChatCompletionsWireMessage[],
+  family: Exclude<OpenRouterCacheFamily, "automatic">,
+  cacheControl: OpenRouterCacheControl,
+  cachingAtDepth: number,
+): ChatCompletionsWireMessage[] {
+  const result = [...messages];
+  const firstTurn = result.findIndex((message) => message.role !== "system" && message.role !== "developer");
+  const systemCount = firstTurn < 0 ? result.length : firstTurn;
+  if (family === "gemini") {
+    if (systemCount === 0) return result;
+    // Joined as the role-alternation retry joins them: text with a blank line between, other parts kept.
+    const joined = result
+      .slice(0, systemCount)
+      .reduce<unknown>((content, message) => joinWireContent(content, message.content), "");
+    const content = contentWithCacheBreakpoint(joined, cacheControl);
+    if (content) result.splice(0, systemCount, { ...result[0], content });
+    return result;
+  }
+  const mark = (index: number) => {
+    const content = contentWithCacheBreakpoint(result[index]!.content, cacheControl);
+    if (content) result[index] = { ...result[index]!, content };
+    return !!content;
+  };
+  for (let index = systemCount - 1; index >= 0 && !mark(index); index--);
+  const newest = result.length - 1;
+  for (let index = Math.max(systemCount, newest - cachingAtDepth); index >= systemCount && index <= newest; index--) {
+    const message = result[index]!;
+    // A tool round's shape is the provider's to convert, so the history mark goes on plain text turns only.
+    if ((message.role === "user" || message.role === "assistant") && !message.tool_calls && mark(index)) break;
+  }
+  return result;
 }
 
 type ResponsesUsagePayload = {
@@ -873,8 +978,8 @@ export class OpenAIProvider extends BaseLLMProvider {
     model?: string,
     hasToolCalls = false,
   ): Record<string, unknown> {
-    // Mistral messages have no reasoning_content or partial field, so reasoning saved from another provider stays out.
-    if (!providerMetadata || this.providerKind === "mistral") return {};
+    // OpenAI and Mistral have no reasoning_content or partial fields in their message schema.
+    if (!providerMetadata || this.providerKind === "mistral" || this.providerKind === "openai") return {};
     const metadata = OpenAIProvider.extractReasoningMetadata(providerMetadata);
     if (model && !this.shouldReplayChatCompletionsReasoning(model)) {
       // OpenRouter Gemini needs a tool call's reasoning_details (its thought signatures) back in the same tool loop.
@@ -925,6 +1030,10 @@ export class OpenAIProvider extends BaseLLMProvider {
       ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
       ...(this.extraHeaders ?? {}),
     };
+    // The ChatGPT (Codex) backend takes a request's cache affinity from its `session-id` header, which the Codex CLI
+    // sets to its prompt cache key; with `prompt_cache_key` alone, a repeated 5k-token prompt cached nothing.
+    const sessionKey = this.isOpenAIChatGPTProvider() ? chatCacheKey() : undefined;
+    if (sessionKey) h["session-id"] = sessionKey;
     return h;
   }
 
@@ -943,22 +1052,21 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   /**
-   * OpenAI sends a request to the machine that already holds its prefix by this key. Without one,
+   * OpenAI sends a request to the machine that already holds its prefix by `prompt_cache_key`. Without one,
    * the turns of a chat land on different machines and the ChatGPT (Codex) route reports no cached
    * tokens at all, so every request of a chat carries the same key. Only OpenAI's own endpoints
    * get it: a compatible endpoint may refuse a field it does not know.
+   *
+   * OpenRouter keeps a chat on the provider that holds its cache by `session_id`, from the first turn and for every
+   * model. Without one it sticks only after it sees a cache hit, and tells chats apart by their first system and user
+   * messages, which can change between turns
+   * (https://openrouter.ai/docs/guides/best-practices/prompt-caching#provider-sticky-routing).
    */
-  private promptCacheKey(): string | undefined {
-    if (!openAIPromptCacheKeyAccepted(this.providerKind, this.baseUrl)) return undefined;
-    const session = getOpenCodeSessionId();
-    return session.startsWith("marinara-chat-")
-      ? `marinara-${session.slice("marinara-chat-".length, "marinara-chat-".length + 32)}`
-      : undefined;
-  }
-
   private applyPromptCacheKey(body: Record<string, unknown>): void {
-    const key = this.promptCacheKey();
-    if (key) body.prompt_cache_key = key;
+    const key = chatCacheKey();
+    if (!key) return;
+    if (openAIPromptCacheKeyAccepted(this.providerKind, this.baseUrl)) body.prompt_cache_key = key;
+    else if (this.isOpenRouterEndpoint()) body.session_id = key;
   }
 
   private chatCompletionsErrorLabel(): string {
@@ -1042,14 +1150,24 @@ export class OpenAIProvider extends BaseLLMProvider {
       "[debug/openai] chat request messages:\n%s",
       debugJson(body.messages),
     );
-    const send = () =>
-      llmFetch(url, {
+    // A setting this service refused for this model before is left out, unless Custom Parameters set it on purpose.
+    const refusalService = parameterRefusalService(this.providerKind, this.baseUrl);
+    const explicitParameters = options.customParameters ?? {};
+    const isExplicit = (field: string) => Object.prototype.hasOwnProperty.call(explicitParameters, field);
+    for (const field of refusedParameterFields(refusalService, options.model)) {
+      if (!isExplicit(field)) delete body[field];
+    }
+    const send = () => {
+      // Reported per attempt, after every retry's deletions, so the last report is the body that answered.
+      options.onRequestBody?.(body);
+      return llmFetch(url, {
         method: "POST",
         headers: this.buildHeaders(),
         body: JSON.stringify(body),
         bufferResponse: !stream,
         ...(options.signal ? { signal: options.signal } : {}),
       });
+    };
     let response = await send();
     if (response.ok) return response;
     let errorText = await response.text();
@@ -1147,6 +1265,32 @@ export class OpenAIProvider extends BaseLLMProvider {
       }
       errorText = await response.text();
     }
+    // A service that blocks a setting for this model (whatever the model itself takes) says so only by refusing it.
+    // Send again without the settings the refusal names, and once a request goes through, remember them for this
+    // service and model so later requests leave them out and Advanced Parameters hides them. AI Horde names one setting
+    // per refusal, so this repeats; each round drops a field that was sent, so it ends. Settings sent through Custom
+    // Parameters are the user's own, so their refusal is reported as before.
+    const dropped: string[] = [];
+    const refusedNow = () =>
+      response.status === 400 || response.status === 422
+        ? detectRefusedParameterFields(errorText, body).filter((field) => !isExplicit(field))
+        : [];
+    for (let refused = refusedNow(); refused.length > 0; refused = refusedNow()) {
+      logger.warn(
+        "[OpenAI] %s refused %s for %s; retrying without the refused setting(s) and remembering the refusal once a request goes through",
+        this.chatCompletionsErrorLabel(),
+        refused.join(", "),
+        options.model,
+      );
+      for (const field of refused) delete body[field];
+      dropped.push(...refused);
+      response = await send();
+      if (response.ok) {
+        rememberRefusedParameterFields(refusalService, options.model, dropped);
+        return response;
+      }
+      errorText = await response.text();
+    }
     if (response.status === 400) {
       // A bare "invalid request" says nothing about which part was refused. The shape of what was sent (roles,
       // the fields each message carried, the request's own parameters) without any of its text is what finds it.
@@ -1187,18 +1331,15 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   private isGpt55Model(model: string): boolean {
-    return capabilityModelId(model).startsWith("gpt-5.5");
+    return bareCapabilityModelId(model).startsWith("gpt-5.5");
   }
 
   private isOpenAINoSamplingModel(model: string): boolean {
-    const normalized = capabilityModelId(model);
-    return (
-      normalized.startsWith("gpt-5.5") || isOpenAIGpt56Model(normalized) || isOpenAIGpt6AlwaysReasoningModel(normalized)
-    );
+    return isOpenAIAlwaysNoSamplingModel(model) || isOpenAIAlwaysReasoningGpt5Model(model);
   }
 
   private isResponsesStreamingUnsupportedModel(model: string): boolean {
-    const normalized = model.toLowerCase();
+    const normalized = bareCapabilityModelId(model);
     // GPT-5.6 Pro mode is an execution mode that returns a single final answer;
     // only our app-level Sol Pro alias opts into it automatically.
     return normalized.startsWith("gpt-5.5-pro") || isOpenAIGpt56SolProAlias(normalized);
@@ -1208,7 +1349,7 @@ export class OpenAIProvider extends BaseLLMProvider {
   private isReasoningModel(model: string): boolean {
     if (isOpenAIGpt6Model(model)) return true;
     if (this.isGenericCustomProvider() && !this.isOpenAINoSamplingModel(model)) return false;
-    const m = capabilityModelId(model);
+    const m = bareCapabilityModelId(model);
     return /^(o1|o3|o4)/.test(m) || m.startsWith("gpt-5") || isOpenAIGpt6AlwaysReasoningModel(m);
   }
 
@@ -1270,12 +1411,14 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   private shouldSendPenaltyParams(model: string): boolean {
-    // DeepSeek marks both penalties deprecated and states they no longer take effect. Argon, Carbon and the newer Gemini
-    // Flash models reject them; a custom endpoint keeps them, as it keeps their samplers.
+    // DeepSeek marks both penalties deprecated and states they no longer take effect. Gemini 3 and 4 do not support
+    // them; a custom endpoint keeps them, as it keeps their samplers.
     return (
       this.providerKind !== "deepseek" &&
+      // Z.AI documents no penalties. https://docs.z.ai/api-reference/llm/chat-completion
+      this.providerKind !== "zai" &&
       !this.isXAIReasoningModel(model) &&
-      (this.isGenericCustomProvider() || !isGeminiStrictRequestModel(model))
+      (this.isGenericCustomProvider() || !isGeminiSamplingIgnoredModel(model))
     );
   }
 
@@ -1288,36 +1431,78 @@ export class OpenAIProvider extends BaseLLMProvider {
    * an omitted effort uses the model's reasoning default and rejects sampling.
    */
   private isNoTemperatureModel(model: string, reasoningEffort?: string): boolean {
+    reasoningEffort =
+      resolveProviderReasoningEffort({
+        provider: this.providerKind,
+        model,
+        reasoningEffort: reasoningEffort as ChatOptions["reasoningEffort"],
+      }) ?? reasoningEffort;
     if (isOpenAIGpt6Model(model)) return isOpenAIGpt6AlwaysReasoningModel(model) || reasoningEffort !== "none";
     if (this.isGenericCustomProvider() && !this.isOpenAINoSamplingModel(model) && !isClaudeStrictRequestModel(model))
       return false;
-    const m = capabilityModelId(model);
+    const m = bareCapabilityModelId(model);
     if (/^(o1|o3|o4)/.test(m)) return true;
     if (this.isOpenAINoSamplingModel(m)) return true;
     if (m.startsWith("gpt-5") && ((reasoningEffort && reasoningEffort !== "none") || impliesProxyThinking(model)))
       return true;
-    // Claude adaptive-only models forbid all sampling params (covers reverse proxies).
-    if (isClaudeAdaptiveOnlyNoSamplingModel(m)) return true;
-    // Argon, Carbon and the newer Gemini Flash models ignore sampling and reject penalties (OpenRouter, NanoGPT).
-    if (isGeminiStrictRequestModel(m)) return true;
+    // Claude models that reject non-default sampling (covers reverse proxies).
+    if (isClaudeNoSamplingModel(m)) return true;
+    // Gemini 3 and 4 ignore sampling and do not support penalties (OpenRouter, NanoGPT).
+    if (isGeminiSamplingIgnoredModel(m)) return true;
     return false;
   }
 
   private stripUnsupportedSamplerParameters(body: Record<string, unknown>, options: ChatOptions): void {
+    if (this.providerKind === "zai") {
+      delete body.frequency_penalty;
+      delete body.presence_penalty;
+    }
+    if (lacksCompatibleReasoningEffort(options.model, this.providerKind)) {
+      delete body.reasoning_effort;
+      delete body.reasoning;
+    }
+    if (hasFixedCompatibleSampling(options.model, this.providerKind)) {
+      delete body.temperature;
+      delete body.top_p;
+      if (/^kimi-/u.test(bareCapabilityModelId(options.model))) {
+        delete body.frequency_penalty;
+        delete body.presence_penalty;
+      }
+      return;
+    }
+
     if (this.providerKind === "deepseek") {
-      // DeepSeek's two samplers belong to different modes, so only one of them is live at a time: temperature has no
-      // effect while thinking runs, and top_p is fixed at 1.0 whenever thinking is off. Strip the ignored one and let
-      // the working sampler reach the API. Unlike the GPT-5 case below, this is not "no sampling at all".
+      // Temperature is ignored while thinking; top_p depends on the model.
       // Read the mode from the body, because customParameters are applied before this runs and can override
       // reasoning_effort: picking the sampler from options alone would strip temperature while the request ships
       // reasoning_effort "none", leaving a non-thinking request with the sampler that only works while thinking.
       const reasoningEffort =
         typeof body.reasoning_effort === "string" ? body.reasoning_effort : options.reasoningEffort;
       const thinkingOff = this.hasExplicitReasoningDisable(reasoningEffort);
-      const dropped = thinkingOff ? "top_p" : "temperature";
+      // Pro's top_p works only without thinking; Flash's works only with it.
+      // https://api-docs.deepseek.com/guides/thinking_mode
+      const dropped = [
+        ...(!thinkingOff ? ["temperature"] : []),
+        ...((bareCapabilityModelId(options.model).startsWith("deepseek-v4-pro") ? !thinkingOff : thinkingOff)
+          ? ["top_p"]
+          : []),
+      ];
       const explicit = options.customParameters;
-      if (!explicit || !Object.prototype.hasOwnProperty.call(explicit, dropped)) delete body[dropped];
+      for (const key of dropped)
+        if (!explicit || !Object.prototype.hasOwnProperty.call(explicit, key)) delete body[key];
       return;
+    }
+    if (
+      isClaudeTemperatureOnlyModel(options.model) &&
+      (this.hasActiveReasoningEffort(options.reasoningEffort) ||
+        options.enableThinking === true ||
+        impliesProxyThinking(options.model))
+    ) {
+      // Claude 4.5/4.6 thinking refuses temperature and top_k on every route that forwards to Anthropic.
+      // https://platform.claude.com/docs/en/build-with-claude/extended-thinking
+      const explicit = options.customParameters;
+      for (const key of ["temperature", "top_k"])
+        if (!explicit || !Object.prototype.hasOwnProperty.call(explicit, key)) delete body[key];
     }
     // GPT-6 Sol/Luna allow sampling only when the dispatched request explicitly
     // disables reasoning; an omitted/disabled parameter uses the model default.
@@ -1380,6 +1565,12 @@ export class OpenAIProvider extends BaseLLMProvider {
     if (
       suppressModelParameters ||
       isClaudeStrictRequestModel(options.model) ||
+      lacksCompatibleReasoningEffort(options.model, this.providerKind) ||
+      !!resolveProviderReasoningEffort({
+        provider: this.providerKind,
+        model: options.model,
+        reasoningEffort: "none",
+      }) ||
       !this.isGenericCustomProvider() ||
       !this.shouldSendParameter(options, "reasoningEffort") ||
       !this.hasExplicitReasoningDisable(options.reasoningEffort) ||
@@ -1398,7 +1589,7 @@ export class OpenAIProvider extends BaseLLMProvider {
 
   private supportsOpenAIReasoningDisable(model: string): boolean {
     const normalized = capabilityModelId(model).replace(/^openai\//, "");
-    if (normalized.includes("-pro")) return false;
+    if (normalized.includes("-pro") || isOpenAIAlwaysReasoningGpt5Model(normalized)) return false;
     if (isOpenAIGpt6Model(normalized)) return !isOpenAIGpt6AlwaysReasoningModel(normalized);
     const version = normalized.match(/^gpt-5\.(\d+)/)?.[1];
     return version !== undefined && Number(version) >= 1;
@@ -1464,6 +1655,14 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   private applyChatCompletionsReasoning(body: Record<string, unknown>, options: ChatOptions): void {
+    const resolved = resolveProviderReasoningEffort({
+      provider: this.providerKind,
+      model: options.model,
+      reasoningEffort: options.reasoningEffort,
+    });
+    if (resolved) options = { ...options, reasoningEffort: resolved };
+    if (lacksCompatibleReasoningEffort(options.model, this.providerKind)) return;
+
     if (this.providerKind === "deepseek") {
       // DeepSeek carries the effort in reasoning_effort itself: "none" turns thinking off, and low/high/max set the
       // level. It also accepts a thinking {type} object, but sending both would duplicate the same decision.
@@ -1480,10 +1679,19 @@ export class OpenAIProvider extends BaseLLMProvider {
       else if (this.hasActiveReasoningEffort(options.reasoningEffort)) body.reasoning_effort = options.reasoningEffort;
       return;
     }
+    if (this.providerKind === "cohere" && isCohereReasoningModel(options.model)) {
+      if (options.reasoningEffort) body.reasoning_effort = options.reasoningEffort === "none" ? "none" : "high";
+      return;
+    }
+    if (/^kimi-k3(?:$|[-:])/u.test(bareCapabilityModelId(options.model))) {
+      if (!resolved) return;
+      if (this.isOpenRouterEndpoint()) body.reasoning = { effort: resolved };
+      else body.reasoning_effort = resolved;
+      return;
+    }
     if (this.providerKind === "mistral") {
-      // Mistral reasoning models take only "high" or "none", and GLM 5.3 only "low", "high" or "max"; other Mistral
-      // models are not listed as taking reasoning_effort. prompt_mode is never sent because Mistral rejects it alongside
-      // reasoning_effort.
+      // The shared resolver maps each Mistral family to its accepted effort levels.
+      // https://docs.mistral.ai/capabilities/reasoning
       if (isMistralGlm53Model(options.model)) {
         const effort = glm53ReasoningEffort(options.reasoningEffort);
         if (effort) body.reasoning_effort = effort;
@@ -1491,7 +1699,7 @@ export class OpenAIProvider extends BaseLLMProvider {
       }
       if (!isMistralAdjustableReasoningModel(options.model)) return;
       if (this.hasExplicitReasoningDisable(options.reasoningEffort)) body.reasoning_effort = "none";
-      else if (this.hasActiveReasoningEffort(options.reasoningEffort)) body.reasoning_effort = "high";
+      else if (this.hasActiveReasoningEffort(options.reasoningEffort)) body.reasoning_effort = resolved;
       return;
     }
     if (isClaudeStrictRequestModel(options.model)) {
@@ -1507,7 +1715,10 @@ export class OpenAIProvider extends BaseLLMProvider {
       else body.reasoning_effort = "low";
       return;
     }
-    if (this.isNativeXAIConfigurableReasoningModel(options.model)) {
+    if (
+      this.isNativeXAIConfigurableReasoningModel(options.model) ||
+      (this.isOpenRouterEndpoint() && isXaiConfigurableReasoningModel(options.model))
+    ) {
       const effort = this.resolveXAIReasoningEffort(options.model, options.reasoningEffort);
       if (effort && (effort !== "none" || this.supportsXAIReasoningDisable(options.model))) {
         body.reasoning_effort = effort;
@@ -1679,6 +1890,15 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   private applyResponsesReasoning(body: Record<string, unknown>, options: ChatOptions): void {
+    const requestedOff = this.hasExplicitReasoningDisable(options.reasoningEffort);
+    const resolved = resolveProviderReasoningEffort({
+      provider: this.providerKind,
+      model: options.model,
+      reasoningEffort: options.reasoningEffort,
+    });
+    if (resolved) options = { ...options, reasoningEffort: resolved };
+    if (lacksCompatibleReasoningEffort(options.model, this.providerKind)) return;
+
     if (this.isXAIMultiAgentModel(options.model)) {
       if (this.hasActiveReasoningEffort(options.reasoningEffort)) {
         body.reasoning = { effort: options.reasoningEffort };
@@ -1686,7 +1906,10 @@ export class OpenAIProvider extends BaseLLMProvider {
       return;
     }
 
-    if (this.isNativeXAIConfigurableReasoningModel(options.model)) {
+    if (
+      this.isNativeXAIConfigurableReasoningModel(options.model) ||
+      (this.isOpenRouterEndpoint() && isXaiConfigurableReasoningModel(options.model))
+    ) {
       const effort = this.resolveXAIReasoningEffort(options.model, options.reasoningEffort);
       if (effort && (effort !== "none" || this.supportsXAIReasoningDisable(options.model))) {
         body.reasoning = { effort };
@@ -1739,7 +1962,7 @@ export class OpenAIProvider extends BaseLLMProvider {
     ) {
       reasoning.context = options.excludePastReasoning ? "current_turn" : "all_turns";
     }
-    if (!this.hasExplicitReasoningDisable(options.reasoningEffort)) {
+    if (!requestedOff) {
       reasoning.summary = "auto";
     }
     if (Object.keys(reasoning).length > 0) {
@@ -1755,8 +1978,8 @@ export class OpenAIProvider extends BaseLLMProvider {
     // (max_completion_tokens, temperature suppression) still apply via
     // isReasoningModel / isNoTemperatureModel which have their own GPT-5.5 gates.
     if (this.isGenericCustomProvider()) return false;
-    if (this.isGpt55Model(model) || (isOpenAIGpt6Model(model) && !this.isOpenRouterEndpoint())) return true;
-    const m = capabilityModelId(model);
+    if ((this.isGpt55Model(model) || isOpenAIGpt6Model(model)) && !this.isOpenRouterEndpoint()) return true;
+    const m = this.providerKind === "nanogpt" ? bareCapabilityModelId(model) : capabilityModelId(model);
     return (
       this.isXAIMultiAgentModel(model) ||
       (!!options?.captureReasoning && this.isXAIReasoningModel(model)) ||
@@ -1765,23 +1988,34 @@ export class OpenAIProvider extends BaseLLMProvider {
     );
   }
 
-  private shouldUseOpenRouterPromptCaching(options: ChatOptions): boolean {
-    return (
-      (this.providerKind === "openrouter" ||
-        (!this.isGenericCustomProvider() && this.baseUrl.includes("openrouter.ai"))) &&
-      !!options.enableCaching
-    );
-  }
-
+  /** Marks what OpenRouter caches for the model's family (see `openRouterCacheFamily`) when the connection caches. */
   private applyOpenRouterPromptCaching(body: Record<string, unknown>, options: ChatOptions): void {
-    if (!this.shouldUseOpenRouterPromptCaching(options)) return;
-    body.cache_control = { type: "ephemeral" };
-    logger.debug("[OpenAI] Enabling OpenRouter prompt caching for model=%s", options.model);
+    if (!this.isOpenRouterEndpoint() || !options.enableCaching) return;
+    const family = openRouterCacheFamily(options.model);
+    // Only Claude takes the 1-hour cache. Every mark of a request gets the same lifetime: Anthropic refuses a top-level
+    // lifetime that differs from the last block's, and a shorter one before a longer one.
+    const cacheControl: OpenRouterCacheControl =
+      family === "claude" && options.anthropicExtendedCacheTtl
+        ? { type: "ephemeral", ttl: "1h" }
+        : { type: "ephemeral" };
+    // Models that cache on their own keep the top-level field they always had; Gemini and Qwen take block marks only.
+    if (family === "claude" || family === "automatic") body.cache_control = cacheControl;
+    if (family !== "automatic" && Array.isArray(body.messages)) {
+      body.messages = withOpenRouterCacheBreakpoints(
+        body.messages as ChatCompletionsWireMessage[],
+        family,
+        cacheControl,
+        normalizeCachingAtDepth(options.cachingAtDepth),
+      );
+    }
+    logger.debug("[OpenAI] Enabling OpenRouter prompt caching (%s) for model=%s", family, options.model);
   }
 
   private supportsGpt5Verbosity(model: string): boolean {
     if (this.isOpenAIChatGPTProvider()) return false;
-    return this.isGenericCustomProvider() || capabilityModelId(model).startsWith("gpt-5") || isOpenAIGpt6Model(model);
+    return (
+      this.isGenericCustomProvider() || bareCapabilityModelId(model).startsWith("gpt-5") || isOpenAIGpt6Model(model)
+    );
   }
 
   private applyResponsesTextOptions(body: Record<string, unknown>, options: ChatOptions): void {
@@ -1857,7 +2091,7 @@ export class OpenAIProvider extends BaseLLMProvider {
    */
   private usesDeveloperRole(model: string): boolean {
     if (this.isGenericCustomProvider()) return false;
-    const m = capabilityModelId(model);
+    const m = bareCapabilityModelId(model);
     return (
       m.startsWith("gpt-5") || isOpenAIGpt6Model(m) || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")
     );
@@ -2005,7 +2239,10 @@ export class OpenAIProvider extends BaseLLMProvider {
     const effectiveStream = options.stream ?? true;
 
     const body: Record<string, unknown> = {
-      model: options.model,
+      model:
+        this.providerKind === "cohere" && options.model === "command-a-plus-08-2025"
+          ? "command-a-plus-05-2026"
+          : options.model,
       messages: formatted,
     };
     this.applyPromptCacheKey(body);
@@ -2105,7 +2342,6 @@ export class OpenAIProvider extends BaseLLMProvider {
     this.normalizeStrictClaudeRequest(body, options);
     this.normalizeMistralRequest(body);
     this.normalizeGeminiRequest(body, options.model);
-    options.onRequestBody?.(body);
 
     logger.debug(
       "[OpenAI chat()] stream=%s model=%s reasoning=%s enableThinking=%s verbosity=%s max_completion_tokens=%s max_tokens=%s temperature=%s top_p=%s tools=%s",
@@ -2299,7 +2535,10 @@ export class OpenAIProvider extends BaseLLMProvider {
     }
 
     const body: Record<string, unknown> = {
-      model: options.model,
+      model:
+        this.providerKind === "cohere" && options.model === "command-a-plus-08-2025"
+          ? "command-a-plus-05-2026"
+          : options.model,
       messages: formatted,
     };
     this.applyPromptCacheKey(body);
@@ -2394,7 +2633,6 @@ export class OpenAIProvider extends BaseLLMProvider {
     this.normalizeStrictClaudeRequest(body, options);
     this.normalizeMistralRequest(body);
     this.normalizeGeminiRequest(body, options.model);
-    options.onRequestBody?.(body);
 
     logger.debug(
       "[OpenAI chatComplete()] stream=%s model=%s reasoning=%s enableThinking=%s verbosity=%s onToken=%s",
@@ -2894,7 +3132,13 @@ export class OpenAIProvider extends BaseLLMProvider {
       body.include = ["reasoning.encrypted_content"];
     }
 
-    if (instructions || isOpenAIChatGPT) {
+    if (instructions && isOpenAIGpt62OrLaterModel(options.model)) {
+      // GPT-6.2 and later append top-level instructions after the input and bill them uncached even on a cache hit,
+      // so the system prompt leads the input as a developer message, where it is part of the cached prefix. The
+      // ChatGPT backend still needs instructions of its own.
+      (body.input as Array<Record<string, unknown>>).unshift({ role: "developer", content: instructions });
+      if (isOpenAIChatGPT) body.instructions = "Follow the developer messages.";
+    } else if (instructions || isOpenAIChatGPT) {
       body.instructions = instructions || "You are a helpful assistant.";
     }
 

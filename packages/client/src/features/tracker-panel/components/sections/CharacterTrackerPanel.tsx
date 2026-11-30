@@ -27,6 +27,12 @@ const COMPACT_CHARACTER_CARD_SLOT_CLASS = "min-h-0 h-full";
 // jumped as they scrolled in.
 const CHARACTER_CARD_RENDER_CONTAINMENT_CLASS = "[content-visibility:auto] [contain-intrinsic-size:auto_10rem]";
 
+/** The scene portrait outranks card art, as it does on the expanded cards. */
+function readScenePortrait(character: PresentCharacter): string | null {
+  const path = typeof character.scenePortraitPath === "string" ? character.scenePortraitPath.trim() : "";
+  return path || null;
+}
+
 /**
  * Index-taking callbacks, shared by both slots.
  *
@@ -77,6 +83,7 @@ const CompactCharacterCardSlot = memo(function CompactCharacterCardSlot({
   resolveStatIcon,
   deleteMode,
   addMode,
+  cardLookupPending,
   ...callbacks
 }: {
   character: PresentCharacter;
@@ -89,6 +96,7 @@ const CompactCharacterCardSlot = memo(function CompactCharacterCardSlot({
   resolveStatIcon: StatIconLookup;
   deleteMode: boolean;
   addMode: boolean;
+  cardLookupPending: boolean;
 } & CharacterCardSlotCallbacks) {
   const slot = useCharacterSlotCallbacks(characterIndex, cardKey, callbacks);
   return (
@@ -104,6 +112,7 @@ const CompactCharacterCardSlot = memo(function CompactCharacterCardSlot({
         deleteMode={deleteMode}
         addMode={addMode}
         {...slot}
+        onUploadAvatar={cardLookupPending ? undefined : slot.onUploadAvatar}
       />
     </div>
   );
@@ -155,7 +164,9 @@ const FeaturedCharacterCardSlot = memo(function FeaturedCharacterCardSlot({
   dockedThoughtsAlwaysVisible,
   deleteMode,
   addMode,
+  cardLookupPending,
   onGeneratePortrait,
+  onRevertScenePortrait,
   ...callbacks
 }: {
   character: PresentCharacter;
@@ -174,12 +185,18 @@ const FeaturedCharacterCardSlot = memo(function FeaturedCharacterCardSlot({
   dockedThoughtsAlwaysVisible: boolean;
   deleteMode: boolean;
   addMode: boolean;
+  cardLookupPending: boolean;
   onGeneratePortrait?: (index: number, includeOutfit: boolean) => Promise<void>;
+  onRevertScenePortrait?: (index: number) => void;
 } & CharacterCardSlotCallbacks) {
   const slot = useCharacterSlotCallbacks(characterIndex, cardKey, callbacks);
   const generatePortrait = useCallback(
     (includeOutfit: boolean) => onGeneratePortrait?.(characterIndex, includeOutfit) ?? Promise.resolve(),
     [characterIndex, onGeneratePortrait],
+  );
+  const revertScenePortrait = useCallback(
+    () => onRevertScenePortrait?.(characterIndex),
+    [characterIndex, onRevertScenePortrait],
   );
   return (
     <div className={CHARACTER_CARD_RENDER_CONTAINMENT_CLASS}>
@@ -199,8 +216,10 @@ const FeaturedCharacterCardSlot = memo(function FeaturedCharacterCardSlot({
         characterIndex={characterIndex}
         deleteMode={deleteMode}
         addMode={addMode}
-        onGeneratePortrait={onGeneratePortrait ? generatePortrait : undefined}
+        onGeneratePortrait={onGeneratePortrait && !cardLookupPending ? generatePortrait : undefined}
+        onRevertScenePortrait={onRevertScenePortrait ? revertScenePortrait : undefined}
         {...slot}
+        onUploadAvatar={cardLookupPending ? undefined : slot.onUploadAvatar}
       />
     </div>
   );
@@ -229,6 +248,8 @@ export function CharacterTrackerPanel({
   onToggleCharacterCollapsed,
   onUploadAvatar,
   onGeneratePortrait,
+  onRevertScenePortrait,
+  isCardLookupPending,
   deleteMode,
   addMode,
   action,
@@ -257,6 +278,8 @@ export function CharacterTrackerPanel({
   onToggleCharacterCollapsed: (key: string) => void;
   onUploadAvatar: (index: number) => void;
   onGeneratePortrait?: (index: number, includeOutfit: boolean) => Promise<void>;
+  onRevertScenePortrait?: (index: number) => void;
+  isCardLookupPending?: (character: PresentCharacter) => boolean;
   deleteMode: boolean;
   addMode: boolean;
   action?: ReactNode;
@@ -280,6 +303,7 @@ export function CharacterTrackerPanel({
         character,
         cardKey,
         spriteCharacterId,
+        cardLookupPending: isCardLookupPending?.(character) ?? false,
         characterPicture: spriteCharacterId ? characterPictures[spriteCharacterId] : undefined,
         profileColors: spriteCharacterId ? characterProfileColors[spriteCharacterId] : undefined,
         featured: featuredCharacterCards.has(cardKey),
@@ -317,6 +341,7 @@ export function CharacterTrackerPanel({
           resolveStatIcon={resolveStatIcon}
           deleteMode={deleteMode}
           addMode={addMode}
+          cardLookupPending={entry.cardLookupPending}
           onUpdateCharacter={onUpdateCharacter}
           onRemoveCharacter={onRemoveCharacter}
           onToggleFeatured={onToggleFeatured}
@@ -330,7 +355,7 @@ export function CharacterTrackerPanel({
         character={entry.character}
         characterIndex={entry.index}
         cardKey={entry.cardKey}
-        avatarMedia={entry.characterPicture ?? entry.character.avatarPath ?? null}
+        avatarMedia={readScenePortrait(entry.character) ?? entry.characterPicture ?? entry.character.avatarPath ?? null}
         className={className}
         deleteMode={deleteMode}
         onUpdateCharacter={onUpdateCharacter}
@@ -366,12 +391,14 @@ export function CharacterTrackerPanel({
           dockedThoughtsAlwaysVisible={dockedThoughtsAlwaysVisible}
           deleteMode={deleteMode}
           addMode={addMode}
+          cardLookupPending={entry.cardLookupPending}
           onUpdateCharacter={onUpdateCharacter}
           onRemoveCharacter={onRemoveCharacter}
           onToggleFeatured={onToggleFeatured}
           onToggleCharacterCollapsed={onToggleCharacterCollapsed}
           onUploadAvatar={onUploadAvatar}
           onGeneratePortrait={onGeneratePortrait}
+          onRevertScenePortrait={onRevertScenePortrait}
         />
       );
 

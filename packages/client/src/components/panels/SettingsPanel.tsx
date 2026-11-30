@@ -119,6 +119,7 @@ import {
   type SidecarHealthSection,
   type Theme,
   type VideoGenerationUserSettings,
+  BACKGROUND_CHOICE_NOTE_KEY,
 } from "@marinara-engine/shared";
 import {
   findDuplicateTheme,
@@ -213,6 +214,7 @@ import {
 } from "./settings/SettingControls";
 import { TrackerCardColorSettings } from "./settings/TrackerCardColorSettings";
 import { TrackerPresetSettings } from "./settings/TrackerPresetSettings";
+import { PushNotificationSettings } from "./settings/PushNotificationSettings";
 import { UiStyleSettings } from "./settings/UiStyleSettings";
 import { PromptOverridesEditor } from "./settings/PromptOverridesEditor";
 import { BackgroundPicker } from "./settings/BackgroundPicker";
@@ -230,7 +232,6 @@ import { useAgentImportPolicy, useSetAgentImportsEnabled } from "../../hooks/use
 import { useCanRestartServer, useRestartServer } from "../../hooks/use-server-restart";
 import { DraftNumberInput } from "../ui/DraftNumberInput";
 import { ExportFormatDialog, type ExportFormatChoice } from "../ui/ExportFormatDialog";
-import { inspectCharacterFilesForEmbeddedLorebooks } from "../../lib/character-import";
 import { getClientRuntimeDiagnostics } from "../../lib/client-runtime-diagnostics";
 import {
   detectBrowserGpu,
@@ -241,6 +242,7 @@ import {
 import { getApiErrorMessage } from "../../lib/api-client";
 import { useGameStateStore } from "../../stores/game-state.store";
 import { showConfirmDialog } from "../../lib/app-dialogs";
+import { describeChatImportNotes, type STChatImportNote } from "../../lib/st-import-report";
 import { downloadJsonFile, sanitizeExportFilenamePart } from "../../lib/download-json";
 import { saveExportFile } from "../../lib/file-download";
 import {
@@ -955,11 +957,19 @@ function ImageStyleProfilesEditor({
           </span>
           <Select
             value={selected.promptMode}
-            options={IMAGE_PROMPT_MODE_OPTIONS}
+            options={[
+              { value: "off", label: localizeUi("ui.panels.imagestyleprofileseditor.promptGrammarOff") },
+              ...IMAGE_PROMPT_MODE_OPTIONS,
+            ]}
             onChange={(promptMode) => updateSelected({ promptMode })}
             label={localizeUi("ui.panels.imagestyleprofileseditor.promptGrammar")}
             className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2.5 text-xs"
           />
+          {selected.promptMode === "off" && (
+            <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+              {localizeUi("ui.panels.imagestyleprofileseditor.promptGrammarOffHelp")}
+            </p>
+          )}
         </div>
       </div>
 
@@ -2399,6 +2409,7 @@ function GeneralSettings() {
           <span className="text-[var(--muted-foreground)]">{localizeUi("settings.notifications.position.help")}</span>
         </div>
         <ConversationSoundSetting />
+        <PushNotificationSettings />
       </SettingsSection>
 
       <SettingsSection
@@ -3480,6 +3491,8 @@ function AppearanceSettings({ group = "app" }: { group?: AppearanceGroup }) {
   const setCustomCursorEnabled = useUIStore((s) => s.setCustomCursorEnabled);
   const reduceAmbientEffects = useUIStore((s) => s.reduceAmbientEffects);
   const setReduceAmbientEffects = useUIStore((s) => s.setReduceAmbientEffects);
+  const diceRollsAsText = useUIStore((s) => s.diceRollsAsText);
+  const setDiceRollsAsText = useUIStore((s) => s.setDiceRollsAsText);
   const defaultAppAccentColor = getDefaultAppAccentColor();
   const displayedAppAccentColor =
     appAccentColor.trim().toLowerCase() === defaultAppAccentColor.toLowerCase() ? "" : appAccentColor;
@@ -3569,7 +3582,12 @@ function AppearanceSettings({ group = "app" }: { group?: AppearanceGroup }) {
     (url: string | null) => {
       setChatBackgroundRaw(url);
       if (!activeChatId) return;
-      updateMeta.mutate({ id: activeChatId, background: chatBackgroundUrlToMetadata(url) });
+      // A pick by hand: the agent's "why" line no longer applies.
+      updateMeta.mutate({
+        id: activeChatId,
+        background: chatBackgroundUrlToMetadata(url),
+        [BACKGROUND_CHOICE_NOTE_KEY]: null,
+      });
     },
     [setChatBackgroundRaw, activeChatId, updateMeta],
   );
@@ -3648,7 +3666,11 @@ function AppearanceSettings({ group = "app" }: { group?: AppearanceGroup }) {
     setActiveGradientScheme("dark");
     document.getElementById("marinara-css-editor-preview")?.remove();
     if (activeChatId) {
-      updateMeta.mutate({ id: activeChatId, background: chatBackgroundUrlToMetadata(null) });
+      updateMeta.mutate({
+        id: activeChatId,
+        background: chatBackgroundUrlToMetadata(null),
+        [BACKGROUND_CHOICE_NOTE_KEY]: null,
+      });
     }
     void setActiveSyncedTheme
       .mutateAsync(null)
@@ -3973,6 +3995,14 @@ function AppearanceSettings({ group = "app" }: { group?: AppearanceGroup }) {
                 checked={reduceAmbientEffects}
                 onChange={setReduceAmbientEffects}
                 help={localizeUi("settings.controls.reduceAmbientEffects.help")}
+              />
+
+              <ToggleSetting
+                anchorId={getSettingsControlAnchorId("dice-rolls-as-text")}
+                label={localizeUi("settings.controls.diceRollsAsText.label")}
+                checked={diceRollsAsText}
+                onChange={setDiceRollsAsText}
+                help={localizeUi("settings.controls.diceRollsAsText.help")}
               />
 
               <SearchableSettingTarget controlId="ui-element-styles">
@@ -6875,34 +6905,33 @@ function ImportSettings() {
           </button>
 
           <div className="flex flex-col gap-2">
-            <ImportButton
-              label={localizeUi("settings.transfer.importCharacter")}
-              accept=".json,.png"
-              endpoint="/import/st-character"
-              mode="auto"
-            />
+            {/* Character, preset and lorebook open the same windows as their own Import buttons, with the same
+                choices, report and list refresh. The chat file imports here and opens. */}
+            <button type="button" className={SETTINGS_BUTTON_CLASS} onClick={() => openModal("import-character")}>
+              {localizeUi("settings.transfer.importCharacter")}
+            </button>
             <ImportButton
               label={localizeUi("settings.transfer.importChat")}
               accept=".jsonl"
               endpoint="/import/st-chat"
-              mode="file"
-              onImported={(data) => {
+              onImported={(data: { chatId?: string; messagesImported?: number; importNotes?: STChatImportNote[] }) => {
+                // The same toast as the chat list's import: what came along (Author's Note, persona, hidden
+                // messages) and what didn't.
+                const notes = describeChatImportNotes(data.importNotes, localizeUi);
+                toast.success(
+                  localizeUi("ui.layout.chatsidebar.importedValue1Messages", { value1: data.messagesImported ?? 0 }),
+                  notes.length > 0 ? { description: notes.join(" "), duration: 8000 } : undefined,
+                );
                 qc.invalidateQueries({ queryKey: chatKeys.list() });
                 if (data.chatId) setActiveChatId(data.chatId);
               }}
             />
-            <ImportButton
-              label={localizeUi("settings.transfer.importPreset")}
-              accept=".json"
-              endpoint="/import/st-preset"
-              mode="json"
-            />
-            <ImportButton
-              label={localizeUi("settings.transfer.importLorebook")}
-              accept=".json"
-              endpoint="/import/st-lorebook"
-              mode="json"
-            />
+            <button type="button" className={SETTINGS_BUTTON_CLASS} onClick={() => openModal("import-preset")}>
+              {localizeUi("settings.transfer.importPreset")}
+            </button>
+            <button type="button" className={SETTINGS_BUTTON_CLASS} onClick={() => openModal("import-lorebook")}>
+              {localizeUi("settings.transfer.importLorebook")}
+            </button>
           </div>
         </div>
       </SettingsSection>
@@ -6912,17 +6941,16 @@ function ImportSettings() {
   );
 }
 
+/** A file picker that posts one SillyTavern chat file (multipart) and hands the reply to `onImported`. */
 function ImportButton({
   label,
   accept,
   endpoint,
-  mode = "file",
   onImported,
 }: {
   label: string;
   accept: string;
   endpoint: string;
-  mode?: "file" | "json" | "auto";
   onImported?: (data: any) => void;
 }) {
   const { t: localizeUi } = useUiTranslation();
@@ -6930,51 +6958,9 @@ function ImportButton({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      let res: Response;
-      let importEmbeddedLorebook: boolean | undefined;
-
-      // "auto" mode: send binary files (PNG) as multipart, JSON files as JSON body
-      const effectiveMode = mode === "auto" ? (file.name.toLowerCase().endsWith(".json") ? "json" : "file") : mode;
-      if (endpoint === "/import/st-character") {
-        const previews = await inspectCharacterFilesForEmbeddedLorebooks([file]);
-        const preview = previews[0];
-        if (preview) {
-          importEmbeddedLorebook = await showConfirmDialog({
-            message: localizeUi("ui.panels.importbutton.embeddedLorebookImportPrompt", {
-              name: preview.name ?? file.name,
-              count: preview.embeddedLorebookEntries,
-            }),
-          });
-        }
-      }
-
-      if (effectiveMode === "json") {
-        const text = await file.text();
-        const json = JSON.parse(text);
-        // Pass filename as fallback name for lorebook/preset imports
-        if (endpoint.includes("lorebook") || endpoint.includes("preset")) {
-          json.__filename = file.name.replace(/\.json$/i, "");
-        }
-        if (endpoint === "/import/st-character" && importEmbeddedLorebook !== undefined) {
-          json.importEmbeddedLorebook = importEmbeddedLorebook;
-        }
-        res = await fetch(`/api${endpoint}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(json),
-        });
-      } else {
-        const formData = new FormData();
-        if (endpoint === "/import/st-character" && importEmbeddedLorebook !== undefined) {
-          formData.append("importEmbeddedLorebook", String(importEmbeddedLorebook));
-        }
-        formData.append("file", file);
-        res = await fetch(`/api${endpoint}`, {
-          method: "POST",
-          body: formData,
-        });
-      }
-      const data = await res.json();
+      const formData = new FormData();
+      formData.append("file", file);
+      const data = await api.upload<{ success?: boolean; error?: string }>(endpoint, formData);
       if (data.success) {
         if (onImported) {
           onImported(data);
@@ -6988,8 +6974,12 @@ function ImportButton({
           }),
         );
       }
-    } catch {
-      toast.error(localizeUi("chat.branches.importFailed"));
+    } catch (error) {
+      toast.error(
+        error instanceof ApiError && error.message
+          ? localizeUi("ui.panels.importbutton.importFailedValue1", { value1: error.message })
+          : localizeUi("chat.branches.importFailed"),
+      );
     }
     e.target.value = "";
   };

@@ -1,10 +1,13 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { openJobsPage, ttsConfigCard } from "./connections-panel.js";
 import { seedUIState } from "./ui-state-fixture.js";
 
 const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 test("Jobs remain available without accounts and show inherited account warnings", async ({ page }, info) => {
+  // Four account states, each opened on the Jobs page and captured at three widths.
+  test.setTimeout(120_000);
   let state = "empty";
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -63,21 +66,26 @@ test("Jobs remain available without accounts and show inherited account warnings
   });
   await page.addInitScript((v) => localStorage.setItem("marinara:whats-new:seen-version", v), version);
   const panel = page.locator("[data-connections-panel]").filter({ visible: true });
-  const row = (key: string) => panel.locator(`[data-defaults-role="${key}"]`);
+  // Every job is on the Jobs page; Main also shows on the panel's summary, so rows are read on the page.
+  const jobsPage = page.locator("[data-connections-jobs-page]").filter({ visible: true });
+  const row = (key: string) => jobsPage.locator(`[data-defaults-role="${key}"]`);
   for (const current of ["empty", "main", "agents", "key"]) {
     state = current;
     await page.goto("/");
-    await expect(row("main")).toBeVisible();
     if (current === "empty") {
       await expect(panel.getByRole("button", { name: "Import a backup", exact: true })).toBeVisible();
       await expect(panel.locator('a[href="https://linkapi.ai/"]')).toHaveCount(0);
+    }
+    await openJobsPage(page);
+    await expect(row("main")).toBeVisible();
+    if (current === "empty") {
       // Sound effects and music sit beside Voice; Voice keeps its playback settings behind its gear.
       await expect(row("sfx")).toBeVisible();
       await expect(row("music")).toBeVisible();
       await row("voice")
         .getByRole("button", { name: /settings$/ })
         .click();
-      await expect(row("voice").locator('[data-component="TTSConfigCard"]')).toBeVisible();
+      await expect(ttsConfigCard(page)).toBeVisible();
     } else {
       const followers = current === "agents" ? ["mari"] : ["agents", "impersonate", "mari"];
       for (const key of followers) {
@@ -109,6 +117,9 @@ test("Jobs remain available without accounts and show inherited account warnings
 });
 
 test("Jobs offer unstarred provider models below starred models", async ({ page }) => {
+  // Three reloads and full-page screenshots take about 70 s on CI's Linux WebKit, where every click here waits
+  // 2-5 s for the page to hold still; each step passes, only the default 60 s runs out.
+  test.setTimeout(120_000);
   let picked = false;
   let assigned = "jobs-model";
   await page.route("**/api/app-settings/ui", (route) => route.fulfill({ json: { value: "" } }));
@@ -223,7 +234,10 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
   await expect(dialog.locator('[data-switcher-section="provider"] [aria-current="true"]')).toContainText(
     "Unstarred model",
   );
-  await page.evaluate(() => {
+  const searchSelector = '[role="dialog"] input[type="text"], [role="dialog"] input[type="search"]';
+  // Count only the sorts made while the search holds text: the overview sorts the catalog on every render, and the
+  // reopened picker's catalog request can answer after this is installed and render the overview once more.
+  await page.evaluate((searchSelector) => {
     const scope = window as typeof window & { jobsCatalogComparisons: number };
     scope.jobsCatalogComparisons = 0;
     const compare = String.prototype.localeCompare;
@@ -232,13 +246,17 @@ test("Jobs offer unstarred provider models below starred models", async ({ page 
       locales?: Intl.LocalesArgument,
       options?: Intl.CollatorOptions,
     ) {
-      if (String(this).startsWith("zz-bulk/") && String(other).startsWith("zz-bulk/")) {
+      if (
+        document.querySelector<HTMLInputElement>(searchSelector)?.value &&
+        String(this).startsWith("zz-bulk/") &&
+        String(other).startsWith("zz-bulk/")
+      ) {
         scope.jobsCatalogComparisons++;
       }
       return compare.call(this, other, locales, options);
     };
-  });
-  const search = dialog.locator('input[type="text"], input[type="search"]').first();
+  }, searchSelector);
+  const search = page.locator(searchSelector).first();
   await search.fill("no-match-qc");
   await expect(dialog.locator('[data-switcher-section="provider"]')).toHaveCount(0);
   await search.press("ArrowDown");
@@ -354,7 +372,7 @@ test("Decisions keep an assigned unstarred model visible without a catalog entry
   });
   await page.addInitScript((v) => localStorage.setItem("marinara:whats-new:seen-version", v), version);
   await page.goto("/");
-  const job = page.locator('[data-defaults-role="decision"]').filter({ visible: true });
+  const job = (await openJobsPage(page)).locator('[data-defaults-role="decision"]');
   await expect(job).toContainText("Assigned decision");
   await job.locator("button[aria-haspopup=dialog]").first().click();
   const dialog = page.getByRole("dialog");

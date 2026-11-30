@@ -1,9 +1,12 @@
 // Parameter trace: which settings layer set each sampling parameter, and what the request carried.
 // Pins: runtime provenance labels, request-body extraction per provider shape, capture through the
-// fallback wrapper, agent trace labels from completeAgentCall, and retry trace merging.
+// fallback wrapper and a refused setting's resend, agent trace labels from completeAgentCall, and retry trace merging.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type { AgentContext, AgentParameterTrace } from "@marinara-engine/shared";
 import {
@@ -25,7 +28,13 @@ import type {
   ChatOptions,
 } from "../../../packages/server/src/services/llm/base-provider.js";
 import { ConnectionFallbackProvider } from "../../../packages/server/src/services/llm/connection-fallback-provider.js";
+import { createLLMProvider } from "../../../packages/server/src/services/llm/provider-registry.js";
 import { OpenAIProvider } from "../../../packages/server/src/services/llm/providers/openai.provider.js";
+
+// Remembered parameter refusals are saved under DATA_DIR, read when the first request goes out.
+const dataRoot = mkdtempSync(join(tmpdir(), "marinara-parameter-trace-"));
+process.env.DATA_DIR = dataRoot;
+process.on("exit", () => rmSync(dataRoot, { recursive: true, force: true }));
 
 // ── Runtime provenance ──
 
@@ -240,6 +249,11 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify({ error: { message: "primary rejected" } }));
     return;
   }
+  if (request.url?.startsWith("/refuses-top-k") && "top_k" in body) {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "top_k is not supported" } }));
+    return;
+  }
   response.writeHead(200, { "content-type": "application/json" });
   response.end(JSON.stringify({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
 });
@@ -294,6 +308,31 @@ try {
   assert.equal(chain[1]!.parameters.topP?.value, 0.5, "the fallback's stored top_p replaces the resolved one");
   assert.ok(received.at(-1)!.url.startsWith("/fallback"));
   assert.deepEqual(chain[1]!.parameters, extractSentParameters(received.at(-1)!.body).parameters);
+
+  // A setting the service refuses is sent again without it and then left out: the trace reports each attempt, so the
+  // last report is the body that answered.
+  const refusing = createLLMProvider("custom", `${base}/refuses-top-k/v1`, "test-key");
+  const refusedReports: SentRequestParameters[] = [];
+  const refusedOptions: ChatOptions = {
+    model: "trace-refusal-model",
+    stream: false,
+    temperature: 0.7,
+    topK: 40,
+    onRequestBody: (body, meta) => {
+      refusedReports.push(extractSentParameters(body, meta));
+    },
+  };
+  await collectOutput(refusing, refusedOptions);
+  assert.equal(refusedReports.length, 2, "the refused request and its resend each report their body");
+  assert.equal(refusedReports[0]!.parameters.topK?.value, 40);
+  assert.equal(refusedReports[1]!.parameters.topK, undefined, "the resend carries no top_k");
+  assert.deepEqual(refusedReports[1]!.parameters, extractSentParameters(received.at(-1)!.body).parameters);
+
+  refusedReports.length = 0;
+  await collectOutput(refusing, refusedOptions);
+  assert.equal(refusedReports.length, 1, "a remembered refusal needs no resend");
+  assert.equal(refusedReports[0]!.parameters.topK, undefined, "a remembered refusal is never reported as sent");
+  assert.equal("top_k" in received.at(-1)!.body, false);
 } finally {
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
 }

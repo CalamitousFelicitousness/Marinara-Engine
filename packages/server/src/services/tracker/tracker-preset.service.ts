@@ -18,11 +18,15 @@ import type { FastifyInstance } from "fastify";
 import {
   characterTrackerCustomFieldDefaultsToRecord,
   comparableTrackerName,
+  isGamePartyNpcId,
   mergeTrackerNamedEntries,
+  normalizeNameAliases,
   normalizePersonaStats,
+  normalizeTextForMatch,
   normalizeCharacterTrackerCustomFieldDefaults,
   normalizeRpgStatPools,
   trackerAdoptedRowsSchema,
+  TRACKER_NPC_ID_PREFIX,
   TRACKER_PRESET_MAX_FIELDS,
   TRACKER_PRESET_MAX_STATS,
   type CharacterData,
@@ -43,7 +47,11 @@ import { createCharactersStorage } from "../storage/characters.storage.js";
 import { createChatsStorage } from "../storage/chats.storage.js";
 import { createGameStateStorage } from "../storage/game-state.storage.js";
 import { createTrackerPresetsStorage } from "../storage/tracker-presets.storage.js";
-import { resolveActivePersonaCandidate } from "../../routes/generate/generate-route-utils.js";
+import {
+  isManualTrackerCharacterId,
+  parseTrackerCastCharacterId,
+  resolveActivePersonaCandidate,
+} from "../../routes/generate/generate-route-utils.js";
 
 export interface TrackerPresetApplyResult {
   applied: boolean;
@@ -145,6 +153,30 @@ interface CardTrackerDefaults {
   stats: CharacterStat[];
   /** Ready-made tracker entry for a card this chat has not seen yet. */
   entry: PresentCharacter;
+  /** `extensions.nameAliases`, the card's Other names. */
+  nameAliases: string[];
+}
+
+/**
+ * The one NPC row that already tracks this card, by `npc-<cardId>` or by the card's name or an
+ * Other name, else -1. The Character Tracker re-keys that row to the card on its next run.
+ */
+function findNpcRowForCard(
+  characters: readonly PresentCharacter[],
+  cardId: string,
+  defaults: CardTrackerDefaults,
+  chatCardIds: ReadonlySet<string>,
+): number {
+  const promotedId = `${TRACKER_NPC_ID_PREFIX}${cardId}`.toLowerCase();
+  const names = new Set([defaults.entry.name, ...defaults.nameAliases].map(normalizeTextForMatch).filter(Boolean));
+  const matches: number[] = [];
+  characters.forEach((row, index) => {
+    const id = typeof row?.characterId === "string" ? row.characterId.trim() : "";
+    if (chatCardIds.has(id.toLowerCase()) || isManualTrackerCharacterId(id) || isGamePartyNpcId(id)) return;
+    if (parseTrackerCastCharacterId(id)) return;
+    if (id.toLowerCase() === promotedId || names.has(normalizeTextForMatch(row?.name))) matches.push(index);
+  });
+  return matches.length === 1 ? matches[0]! : -1;
 }
 
 /**
@@ -189,6 +221,7 @@ async function readCardTrackerDefaults(app: FastifyInstance, characterId: string
       stats: [],
       thoughts: null,
     },
+    nameAliases: normalizeNameAliases(extensions.nameAliases),
   };
 }
 
@@ -328,16 +361,24 @@ export async function applyTrackerPresetToChat(
       if (defaults) cardDefaults.set(characterId, defaults);
     }
 
+    const chatCardIds = new Set(options.characterIds.map((id) => id.trim().toLowerCase()));
+    const npcRowCardDefaults = new Map<number, CardTrackerDefaults>();
     for (const characterId of options.characterIds) {
       if (byId.has(characterId)) continue;
       const defaults = cardDefaults.get(characterId);
       if (!defaults) continue;
+      const npcIndex = findNpcRowForCard(nextCharacters, characterId, defaults, chatCardIds);
+      if (npcIndex >= 0 && !npcRowCardDefaults.has(npcIndex)) {
+        npcRowCardDefaults.set(npcIndex, defaults);
+        continue;
+      }
       byId.set(characterId, nextCharacters.length);
       nextCharacters.push(defaults.entry);
     }
 
-    for (const character of nextCharacters) {
-      const defaults = character.characterId ? cardDefaults.get(character.characterId) : undefined;
+    for (const [index, character] of nextCharacters.entries()) {
+      const defaults =
+        (character.characterId ? cardDefaults.get(character.characterId) : undefined) ?? npcRowCardDefaults.get(index);
       const existingFields =
         character.customFields && typeof character.customFields === "object" && !Array.isArray(character.customFields)
           ? (character.customFields as Record<string, string>)

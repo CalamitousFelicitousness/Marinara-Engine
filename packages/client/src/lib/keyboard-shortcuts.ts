@@ -11,6 +11,8 @@ export interface KeyboardShortcut {
   keys: string[][];
   /** Localization key of the description. */
   labelKey: string;
+  /** Works only while this setting is on; the list dims the row and links to the setting when it is off. */
+  setting?: "intuitiveSwipeNavigation";
 }
 
 export interface KeyboardShortcutGroup {
@@ -47,7 +49,7 @@ export const KEYBOARD_SHORTCUT_GROUPS: readonly KeyboardShortcutGroup[] = [
       // ChatInput / ConversationInput / GameInput with "Send on Enter" on
       { keys: [["Enter"]], labelKey: "shortcuts.composer.send" },
       { keys: [["Shift", "Enter"]], labelKey: "shortcuts.composer.newline" },
-      // ConversationInput / GameInput / Professor Mari with "Send on Enter" off
+      // ChatInput / ConversationInput / GameInput / Professor Mari with "Send on Enter" off
       { keys: [["Mod", "Enter"]], labelKey: "shortcuts.composer.sendModifier" },
       // ChatArea handleArrowUp ("Up arrow edits last message")
       { keys: [["↑"]], labelKey: "shortcuts.composer.editLast" },
@@ -61,7 +63,7 @@ export const KEYBOARD_SHORTCUT_GROUPS: readonly KeyboardShortcutGroup[] = [
     titleKey: "shortcuts.groups.messages",
     shortcuts: [
       // ChatArea intuitive swipe navigation
-      { keys: [["←"], ["→"]], labelKey: "shortcuts.messages.swipe" },
+      { keys: [["←"], ["→"]], labelKey: "shortcuts.messages.swipe", setting: "intuitiveSwipeNavigation" },
       // ChatMessage edit textarea
       { keys: [["Mod", "Enter"]], labelKey: "shortcuts.messages.saveEdit" },
       { keys: [["Esc"]], labelKey: "shortcuts.messages.cancelEdit" },

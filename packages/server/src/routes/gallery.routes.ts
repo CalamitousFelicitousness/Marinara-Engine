@@ -3,12 +3,13 @@
 // ──────────────────────────────────────────────
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from "fs";
-import { writeFile } from "fs/promises";
+import { readFile, writeFile } from "fs/promises";
 import { basename, extname, join } from "path";
 import { z } from "zod";
 import {
   buildChatImageGenerationRecord,
   findImageStyleProfile,
+  imageEditValidationError,
   parseChatImageGenerationRecord,
   LOCAL_SIDECAR_CONNECTION_ID,
   readImageAppearanceOverride,
@@ -32,7 +33,13 @@ import { createAppSettingsStorage } from "../services/storage/app-settings.stora
 import { loadGameVideoPrompt } from "../services/video/game-video-prompt.js";
 import { removeSavedVideoFromDisk, type VideoReferenceImage } from "../services/video/video-generation.js";
 import { resolveGameVideoRuntime } from "../services/video/game-video-runtime.js";
-import { generateImage, removeSavedImageFromDisk, saveImageToDisk } from "../services/image/image-generation.js";
+import {
+  NovelAiEditInputError,
+  generateImage,
+  readNovelAiPngSeed,
+  removeSavedImageFromDisk,
+  saveImageToDisk,
+} from "../services/image/image-generation.js";
 import { resolveGalleryImagePath } from "../services/image/gallery-image-path.js";
 import { parseThumbnailWidth, resolveThumbPath } from "../services/image/image-thumbnail.js";
 import {
@@ -58,8 +65,13 @@ import {
 } from "../services/image/image-prompt-review.js";
 import { buildBackgroundProviderPrompt } from "../services/game/game-asset-generation.js";
 import { generateIllustratorImageVariants } from "../services/image/illustrator-image-variants.js";
+import { persistChatImageVersionToEntityGalleries } from "../services/image/entity-image-variants.js";
 import { persistGeneratedImageToEntityGalleries } from "../services/image/generated-image-entity-gallery.js";
-import { deleteChatGalleryImageEverywhere } from "../services/image/chat-gallery-cascade-deletion.js";
+import {
+  deleteChatImageVersions,
+  selectChatImageVersion,
+  withChatImageVariantLock,
+} from "../services/image/chat-image-variants.js";
 import { readGalleryTagPayload } from "../services/image/gallery-tag-payload.js";
 import { assignChatPictureToGallery } from "../services/image/assign-chat-gallery-image.js";
 import {
@@ -76,6 +88,7 @@ import type { ChatMessage } from "../services/llm/base-provider.js";
 import { resolveIllustratorImageConnectionId } from "../services/generation/illustrator-background-generation.js";
 import { resolveConversationSelfieSystemPrompt } from "../services/conversation/selfie-prompt.js";
 import { appendImagePromptInstructions } from "../services/generation/image-prompt-instructions.js";
+import { imageConnectionTakesEntryPictures } from "../services/image/writer-reference-pictures.js";
 import {
   suppressesReferencePromptLine,
   readRecordedReferenceImages,
@@ -85,14 +98,15 @@ import {
   mergeSpatialLocationReferenceImages,
   readSpatialLocationReferenceImageById,
 } from "../services/image/spatial-location-reference.js";
-import { createGameStoryboardsStorage } from "../services/storage/game-storyboards.storage.js";
 import { resolveBaseUrl } from "./generate/generate-route-utils.js";
 import {
   MARI_PREVIEW_CHAT_ID,
+  MariImageValidationError,
   findMariPreviewFile,
   getMariImagesService,
   getMariPreviewAsset,
   isMariPreviewAssetRegenerable,
+  readMariPreviewAssetSeed,
   swapMariPreviewAssetInMessage,
 } from "../services/mari-db/mari-images.service.js";
 import {
@@ -147,6 +161,7 @@ import { debugJson, logger, logDebugOverride } from "../lib/logger.js";
 import { tryParseJsonRecord } from "../lib/json-repair.js";
 import { notFound } from "../utils/not-found.js";
 import { parseJsonRecord, isRecord } from "../utils/large-json.js";
+import { GALLERY_IMAGE_REGENERATE_RATE_LIMIT } from "../middleware/rate-limit.js";
 
 const GALLERY_DIR = join(DATA_DIR, "gallery");
 const SPRITES_DIR = join(DATA_DIR, "sprites");
@@ -253,7 +268,7 @@ const extractedGalleryCharacterPromptSchema = galleryCharacterPromptSchema
   .strict();
 
 /** Re-send an existing image's final request, possibly edited (#7767). */
-const regenerateGalleryImageSchema = z.object({
+export const regenerateGalleryImageSchema = z.object({
   prompt: z.string().trim().min(1).max(200_000),
   negativePrompt: z.string().max(200_000).optional(),
   characterPrompts: z.array(galleryCharacterPromptSchema).max(NOVELAI_V5_MAX_CHARACTER_PROMPTS).optional(),
@@ -261,18 +276,31 @@ const regenerateGalleryImageSchema = z.object({
   connectionId: z.string().trim().min(1).max(200).optional(),
   /** Message the image was opened from, so its attachment is swapped without scanning swipes. */
   messageId: z.string().trim().min(1).max(200).optional(),
+  editMode: z.enum(["img2img", "infill"]).optional(),
+  maskImage: z.string().trim().min(1).max(16_000_000).optional(),
+  strength: z.number().finite().min(0.01).max(1).optional(),
+  noise: z.number().finite().min(0).max(0.99).optional(),
+  reuseSeed: z.boolean().optional(),
   debugMode: z.boolean().optional().default(false),
 });
 
-const rewriteGalleryImagePromptSchema = regenerateGalleryImageSchema
-  .omit({ messageId: true })
+export const rewriteGalleryImagePromptSchema = regenerateGalleryImageSchema
+  .omit({
+    messageId: true,
+    editMode: true,
+    maskImage: true,
+    strength: true,
+    noise: true,
+    reuseSeed: true,
+  })
   .required({ negativePrompt: true, characterPrompts: true })
   .extend({ guidance: z.string().trim().max(4_000).optional() });
 
-// #9387: Professor Mari's preview assets. Her images have no character captions; chatId names her chat.
-const regenerateMariImageSchema = regenerateGalleryImageSchema
-  .omit({ characterPrompts: true })
-  .extend({ chatId: z.string().trim().min(1).max(200).optional() });
+// #9387: Professor Mari's preview assets; chatId names her chat. Character prompts are the ones she sent with
+// --character-prompts on a NovelAI connection.
+const regenerateMariImageSchema = regenerateGalleryImageSchema.extend({
+  chatId: z.string().trim().min(1).max(200).optional(),
+});
 
 const reviseMariImagePromptSchema = rewriteGalleryImagePromptSchema.extend({
   chatId: z.string().trim().min(1).max(200),
@@ -443,7 +471,7 @@ async function resolveGalleryImageConnection(
   return { connection, connections };
 }
 
-function resolveGalleryImageTarget(connection: {
+export function resolveGalleryImageTarget(connection: {
   model: string | null;
   baseUrl: string | null;
   imageGenerationSource?: string | null;
@@ -459,7 +487,7 @@ function resolveGalleryImageTarget(connection: {
   };
 }
 
-function resolveGalleryCaptionLimit({
+export function resolveGalleryCaptionLimit({
   imageModel,
   imageBaseUrl,
   imageSource,
@@ -471,13 +499,13 @@ function resolveGalleryCaptionLimit({
     : 0;
 }
 
-function galleryCaptionLimitError(limit: number, count: number): string | null {
+export function galleryCaptionLimitError(limit: number, count: number): string | null {
   return limit > 0 && count > limit
     ? `This NovelAI model accepts up to ${limit} character prompts. Clear the extra character prompts or select another image model.`
     : null;
 }
 
-async function resolveRegenerationImageConnection(
+export async function resolveRegenerationImageConnection(
   app: FastifyInstance,
   connections: ReturnType<typeof createConnectionsStorage>,
   chatMode: string,
@@ -560,7 +588,7 @@ function buildRoleplayVideoSettingLine(chat: ChatRow, meta: Record<string, unkno
   return setting.length ? setting.join("; ") : "Current roleplay scene";
 }
 
-function createResponseAbortSignal(reply: FastifyReply, timeoutMs: number, label: string): AbortSignal {
+export function createResponseAbortSignal(reply: FastifyReply, timeoutMs: number, label: string): AbortSignal {
   const controller = new AbortController();
   let finished = false;
   const timeout = setTimeout(() => {
@@ -588,6 +616,7 @@ function createResponseAbortSignal(reply: FastifyReply, timeoutMs: number, label
 
   reply.raw.once("finish", onFinish);
   reply.raw.once("close", onClose);
+  if (reply.raw.destroyed && !reply.raw.writableFinished) onClose();
   return controller.signal;
 }
 
@@ -647,6 +676,222 @@ function spriteMatchesTarget(
     expression.replace(/^full[_-]/, "") === targetBase ||
     label?.toLowerCase().replace(/^full[_-]/, "") === targetBase
   );
+}
+
+export async function reviseImagePromptDraft(
+  app: FastifyInstance,
+  reply: FastifyReply,
+  chat: { id: string; mode: string; metadata: unknown; connectionId: string | null },
+  input: z.infer<typeof rewriteGalleryImagePromptSchema>,
+  recordedConnectionId: string | null | undefined,
+) {
+  const signal = createResponseAbortSignal(reply, IMAGE_PROMPT_REWRITE_TIMEOUT_MS, "Gallery prompt rewriting");
+  const chatId = chat.id;
+  const metadata = parseChatMetadata(chat.metadata);
+  const connections = createConnectionsStorage(app.db);
+  const imageConnection = await resolveRegenerationImageConnection(
+    app,
+    connections,
+    chat.mode,
+    metadata,
+    input.connectionId,
+    recordedConnectionId,
+  );
+  if (input.connectionId && !imageConnection) {
+    return reply.status(400).send({ error: "That image connection no longer exists." });
+  }
+
+  const imageTarget = imageConnection ? resolveGalleryImageTarget(imageConnection) : null;
+  const captionLimit = imageTarget ? resolveGalleryCaptionLimit(imageTarget) : 0;
+  const captionLimitError = galleryCaptionLimitError(captionLimit, input.characterPrompts.length);
+  if (captionLimitError) return reply.status(400).send({ error: captionLimitError });
+  const hasDraftCaptions = input.characterPrompts.length > 0;
+  const userPrompt = JSON.stringify({
+    prompt: input.prompt,
+    negativePrompt: input.negativePrompt,
+    // Without native captions, generation appends them to the prompt, so the model revises them too.
+    ...(captionLimit > 0 || hasDraftCaptions
+      ? { characterPrompts: input.characterPrompts.map((character, id) => ({ ...character, id })) }
+      : {}),
+    guidance: input.guidance ?? "",
+  });
+  if (userPrompt.length > 24_000) {
+    return reply
+      .status(400)
+      .send({ error: "This prompt draft is too long for AI rewriting. Shorten the draft and try again." });
+  }
+
+  let runtime;
+  let visibleMaxTokens;
+  try {
+    const illustrator = await createAgentsStorage(app.db).getByType("illustrator");
+    visibleMaxTokens = normalizeAgentMaxTokens(parseJsonRecord(illustrator?.settings).maxTokens);
+    const promptConnectionId =
+      readTrimmedString(metadata.illustratorPromptConnectionId) ??
+      readTrimmedString(illustrator?.connectionId) ??
+      resolveAgentsDefaultConnectionId({
+        useLocalSidecarAsAgentsDefault: sidecarModelService.getConfig().useAsAgentsDefault,
+        localSidecarAvailable: sidecarModelService.getConfiguredModelRef() !== null,
+        rowDefaultConnectionId: (await connections.getDefaultForAgents())?.id ?? null,
+      }) ??
+      chat.connectionId;
+    runtime = await resolveIllustratorPromptRuntime({
+      chatMetadata: metadata,
+      defaultConnection: null,
+      defaultConnectionId: promptConnectionId,
+      connections,
+      resolveBaseUrl,
+    });
+  } catch {
+    logger.warn("[gallery/regenerate/prompt] Prompt Model unavailable for chat %s", chatId);
+    return reply
+      .status(400)
+      .send({ error: "The Prompt Model is unavailable. Check the Illustrator and Agents model settings." });
+  }
+
+  const systemPrompt = appendImagePromptInstructions(
+    [
+      "Revise this existing image-generation draft according to the guidance field.",
+      "Preserve the draft's subject, details, style and prompt syntax except where the guidance requests changes.",
+      "If guidance is empty, offer alternate wording that faithfully describes the same image.",
+      ...(captionLimit > 0
+        ? [
+            "This image connection supports native NovelAI character prompts. Apply changes to the main, negative and character prompts where relevant. Keep the main scene and individual character captions separate.",
+            ...(hasDraftCaptions
+              ? [
+                  'Return only JSON in the format {"prompt":"…","negativePrompt":"…","characterPrompts":[{"id":0,"prompt":"…","negativePrompt":"…"}]}.',
+                  "Return one entry for each input character with the same id. Add entries only for new characters requested in the guidance. For each new character, include a short name and assign the next unused id starting at the number of input characters. Update the main prompt's character counts and shared actions as needed.",
+                  `Return at most ${captionLimit} captions in total.`,
+                  "Omit position to keep an existing character's placement or leave a new character's placement automatic. If the guidance requests placement, include position as an object with numeric x and y between 0 and 1, where x runs left to right and y runs top to bottom.",
+                ]
+              : [
+                  'Return only JSON in the format {"prompt":"…","negativePrompt":"…","characterPrompts":[{"name":"…","prompt":"…","negativePrompt":"…"}]}.',
+                  "When a separate caption helps fulfill the guidance, move character-specific details from the draft into one caption per visible subject, including solo subjects. Use a short descriptive name if the draft gives no name. Keep counts, shared actions, composition and setting in the main prompt.",
+                  `Return at most ${captionLimit} captions. Use an empty array when no separate caption is needed. Preserve the draft's characters.`,
+                  ...NOVELAI_CHARACTER_PROMPT_RULES,
+                  'Omit "position" unless the layout is clear and you can give both x and y as numbers.',
+                ]),
+          ]
+        : hasDraftCaptions
+          ? [
+              'This image model has no native character prompts. Each character caption is appended to the main prompt as "name: prompt", so apply changes to the main, negative and character prompts where relevant, and keep them consistent.',
+              'Return only JSON in the format {"prompt":"…","negativePrompt":"…","characterPrompts":[{"id":0,"prompt":"…","negativePrompt":"…"}]}.',
+              "Return one entry for each input character with the same id. Do not add or remove characters; describe any new character in the main prompt.",
+            ]
+          : [
+              "Apply changes to the main and negative prompts where relevant. Keep character descriptions in the main prompt.",
+              'Return only JSON in the format {"prompt":"…","negativePrompt":"…"}.',
+            ]),
+      "Use an empty string for any negative prompt that should be blank.",
+      "Image prompt instructions apply to the strings inside this JSON format.",
+    ].join("\n"),
+    imageConnection?.imagePromptInstructions,
+  );
+  logDebugOverride(
+    input.debugMode || isDebugAgentsEnabled(),
+    "[debug/gallery/regenerate/prompt] system:\n%s\nuser:\n%s",
+    systemPrompt,
+    userPrompt,
+  );
+  const rejectRewrite = (error: string) => {
+    logger.warn("[gallery/regenerate/prompt] Rewrite failed for chat %s: %s", chatId, error);
+    return reply.status(502).send({ error });
+  };
+  const messages: ChatMessage[] = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userPrompt },
+  ];
+  let result;
+  try {
+    signal.throwIfAborted();
+    result = await runtime.provider.chatComplete(messages, {
+      model: runtime.model,
+      ...(runtime.suppressModelParameters ? {} : runtime.resolveAgentPromptOptions(visibleMaxTokens, messages, 0.55)),
+      suppressModelParameters: runtime.suppressModelParameters,
+      preserveContext: true,
+      enableCaching: runtime.enableCaching,
+      anthropicExtendedCacheTtl: runtime.anthropicExtendedCacheTtl,
+      signal,
+    });
+  } catch {
+    return rejectRewrite("The Prompt Model request failed. Try again or check its connection.");
+  }
+  if (result.finishReason === "length") {
+    return rejectRewrite(
+      "The Prompt Model reached its output limit. Increase the limit or shorten the draft and try again.",
+    );
+  }
+  const raw = (result.content ?? "").replace(/^\s*<think>[\s\S]*?<\/think>/i, "").trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw)?.[1] ?? raw;
+  // Repair syntax only when the model supplied an object with a closing brace.
+  const json = fenced.match(/\{[\s\S]*\}/)?.[0];
+  const parsed = json ? tryParseJsonRecord(json) : null;
+  if (!parsed) return rejectRewrite("The Prompt Model did not return a valid JSON object. Try revising again.");
+
+  const invalidFields = "The Prompt Model returned missing or invalid prompt fields. Try revising again.";
+  if (captionLimit === 0 && !hasDraftCaptions) {
+    const base = rewrittenGalleryBasePromptSchema.safeParse(parsed);
+    if (!base.success) return rejectRewrite(invalidFields);
+    return { ...base.data, characterPrompts: [] };
+  }
+  if (captionLimit === 0) {
+    // Revised in place: names and positions stay, so the captions still work if the user switches back to NovelAI.
+    const revision = rewrittenGalleryImagePromptSchema.safeParse(parsed);
+    if (!revision.success) return rejectRewrite(invalidFields);
+    const byId = new Map(revision.data.characterPrompts.map((character) => [character.id, character]));
+    if (
+      byId.size !== input.characterPrompts.length ||
+      revision.data.characterPrompts.length !== byId.size ||
+      input.characterPrompts.some((_, id) => !byId.has(id))
+    ) {
+      return rejectRewrite("The Prompt Model returned missing, duplicate, or extra character IDs. Try revising again.");
+    }
+    return {
+      prompt: revision.data.prompt,
+      negativePrompt: revision.data.negativePrompt,
+      characterPrompts: input.characterPrompts.map((original, id) => {
+        const { prompt, negativePrompt } = byId.get(id)!;
+        return { ...original, prompt, negativePrompt };
+      }),
+    };
+  }
+  if (Array.isArray(parsed.characterPrompts) && parsed.characterPrompts.length > captionLimit) {
+    return rejectRewrite(
+      `The Prompt Model returned ${parsed.characterPrompts.length} character prompts, but this NovelAI model accepts up to ${captionLimit}. Ask for fewer characters or select another image model.`,
+    );
+  }
+  if (!hasDraftCaptions) {
+    const extracted = extractedGalleryImagePromptSchema.safeParse(parsed);
+    if (!extracted.success) return rejectRewrite(invalidFields);
+    return extracted.data;
+  }
+  const revision = rewrittenGalleryImagePromptSchema.safeParse(parsed);
+  if (!revision.success) return rejectRewrite(invalidFields);
+  const revised = revision.data;
+  const byId = new Map(revised.characterPrompts.map((character) => [character.id, character]));
+  if (
+    byId.size < input.characterPrompts.length ||
+    byId.size !== revised.characterPrompts.length ||
+    revised.characterPrompts.some((_, id) => !byId.has(id))
+  ) {
+    return rejectRewrite(
+      "The Prompt Model returned missing, duplicate, or out-of-sequence character IDs. Try revising again.",
+    );
+  }
+  return {
+    prompt: revised.prompt,
+    negativePrompt: revised.negativePrompt,
+    characterPrompts: Array.from({ length: byId.size }, (_, id) => {
+      const original = input.characterPrompts[id];
+      const { name, prompt, negativePrompt, position } = byId.get(id)!;
+      return {
+        name: original?.name ?? name ?? `Character ${id + 1}`,
+        prompt,
+        negativePrompt,
+        position: position ?? original?.position,
+      };
+    }),
+  };
 }
 
 export async function galleryRoutes(app: FastifyInstance) {
@@ -861,6 +1106,7 @@ export async function galleryRoutes(app: FastifyInstance) {
     const mentioned = namesMentionedByPart(withoutQuotedSpeech(promptText), members);
     const cast = await resolveIllustratorCharacterReferences({
       charactersStore: characters,
+      chatProjection: { chatId: chat.id, getById: characters.getById },
       chatCharacters,
       persona,
       requestedNames: members.filter(({ id }) => mentioned.has(id)).map(({ name }) => name),
@@ -1804,11 +2050,11 @@ export async function galleryRoutes(app: FastifyInstance) {
           },
         );
         // A sentence of the guidance the writer copied word for word is not image-model text (#7357).
-        imagePrompt = removeCopiedPromptGuidance((promptResult.content ?? "").trim(), [
-          styleGuidance,
-          imageConn.imagePromptInstructions,
-          characterImageInstructions,
-        ]);
+        imagePrompt = removeCopiedPromptGuidance(
+          (promptResult.content ?? "").trim(),
+          [styleGuidance, imageConn.imagePromptInstructions, characterImageInstructions],
+          { promptMode: findImageStyleProfile(imageSettings.styleProfiles, styleProfileId).promptMode },
+        );
       } catch (err) {
         logger.warn(err, "[gallery/selfie] Failed to build selfie image prompt for chat %s", chatId);
         const message = err instanceof Error ? err.message : "Failed to build selfie prompt";
@@ -1837,6 +2083,7 @@ export async function galleryRoutes(app: FastifyInstance) {
     if (selfieUseAvatarReferences || selfieIncludeCharacterAppearance) {
       const referenceResolution = await resolveIllustratorCharacterReferences({
         charactersStore: characters,
+        chatProjection: { chatId, getById: characters.getById },
         characterGallery,
         chatCharacters: [
           {
@@ -1966,9 +2213,10 @@ export async function galleryRoutes(app: FastifyInstance) {
           height,
           generation: buildChatImageGenerationRecord({
             prompt: providerPrompt,
-            connectionId: imageConn.id,
+            connectionId: imageResult.effectiveConnection?.connectionId ?? imageConn.id,
             negativePrompt: providerNegativePrompt,
             referenceCharacterIds: referenceImages ? [character.id] : [],
+            seed: imageResult.seed,
           }),
         });
         if (!image) throw new Error("Generated selfie metadata could not be saved");
@@ -1976,6 +2224,7 @@ export async function galleryRoutes(app: FastifyInstance) {
           enabled: imageSettings.autoSaveToGalleries,
           sourceFilePath: filePath,
           sourceChatImageId: image.id,
+          generation: image.generation,
           characterIds: [character.id],
           characterGallery,
           personaGallery,
@@ -2107,6 +2356,7 @@ export async function galleryRoutes(app: FastifyInstance) {
           imageDefaults: context.imageDefaults,
           quality: resolveConnectionImageQuality(context.imageConnection),
           signal,
+          sceneBackground: true,
           fallback: context.imageFallback,
         },
       );
@@ -2124,6 +2374,7 @@ export async function galleryRoutes(app: FastifyInstance) {
           prompt: compiledPrompt.prompt,
           connectionId: context.imageConnection.id,
           negativePrompt: compiledPrompt.negativePrompt,
+          seed: generated.seed,
         }),
       });
       if (!image) throw new Error("Generated Gallery image metadata could not be saved");
@@ -2146,223 +2397,6 @@ export async function galleryRoutes(app: FastifyInstance) {
   });
 
   // Revise the editor's current draft. Only the image regeneration route saves and swaps images.
-  // Revise an image prompt draft with the chat's Prompt Model. Roleplay images and Professor Mari's share it; hers go
-  // out without character captions, so `captions: false` keeps the rewrite from adding any.
-  const reviseImagePromptDraft = async (
-    reply: FastifyReply,
-    chat: NonNullable<Awaited<ReturnType<typeof chats.getById>>>,
-    input: z.infer<typeof rewriteGalleryImagePromptSchema>,
-    recordedConnectionId: string | null | undefined,
-    options: { captions: boolean } = { captions: true },
-  ) => {
-    const chatId = chat.id;
-    const metadata = parseChatMetadata(chat.metadata);
-    const connections = createConnectionsStorage(app.db);
-    const imageConnection = await resolveRegenerationImageConnection(
-      app,
-      connections,
-      chat.mode,
-      metadata,
-      input.connectionId,
-      recordedConnectionId,
-    );
-    if (input.connectionId && !imageConnection) {
-      return reply.status(400).send({ error: "That image connection no longer exists." });
-    }
-
-    const imageTarget = imageConnection ? resolveGalleryImageTarget(imageConnection) : null;
-    const captionLimit = options.captions && imageTarget ? resolveGalleryCaptionLimit(imageTarget) : 0;
-    const captionLimitError = galleryCaptionLimitError(captionLimit, input.characterPrompts.length);
-    if (captionLimitError) return reply.status(400).send({ error: captionLimitError });
-    const hasDraftCaptions = input.characterPrompts.length > 0;
-    const userPrompt = JSON.stringify({
-      prompt: input.prompt,
-      negativePrompt: input.negativePrompt,
-      // Without native captions, generation appends them to the prompt, so the model revises them too.
-      ...(captionLimit > 0 || hasDraftCaptions
-        ? { characterPrompts: input.characterPrompts.map((character, id) => ({ ...character, id })) }
-        : {}),
-      guidance: input.guidance ?? "",
-    });
-    if (userPrompt.length > 24_000) {
-      return reply
-        .status(400)
-        .send({ error: "This prompt draft is too long for AI rewriting. Shorten the draft and try again." });
-    }
-
-    let runtime;
-    let visibleMaxTokens;
-    try {
-      const illustrator = await createAgentsStorage(app.db).getByType("illustrator");
-      visibleMaxTokens = normalizeAgentMaxTokens(parseJsonRecord(illustrator?.settings).maxTokens);
-      const promptConnectionId =
-        readTrimmedString(metadata.illustratorPromptConnectionId) ??
-        readTrimmedString(illustrator?.connectionId) ??
-        resolveAgentsDefaultConnectionId({
-          useLocalSidecarAsAgentsDefault: sidecarModelService.getConfig().useAsAgentsDefault,
-          localSidecarAvailable: sidecarModelService.getConfiguredModelRef() !== null,
-          rowDefaultConnectionId: (await connections.getDefaultForAgents())?.id ?? null,
-        }) ??
-        chat.connectionId;
-      runtime = await resolveIllustratorPromptRuntime({
-        chatMetadata: metadata,
-        defaultConnection: null,
-        defaultConnectionId: promptConnectionId,
-        connections,
-        resolveBaseUrl,
-      });
-    } catch {
-      logger.warn("[gallery/regenerate/prompt] Prompt Model unavailable for chat %s", chatId);
-      return reply
-        .status(400)
-        .send({ error: "The Prompt Model is unavailable. Check the Illustrator and Agents model settings." });
-    }
-
-    const systemPrompt = appendImagePromptInstructions(
-      [
-        "Revise this existing image-generation draft according to the guidance field.",
-        "Preserve the draft's subject, details, style and prompt syntax except where the guidance requests changes.",
-        "If guidance is empty, offer alternate wording that faithfully describes the same image.",
-        ...(captionLimit > 0
-          ? [
-              "This image connection supports native NovelAI character prompts. Apply changes to the main, negative and character prompts where relevant. Keep the main scene and individual character captions separate.",
-              ...(hasDraftCaptions
-                ? [
-                    'Return only JSON in the format {"prompt":"…","negativePrompt":"…","characterPrompts":[{"id":0,"prompt":"…","negativePrompt":"…"}]}.',
-                    "Return one entry for each input character with the same id. Add entries only for new characters requested in the guidance. For each new character, include a short name and assign the next unused id starting at the number of input characters. Update the main prompt's character counts and shared actions as needed.",
-                    `Return at most ${captionLimit} captions in total.`,
-                    "Omit position to keep an existing character's placement or leave a new character's placement automatic. If the guidance requests placement, include position as an object with numeric x and y between 0 and 1, where x runs left to right and y runs top to bottom.",
-                  ]
-                : [
-                    'Return only JSON in the format {"prompt":"…","negativePrompt":"…","characterPrompts":[{"name":"…","prompt":"…","negativePrompt":"…"}]}.',
-                    "When a separate caption helps fulfill the guidance, move character-specific details from the draft into one caption per visible subject, including solo subjects. Use a short descriptive name if the draft gives no name. Keep counts, shared actions, composition and setting in the main prompt.",
-                    `Return at most ${captionLimit} captions. Use an empty array when no separate caption is needed. Preserve the draft's characters.`,
-                    ...NOVELAI_CHARACTER_PROMPT_RULES,
-                    'Omit "position" unless the layout is clear and you can give both x and y as numbers.',
-                  ]),
-            ]
-          : hasDraftCaptions
-            ? [
-                'This image model has no native character prompts. Each character caption is appended to the main prompt as "name: prompt", so apply changes to the main, negative and character prompts where relevant, and keep them consistent.',
-                'Return only JSON in the format {"prompt":"…","negativePrompt":"…","characterPrompts":[{"id":0,"prompt":"…","negativePrompt":"…"}]}.',
-                "Return one entry for each input character with the same id. Do not add or remove characters; describe any new character in the main prompt.",
-              ]
-            : [
-                "Apply changes to the main and negative prompts where relevant. Keep character descriptions in the main prompt.",
-                'Return only JSON in the format {"prompt":"…","negativePrompt":"…"}.',
-              ]),
-        "Use an empty string for any negative prompt that should be blank.",
-        "Image prompt instructions apply to the strings inside this JSON format.",
-      ].join("\n"),
-      imageConnection?.imagePromptInstructions,
-    );
-    logDebugOverride(
-      input.debugMode || isDebugAgentsEnabled(),
-      "[debug/gallery/regenerate/prompt] system:\n%s\nuser:\n%s",
-      systemPrompt,
-      userPrompt,
-    );
-    const rejectRewrite = (error: string) => {
-      logger.warn("[gallery/regenerate/prompt] Rewrite failed for chat %s: %s", chatId, error);
-      return reply.status(502).send({ error });
-    };
-    const messages: ChatMessage[] = [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt },
-    ];
-    let result;
-    try {
-      result = await runtime.provider.chatComplete(messages, {
-        model: runtime.model,
-        ...(runtime.suppressModelParameters ? {} : runtime.resolveAgentPromptOptions(visibleMaxTokens, messages, 0.55)),
-        suppressModelParameters: runtime.suppressModelParameters,
-        preserveContext: true,
-        enableCaching: runtime.enableCaching,
-        anthropicExtendedCacheTtl: runtime.anthropicExtendedCacheTtl,
-        signal: createResponseAbortSignal(reply, IMAGE_PROMPT_REWRITE_TIMEOUT_MS, "Gallery prompt rewriting"),
-      });
-    } catch {
-      return rejectRewrite("The Prompt Model request failed. Try again or check its connection.");
-    }
-    if (result.finishReason === "length") {
-      return rejectRewrite(
-        "The Prompt Model reached its output limit. Increase the limit or shorten the draft and try again.",
-      );
-    }
-    const raw = (result.content ?? "").replace(/^\s*<think>[\s\S]*?<\/think>/i, "").trim();
-    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw)?.[1] ?? raw;
-    // Repair syntax only when the model supplied an object with a closing brace.
-    const json = fenced.match(/\{[\s\S]*\}/)?.[0];
-    const parsed = json ? tryParseJsonRecord(json) : null;
-    if (!parsed) return rejectRewrite("The Prompt Model did not return a valid JSON object. Try revising again.");
-
-    const invalidFields = "The Prompt Model returned missing or invalid prompt fields. Try revising again.";
-    if (captionLimit === 0 && !hasDraftCaptions) {
-      const base = rewrittenGalleryBasePromptSchema.safeParse(parsed);
-      if (!base.success) return rejectRewrite(invalidFields);
-      return { ...base.data, characterPrompts: [] };
-    }
-    if (captionLimit === 0) {
-      // Revised in place: names and positions stay, so the captions still work if the user switches back to NovelAI.
-      const revision = rewrittenGalleryImagePromptSchema.safeParse(parsed);
-      if (!revision.success) return rejectRewrite(invalidFields);
-      const byId = new Map(revision.data.characterPrompts.map((character) => [character.id, character]));
-      if (
-        byId.size !== input.characterPrompts.length ||
-        revision.data.characterPrompts.length !== byId.size ||
-        input.characterPrompts.some((_, id) => !byId.has(id))
-      ) {
-        return rejectRewrite(
-          "The Prompt Model returned missing, duplicate, or extra character IDs. Try revising again.",
-        );
-      }
-      return {
-        prompt: revision.data.prompt,
-        negativePrompt: revision.data.negativePrompt,
-        characterPrompts: input.characterPrompts.map((original, id) => {
-          const { prompt, negativePrompt } = byId.get(id)!;
-          return { ...original, prompt, negativePrompt };
-        }),
-      };
-    }
-    if (Array.isArray(parsed.characterPrompts) && parsed.characterPrompts.length > captionLimit) {
-      return rejectRewrite(
-        `The Prompt Model returned ${parsed.characterPrompts.length} character prompts, but this NovelAI model accepts up to ${captionLimit}. Ask for fewer characters or select another image model.`,
-      );
-    }
-    if (!hasDraftCaptions) {
-      const extracted = extractedGalleryImagePromptSchema.safeParse(parsed);
-      if (!extracted.success) return rejectRewrite(invalidFields);
-      return extracted.data;
-    }
-    const revision = rewrittenGalleryImagePromptSchema.safeParse(parsed);
-    if (!revision.success) return rejectRewrite(invalidFields);
-    const revised = revision.data;
-    const byId = new Map(revised.characterPrompts.map((character) => [character.id, character]));
-    if (
-      byId.size < input.characterPrompts.length ||
-      byId.size !== revised.characterPrompts.length ||
-      revised.characterPrompts.some((_, id) => !byId.has(id))
-    ) {
-      return rejectRewrite(
-        "The Prompt Model returned missing, duplicate, or out-of-sequence character IDs. Try revising again.",
-      );
-    }
-    return {
-      prompt: revised.prompt,
-      negativePrompt: revised.negativePrompt,
-      characterPrompts: Array.from({ length: byId.size }, (_, id) => {
-        const original = input.characterPrompts[id];
-        const { name, prompt, negativePrompt, position } = byId.get(id)!;
-        return {
-          name: original?.name ?? name ?? `Character ${id + 1}`,
-          prompt,
-          negativePrompt,
-          position: position ?? original?.position,
-        };
-      }),
-    };
-  };
 
   // Revise the editor's current draft. Only the image regeneration route saves and swaps images.
   app.post<{ Params: { chatId: string; imageId: string } }>(
@@ -2377,6 +2411,7 @@ export async function galleryRoutes(app: FastifyInstance) {
       const original = await storage.getById(imageId, chatId);
       if (!original) return notFound(reply, "Image not found");
       return reviseImagePromptDraft(
+        app,
         reply,
         chat,
         input,
@@ -2395,7 +2430,11 @@ export async function galleryRoutes(app: FastifyInstance) {
   app.get<{ Params: { assetId: string } }>("/mari-images/assets/:assetId", async (req, reply) => {
     const asset = await getMariPreviewAsset(req.params.assetId);
     if (!asset) return notFound(reply, "Image not found");
-    return { asset, regenerable: isMariPreviewAssetRegenerable(asset) };
+    const seed = asset.seed ?? (await readMariPreviewAssetSeed(asset));
+    return {
+      asset: seed !== undefined && asset.seed === undefined ? { ...asset, seed } : asset,
+      regenerable: isMariPreviewAssetRegenerable(asset),
+    };
   });
 
   app.post<{ Params: { assetId: string } }>("/mari-images/assets/:assetId/regenerate/prompt", async (req, reply) => {
@@ -2404,59 +2443,104 @@ export async function galleryRoutes(app: FastifyInstance) {
     if (!chat) return notFound(reply, "Chat not found");
     const asset = await getMariPreviewAsset(req.params.assetId);
     if (!asset) return notFound(reply, "Image not found");
-    return reviseImagePromptDraft(reply, chat, draft, asset.connectionId, { captions: false });
+    return reviseImagePromptDraft(app, reply, chat, draft, asset.connectionId);
   });
 
   // The new asset replaces the old one in the reply it was opened from (#9387); the old file stays in the manifest.
-  app.post<{ Params: { assetId: string } }>("/mari-images/assets/:assetId/regenerate", async (req, reply) => {
-    const { assetId } = req.params;
-    const input = regenerateMariImageSchema.parse(req.body);
-    if (input.messageId && !input.chatId) return reply.status(400).send({ error: "messageId needs chatId" });
-    const chat = input.chatId ? await getMariChat(input.chatId) : null;
-    if (input.chatId && !chat) return notFound(reply, "Chat not found");
-    logDebugOverride(
-      input.debugMode || isDebugAgentsEnabled(),
-      "[debug/gallery/mari-images/regenerate] final prompt:\n%s",
-      input.prompt,
-    );
+  app.post<{ Params: { assetId: string } }>(
+    "/mari-images/assets/:assetId/regenerate",
+    { config: { rateLimit: GALLERY_IMAGE_REGENERATE_RATE_LIMIT } },
+    async (req, reply) => {
+      const { assetId } = req.params;
+      const input = regenerateMariImageSchema.parse(req.body);
+      if (input.messageId && !input.chatId) return reply.status(400).send({ error: "messageId needs chatId" });
+      const chat = input.chatId ? await getMariChat(input.chatId) : null;
+      if (input.chatId && !chat) return notFound(reply, "Chat not found");
+      const debugOverrideEnabled = input.debugMode || isDebugAgentsEnabled();
+      logDebugOverride(debugOverrideEnabled, "[debug/gallery/mari-images/regenerate] final prompt:\n%s", input.prompt);
+      if (input.editMode || input.reuseSeed) {
+        logDebugOverride(
+          debugOverrideEnabled,
+          "[debug/gallery/mari-images/regenerate] editMode=%s strength=%s noise=%s reuseSeed=%s",
+          input.editMode ?? "standard",
+          input.strength ?? "default",
+          input.noise ?? "default",
+          Boolean(input.reuseSeed),
+        );
+      }
 
-    let result;
-    try {
-      result = await getMariImagesService(app.db).regeneratePreviewAsset(assetId, {
-        prompt: input.prompt,
-        negativePrompt: input.negativePrompt,
-        connectionId: input.connectionId,
-      });
-    } catch (err) {
-      logger.warn(err, "[gallery/mari-images/regenerate] Regenerating Mari image %s failed", assetId);
-      return reply.status(502).send({ error: err instanceof Error ? err.message : "Image regeneration failed" });
-    }
-    if (!result) return notFound(reply, "Image not found");
+      let result;
+      try {
+        result = await getMariImagesService(app.db).regeneratePreviewAsset(assetId, {
+          prompt: input.prompt,
+          negativePrompt: input.negativePrompt,
+          characterPrompts: input.characterPrompts,
+          connectionId: input.connectionId,
+          editMode: input.editMode,
+          maskImage: input.maskImage,
+          strength: input.strength,
+          noise: input.noise,
+          reuseSeed: input.reuseSeed,
+          debugMode: input.debugMode,
+        });
+      } catch (err) {
+        if (err instanceof MariImageValidationError || err instanceof NovelAiEditInputError) {
+          return reply.status(400).send({ error: err.message });
+        }
+        logger.warn(err, "[gallery/mari-images/regenerate] Regenerating Mari image %s failed", assetId);
+        return reply.status(502).send({ error: err instanceof Error ? err.message : "Image regeneration failed" });
+      }
+      if (!result) return notFound(reply, "Image not found");
 
-    const swapped =
-      chat && input.messageId
-        ? await swapMariPreviewAssetInMessage(app.db, chat.id, input.messageId, result.previous, result.asset)
-        : null;
-    logger.info(
-      "[gallery/mari-images/regenerate] Regenerated Mari image %s as %s (message swapped: %s)",
-      assetId,
-      result.asset.id,
-      !!swapped,
-    );
-    return {
-      asset: result.asset,
-      regenerable: isMariPreviewAssetRegenerable(result.asset),
-      replacedMessageIds: swapped ? [input.messageId] : [],
-      // What the swap wrote, so her window patches its own transcript with exactly the stored text.
-      replacedMessages: swapped && input.messageId ? [{ id: input.messageId, ...swapped }] : [],
-    };
-  });
+      const swapped =
+        chat && input.messageId
+          ? await swapMariPreviewAssetInMessage(app.db, chat.id, input.messageId, result.previous, result.asset)
+          : null;
+      logger.info(
+        "[gallery/mari-images/regenerate] Regenerated Mari image %s as %s (message swapped: %s)",
+        assetId,
+        result.asset.id,
+        !!swapped,
+      );
+      return {
+        asset: result.asset,
+        regenerable: isMariPreviewAssetRegenerable(result.asset),
+        replacedMessageIds: swapped ? [input.messageId] : [],
+        // What the swap wrote, so her window patches its own transcript with exactly the stored text.
+        replacedMessages: swapped && input.messageId ? [{ id: input.messageId, ...swapped }] : [],
+      };
+    },
+  );
+
+  // Share the exact inherited connection with the editor without exposing connection credentials.
+  app.get<{ Params: { chatId: string; imageId: string } }>(
+    "/:chatId/images/:imageId/edit-connection",
+    async (req, reply) => {
+      const { chatId, imageId } = req.params;
+      if (!isValidChatId(chatId)) return reply.status(400).send({ error: "Invalid chatId" });
+      const chat = await chats.getById(chatId);
+      if (!chat) return notFound(reply, "Chat not found");
+      const image = await storage.getById(imageId, chatId);
+      if (!image) return notFound(reply, "Image not found");
+      const record = parseChatImageGenerationRecord(image.generation);
+      const connection = await resolveRegenerationImageConnection(
+        app,
+        createConnectionsStorage(app.db),
+        chat.mode,
+        parseChatMetadata(chat.metadata),
+        undefined,
+        record?.connectionId,
+      );
+      return { connectionId: connection?.id ?? null };
+    },
+  );
 
   // Regenerate an existing image from its final request, optionally edited (#7767). The new image
   // replaces the old one wherever a message or storyboard frame shows it; the old one stays in the
   // gallery.
   app.post<{ Params: { chatId: string; imageId: string } }>(
     "/:chatId/images/:imageId/regenerate",
+    { config: { rateLimit: GALLERY_IMAGE_REGENERATE_RATE_LIMIT } },
     async (req, reply) => {
       const { chatId, imageId } = req.params;
       if (!isValidChatId(chatId)) return reply.status(400).send({ error: "Invalid chatId" });
@@ -2492,6 +2576,36 @@ export async function galleryRoutes(app: FastifyInstance) {
       const imageTarget = resolveGalleryImageTarget(imageConnection);
       const { imageModel, imageBaseUrl, imageSource, imageServiceHint } = imageTarget;
       const imageFallback = await resolveImageConnectionFallback(connectionsStore, imageConnection.id);
+      const editError = imageEditValidationError(
+        { source: imageSource, baseUrl: imageBaseUrl, serviceHint: imageServiceHint, model: imageModel },
+        input,
+      );
+      if (editError) return reply.status(400).send({ error: editError });
+
+      let sourceBuffer: Buffer | null = null;
+      if (input.editMode || (input.reuseSeed && record?.seed === undefined)) {
+        const sourcePath = resolveGalleryImagePath(original);
+        if (sourcePath) {
+          try {
+            sourceBuffer = await readFile(sourcePath);
+          } catch {
+            sourceBuffer = null;
+          }
+        }
+        if (input.editMode && !sourceBuffer) {
+          return reply.status(400).send({ error: "The original image file is no longer available on disk." });
+        }
+      }
+
+      let seedOverride: number | undefined;
+      if (input.reuseSeed) {
+        const recoveredSeed = record?.seed ?? (sourceBuffer ? readNovelAiPngSeed(sourceBuffer) : null);
+        if (recoveredSeed === null) {
+          return reply.status(400).send({ error: "No original seed was found for this image." });
+        }
+        seedOverride = recoveredSeed;
+      }
+
       const width = original.width ?? imageSettings.illustration.width;
       const height = original.height ?? imageSettings.illustration.height;
       const negativePrompt = (input.negativePrompt ?? record?.negativePrompt ?? "").trim();
@@ -2508,25 +2622,34 @@ export async function galleryRoutes(app: FastifyInstance) {
         personaSource: null,
         locationImageId: null,
       };
-      const locationImage = references.locationImageId
-        ? await readSpatialLocationReferenceImageById({
-            db: app.db,
-            chatId,
-            referenceImageId: references.locationImageId,
-          })
-        : null;
-      const referenceImages = mergeSpatialLocationReferenceImages(
-        locationImage,
-        await readRecordedReferenceImages({
-          characterIds: references.characterIds,
-          personaId: references.personaId,
-          personaSource: references.personaSource,
-          charactersStore: characters,
-          characterGallery,
-          personaGallery,
-        }),
-        6,
-      );
+      // Sent and recorded only on a connection that takes entry pictures, so the record names what was sent (#9698).
+      const lorebookImagePaths =
+        input.editMode || !imageConnectionTakesEntryPictures(imageConnection)
+          ? undefined
+          : references.lorebookImagePaths;
+      let referenceImages: string[] = [];
+      if (!input.editMode) {
+        const locationImage = references.locationImageId
+          ? await readSpatialLocationReferenceImageById({
+              db: app.db,
+              chatId,
+              referenceImageId: references.locationImageId,
+            })
+          : null;
+        referenceImages = mergeSpatialLocationReferenceImages(
+          locationImage,
+          await readRecordedReferenceImages({
+            characterIds: references.characterIds,
+            personaId: references.personaId,
+            personaSource: references.personaSource,
+            lorebookImagePaths,
+            charactersStore: characters,
+            characterGallery,
+            personaGallery,
+          }),
+          6,
+        );
+      }
 
       const debugOverrideEnabled = input.debugMode || isDebugAgentsEnabled();
       logDebugOverride(debugOverrideEnabled, "[debug/gallery/regenerate] final prompt:\n%s", input.prompt);
@@ -2540,12 +2663,20 @@ export async function galleryRoutes(app: FastifyInstance) {
           debugJson(characterPrompts),
         );
       }
+      if (input.editMode || seedOverride !== undefined) {
+        logDebugOverride(
+          debugOverrideEnabled,
+          "[debug/gallery/regenerate] editMode=%s strength=%s noise=%s seedOverride=%s",
+          input.editMode ?? "standard",
+          input.strength ?? "default",
+          input.noise ?? "default",
+          seedOverride ?? "random",
+        );
+      }
 
       const signal = createResponseAbortSignal(reply, SCENE_VIDEO_GENERATION_TIMEOUT_MS, "Gallery image regeneration");
       let savedFilePath: string | null = null;
       let savedImageId: string | null = null;
-      // Swaps already applied, undone in reverse if a later step fails so a retry starts clean.
-      const undoSwaps: Array<() => Promise<unknown>> = [];
       try {
         const generated = await generateImage(
           imageSource,
@@ -2562,13 +2693,27 @@ export async function galleryRoutes(app: FastifyInstance) {
             comfyWorkflow: imageConnection.comfyuiWorkflow || undefined,
             imageDefaults,
             quality: resolveConnectionImageQuality(imageConnection),
-            ...(referenceImages.length > 0 ? { referenceImages } : {}),
+            ...(input.editMode
+              ? {
+                  editMode: input.editMode,
+                  sourceImage: sourceBuffer!.toString("base64"),
+                  ...(input.editMode === "infill"
+                    ? { maskImage: input.maskImage, addOriginalImage: true }
+                    : { noise: input.noise }),
+                  strength: input.strength,
+                }
+              : referenceImages.length > 0
+                ? { referenceImages }
+                : {}),
+            ...(seedOverride !== undefined ? { seedOverride } : {}),
             ...(characterPrompts.length > 0 ? { characterPrompts } : {}),
             signal,
             debugMode: input.debugMode,
             fallback: imageFallback,
           },
         );
+        const savedWidth = generated.width ?? width;
+        const savedHeight = generated.height ?? height;
         const filePath = saveImageToDisk(chatId, generated.base64, generated.ext, { shared: true });
         savedFilePath = filePath;
         const prompt = generated.effectivePrompt ?? input.prompt;
@@ -2580,75 +2725,40 @@ export async function galleryRoutes(app: FastifyInstance) {
           prompt,
           provider,
           model,
-          width,
-          height,
+          width: savedWidth,
+          height: savedHeight,
           generation: buildChatImageGenerationRecord({
             prompt: input.prompt,
-            connectionId: imageConnection.id,
+            connectionId: generated.effectiveConnection?.connectionId ?? imageConnection.id,
             negativePrompt,
             characterPrompts,
-            referenceCharacterIds: references.characterIds,
-            referencePersonaId: references.personaId,
-            referencePersonaSource: references.personaSource,
-            locationImageId: references.locationImageId,
+            referenceCharacterIds: input.editMode ? [] : references.characterIds,
+            referencePersonaId: input.editMode ? null : references.personaId,
+            referencePersonaSource: input.editMode ? null : references.personaSource,
+            locationImageId: input.editMode ? null : references.locationImageId,
+            lorebookImagePaths,
+            seed: generated.seed,
           }),
         });
         if (!image) throw new Error("Regenerated image metadata could not be saved");
         savedImageId = image.id;
 
-        const url = buildGalleryImageUrl(image, chatId);
-        const attachmentPatch = { url, prompt, galleryId: image.id };
-        const restorePatch = {
-          url: buildGalleryImageUrl(original, chatId),
-          prompt: original.prompt,
-          galleryId: original.id,
-        };
-        // Every message showing the image is updated, in its active mirror or an inactive swipe;
-        // the message it was opened from (if any) goes first.
-        const mentionsImage = (row: { extra: unknown }) =>
-          (typeof row.extra === "string" ? row.extra : JSON.stringify(row.extra ?? {})).includes(original.id);
-        const messages = await chats.listMessages(chatId);
-        const swipes = await chats.listSwipesByMessageIds(messages.map((message) => message.id));
-        const openedFrom = messages.some((message) => message.id === input.messageId) ? [input.messageId!] : [];
-        const candidateMessageIds = Array.from(
-          new Set([
-            ...openedFrom,
-            ...messages.filter(mentionsImage).map((message) => message.id),
-            ...swipes.filter(mentionsImage).map((swipe) => swipe.messageId),
-          ]),
-        );
-        const replacedMessageIds: string[] = [];
-        for (const messageId of candidateMessageIds) {
-          if (await chats.replaceGalleryImageAttachment(messageId, original.id, attachmentPatch)) {
-            replacedMessageIds.push(messageId);
-            undoSwaps.push(() => chats.replaceGalleryImageAttachment(messageId, image.id, restorePatch));
-          }
-        }
-        const storyboards = createGameStoryboardsStorage(app.db);
-        const replacedKeyframeIds: string[] = [];
-        for (const keyframe of await storyboards.listKeyframesByChatImageId(chatId, original.id)) {
-          await storyboards.updateKeyframe(keyframe.id, { chatImageId: image.id });
-          replacedKeyframeIds.push(keyframe.id);
-          undoSwaps.push(() => storyboards.updateKeyframe(keyframe.id, { chatImageId: original.id }));
-        }
-        // Committed: nothing below may roll the swaps back.
-        undoSwaps.length = 0;
+        const selection = await selectChatImageVersion(app.db, chatId, image.id, original.id);
+        const { replacedMessageIds, replacedKeyframeIds } = selection;
+        // The gallery selection, message/swipe references and keyframes committed together.
         savedImageId = null;
         savedFilePath = null;
 
-        await persistGeneratedImageToEntityGalleries({
-          enabled: imageSettings.autoSaveToGalleries,
-          sourceFilePath: filePath,
-          sourceChatImageId: image.id,
-          characterIds: references.characterIds,
-          personaIds: references.personaId ? [references.personaId] : [],
-          characterGallery,
-          personaGallery,
-          prompt,
-          provider,
-          model,
-          width,
-          height,
+        await withChatImageVariantLock(chatId, async () => {
+          // Deletion may have won the queue after selection. Never recreate copies of a deleted version.
+          if (!(await storage.getById(image.id, chatId))) return;
+          await persistChatImageVersionToEntityGalleries(app.db, {
+            enabled: imageSettings.autoSaveToGalleries,
+            chatId,
+            imageId: image.id,
+            characterIds: references.characterIds,
+            personaIds: references.personaId ? [references.personaId] : [],
+          });
         }).catch((galleryErr) =>
           logger.warn(galleryErr, "[gallery/regenerate] Could not copy image %s to entity galleries", image.id),
         );
@@ -2661,20 +2771,8 @@ export async function galleryRoutes(app: FastifyInstance) {
           replacedMessageIds.length,
           replacedKeyframeIds.length,
         );
-        return { image: { ...image, url }, replacedMessageIds, replacedKeyframeIds };
+        return selection;
       } catch (err) {
-        let allUndone = true;
-        for (const undo of undoSwaps.reverse()) {
-          await undo().catch((undoErr) => {
-            allUndone = false;
-            logger.warn(undoErr, "[gallery/regenerate] Could not restore a reference to image %s", original.id);
-          });
-        }
-        // A reference that could not be restored still points at the new image, so keep it.
-        if (!allUndone) {
-          savedImageId = null;
-          savedFilePath = null;
-        }
         if (savedImageId) {
           await storage
             .remove(savedImageId, chatId)
@@ -2688,6 +2786,9 @@ export async function galleryRoutes(app: FastifyInstance) {
           } catch (cleanupErr) {
             logger.warn(cleanupErr, "[gallery/regenerate] Failed to clean up orphaned image file %s", savedFilePath);
           }
+        }
+        if (err instanceof NovelAiEditInputError) {
+          return reply.status(400).send({ error: err.message });
         }
         logger.warn(err, "[gallery/regenerate] Image regeneration failed for chat %s", chatId);
         return reply.status(502).send({
@@ -2896,6 +2997,27 @@ export async function galleryRoutes(app: FastifyInstance) {
     };
   });
 
+  app.post<{ Params: { chatId: string; imageId: string } }>("/:chatId/images/:imageId/select", async (req, reply) => {
+    const { chatId, imageId } = req.params;
+    if (!isValidChatId(chatId)) return reply.status(400).send({ error: "Invalid chatId" });
+    if (!(await storage.getById(imageId, chatId))) return notFound(reply, "Image not found");
+    return selectChatImageVersion(app.db, chatId, imageId);
+  });
+
+  app.delete<{ Params: { chatId: string; imageId: string } }>(
+    "/:chatId/images/:imageId/versions",
+    async (req, reply) => {
+      const { chatId, imageId } = req.params;
+      if (!isValidChatId(chatId)) return reply.status(400).send({ error: "Invalid chatId" });
+      const { scope } = z.object({ scope: z.enum(["version", "others", "stack"]) }).parse(req.query);
+      const { versionIds } = z.object({ versionIds: z.array(z.string()).min(1).optional() }).parse(req.body ?? {});
+      if (scope !== "version" && !versionIds)
+        return reply.status(400).send({ error: "Version confirmation is required" });
+      if (!(await storage.getById(imageId, chatId))) return notFound(reply, "Image not found");
+      return deleteChatImageVersions(app.db, chatId, imageId, scope, versionIds);
+    },
+  );
+
   app.delete<{ Params: { id: string } }>("/:id", async (req, reply) => {
     const { id } = req.params;
     // Optional chatId keeps the lazy store from loading the whole table for a bare-id lookup.
@@ -2905,7 +3027,7 @@ export async function galleryRoutes(app: FastifyInstance) {
       return notFound(reply, "Not found");
     }
 
-    const deleted = await deleteChatGalleryImageEverywhere({ db: app.db, image });
+    const deleted = await deleteChatImageVersions(app.db, image.chatId, image.id);
     return { success: true, ...deleted };
   });
 }

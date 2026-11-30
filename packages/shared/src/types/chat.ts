@@ -19,6 +19,7 @@ import type { AuthorNoteRole } from "./author-note-preset.js";
 import type {
   RoleplayCommandActivity,
   RoleplayCommandAudience,
+  RoleplayCommandNoticeDisplay,
   RoleplayCommandToggles,
   RoleplayDocument,
   RoleplayPrivateCommand,
@@ -476,6 +477,20 @@ export interface ChatMetadata {
   illustratorVideoMode?: IllustratorVideoMode | null;
   /** Whether Roleplay Illustrator may generate and activate a reusable background after a scene-location change. */
   illustratorAutoBackgroundsEnabled?: boolean;
+  /** Whether Illustrator repaints the active library background in the story's weather (made once per picture and weather, then reused). */
+  illustratorWeatherBackgroundsEnabled?: boolean;
+  /** Decision model reads every Roleplay reply for "the scene moves to a new place" (needs auto backgrounds). */
+  illustratorDecisionLocationCheck?: boolean;
+  /** Decision model reads every Roleplay reply for "the weather changes" (needs weather versions). */
+  illustratorDecisionWeatherCheck?: boolean;
+  /** The weather the Decision model last picked, for chats without a World State weather. */
+  illustratorDecisionWeather?: string | null;
+  /** Whether Illustrator repaints the active library background for the story's time of day (dawn, day, sunset, night; made once per picture and time, then reused). */
+  illustratorTimeBackgroundsEnabled?: boolean;
+  /** Decision model reads every Roleplay reply for "the time of day changes" (needs time of day versions). */
+  illustratorDecisionTimeCheck?: boolean;
+  /** The time of day the Decision model last picked, for chats without a World State time. */
+  illustratorDecisionTime?: string | null;
   /**
    * A decision model that reads pictures checks each Illustrator picture, selfie and weather version:
    * "retry" makes another when it does not match, "best_of_two" always makes two and keeps the better.
@@ -627,6 +642,11 @@ export interface ChatMetadata {
   manualTrackerAgentTypes?: Record<string, boolean>;
   /** Whether to recall memories from this chat during generation. Default: true for conversation/scenes, false for roleplay. */
   enableMemoryRecall?: boolean;
+  /**
+   * Memory Recall searches the whole chat, also messages the prompt still sends. Default false: it recalls only
+   * messages that no longer fit, so it adds nothing while the whole chat fits.
+   */
+  enableMemoryRecallWholeChat?: boolean;
   /** Discord webhook URL to mirror messages to a Discord channel. */
   discordWebhookUrl?: string;
   /** When true, Noodle timeline refreshes may include this chat's recent messages as generation context. */
@@ -669,6 +689,8 @@ export interface ChatMetadata {
   roleplayDmCommandsEnabled?: boolean;
   /** Hidden character commands are opt-in, independently of automatic agents. */
   roleplayCommandsEnabled?: boolean;
+  /** How roleplay command activity notices are shown under messages. Missing means "show". */
+  roleplayCommandNoticeDisplay?: RoleplayCommandNoticeDisplay;
   roleplayCommandToggles?: RoleplayCommandToggles;
   /** An actual group participant, used only for individual Roleplay generations. */
   roleplayCommandNarratorId?: string | null;
@@ -802,6 +824,8 @@ export interface ChatMetadata {
   gameCombatState?: import("./game.js").GameCombatStateSnapshot | null;
   /** Runtime override for combat presentation style (Pattern B). Takes effect next battle. */
   gameCombatStyle?: import("./game.js").GameCombatStyle;
+  /** How much of a battle is told in prose (battle narration). Absent means every blow. */
+  gameCombatNarration?: import("../features/combat-narration.js").CombatNarrationMode;
   /** Live tactical (grid) battle snapshot — restored on page refresh while a tactical fight is in progress. */
   gameTacticalCombatSnapshot?: import("../features/tactical-combat/types.js").TacticalCombatState | null;
   /** The ruleset this game was created on, pinned for the game's lifetime. Absent means

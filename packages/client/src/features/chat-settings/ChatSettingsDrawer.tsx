@@ -8,6 +8,7 @@ import { useTranslation, useTranslation as useUiTranslation } from "react-i18nex
 import { toast } from "sonner";
 import { ChatBranchesPanel } from "./ChatBranchesPanel";
 import { ChatMessageSearch } from "./ChatMessageSearch";
+import { ChatSettingsFind } from "./ChatSettingsFind";
 import { ChatWindowApplyAllButton, ChatWindowFavoriteButton } from "./ChatWindowFavoriteButton";
 import { listCombatStyles, resolveCombatStyle } from "../../components/game/combat-styles";
 import { AgentActivitySection } from "../../components/agents/AgentActivitySection";
@@ -37,6 +38,7 @@ import { changedId } from "../../components/characters/CharacterSelect";
 import { ChatSettingsSection as Section } from "./ChatSettingsSection";
 import { ActiveChatBackgroundPicker } from "../../components/panels/settings/BackgroundPicker";
 import { LocationBackgroundPins } from "./LocationBackgroundPins";
+import { MakeBackgroundVersion } from "./MakeBackgroundVersion";
 import { AdvancedParametersSection } from "./sections/AdvancedParametersSection";
 import { CardFieldAlternativesSection } from "./sections/CardFieldAlternativesSection";
 import { ChatNameSection } from "./sections/ChatNameSection";
@@ -59,6 +61,7 @@ import { RoleplayAgentsSection } from "./agents/RoleplayAgentsSection";
 import { createAgentSettingsRenderers } from "./agents/agent-settings-renderers";
 import { ConversationNotesSection } from "./sections/ConversationNotesSection";
 import { CombatStyleSection } from "./sections/CombatStyleSection";
+import { readCombatNarrationMode } from "@marinara-engine/shared";
 import { useGameRuleset } from "../../hooks/use-game-ruleset";
 import { isRulesetCombatFight } from "../../lib/ruleset-combat-bridge";
 import { resolvePersonaInlineNames } from "../../lib/inline-name-colors";
@@ -1778,6 +1781,9 @@ export function ChatSettingsDrawer({
             "@container flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pb-[calc(1rem+var(--mari-safe-area-inset-bottom,env(safe-area-inset-bottom)))]",
           )}
         >
+          {/* Search this chat's settings, and the sections pinned to Quick Access (#9955). */}
+          <ChatSettingsFind mode={chatMode} />
+
           {/* Settings profile bar — hidden in Game Mode. Scene chats keep it, but scene instructions stay chat-owned. */}
           {modeSettingsSurfaces.showSettingsProfiles && (
             <SettingsProfilesSection
@@ -2208,6 +2214,9 @@ export function ChatSettingsDrawer({
               help={localizeUi("chat.settings.backgroundHelp")}
             >
               <ActiveChatBackgroundPicker game={isGame} />
+              {isRoleplayMode && typeof metadata.background === "string" && metadata.background.trim() && (
+                <MakeBackgroundVersion chatId={chat.id} background={metadata.background.trim()} />
+              )}
               {isRoleplayMode && <LocationBackgroundPins chatId={chat.id} metadata={chat.metadata} />}
             </Section>
           )}
@@ -2236,6 +2245,8 @@ export function ChatSettingsDrawer({
               onCombatStyleChange={(gameCombatStyle) => updateMeta.mutate({ id: chat.id, gameCombatStyle })}
               turnOrder={effectiveTurnOrder}
               onTurnOrderChange={(gameTacticalTurnOrder) => updateMeta.mutate({ id: chat.id, gameTacticalTurnOrder })}
+              narration={readCombatNarrationMode(metadata.gameCombatNarration)}
+              onNarrationChange={(gameCombatNarration) => updateMeta.mutate({ id: chat.id, gameCombatNarration })}
             />
           )}
 

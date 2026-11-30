@@ -4,7 +4,7 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import type { ChatImageGenerationRecord } from "@marinara-engine/shared";
+import type { ChatImageGenerationRecord, SceneIllustrationCharacterPrompt } from "@marinara-engine/shared";
 import { api } from "../../../lib/api-client";
 import { MessageImageOpenContext } from "../../../lib/remote-image-placeholder";
 import { chatKeys } from "../../../hooks/use-chats";
@@ -30,6 +30,9 @@ export interface MariImageAsset {
   /** The image service that drew it (novelai, comfyui...); `provider` is the connection type. */
   source?: string;
   model: string;
+  seed?: number;
+  /** Per-character prompts she sent on a NovelAI connection. */
+  characterPrompts?: SceneIllustrationCharacterPrompt[];
   createdAt: string;
 }
 
@@ -65,8 +68,9 @@ export function mariAssetToChatImage(asset: MariImageAsset): ChatImage {
     prompt: asset.prompt,
     connectionId: asset.connectionId || null,
     negativePrompt: asset.negativePrompt ?? "",
-    characterPrompts: [],
+    characterPrompts: asset.characterPrompts ?? [],
     references: { characterIds: [], personaId: null, personaSource: null, locationImageId: null },
+    ...(asset.seed !== undefined ? { seed: asset.seed } : {}),
   };
   return {
     id: asset.id,
@@ -133,10 +137,36 @@ function MariImageLightbox({
       defaultConnectionLabel: t("ui.chat.mariimagelightbox.sameConnection"),
       // Her pictures have no chat gallery: the old one stays in her image list.
       regeneratedMessage: t("ui.chat.mariimagelightbox.regenerated"),
-      regenerate: async ({ imageId, prompt, negativePrompt, connectionId, messageId: replyId, debugMode }) => {
+      regenerate: async ({
+        imageId,
+        prompt,
+        negativePrompt,
+        characterPrompts,
+        connectionId,
+        messageId: replyId,
+        editMode,
+        maskImage,
+        strength,
+        noise,
+        reuseSeed,
+        debugMode,
+      }) => {
         const result = await api.post<MariImageRecord & { replacedMessages: MariReplacedMessage[] }>(
           `${assetPath(imageId)}/regenerate`,
-          { prompt, negativePrompt, connectionId, debugMode, chatId, ...(replyId ? { messageId: replyId } : {}) },
+          {
+            prompt,
+            negativePrompt,
+            ...(characterPrompts ? { characterPrompts } : {}),
+            connectionId,
+            debugMode,
+            chatId,
+            ...(replyId ? { messageId: replyId } : {}),
+            ...(editMode ? { editMode } : {}),
+            ...(maskImage ? { maskImage } : {}),
+            ...(strength !== undefined ? { strength } : {}),
+            ...(noise !== undefined ? { noise } : {}),
+            ...(reuseSeed ? { reuseSeed } : {}),
+          },
         );
         qc.setQueryData(["mari-image-asset", result.asset.id], {
           asset: result.asset,
@@ -187,12 +217,20 @@ export function MariImageOpener({
   onImageReplaced?: (message: MariReplacedMessage) => void;
   children: ReactNode;
 }) {
-  const [open, setOpen] = useState<{ src: string; alt: string } | null>(null);
+  const [open, setOpen] = useState<{ src: string; alt: string; messageId: string } | null>(null);
+  // If opened while a live reply was still streaming (messageId === ""), latch the reply's ID once it arrives
+  // and keep it fixed for the rest of this lightbox session.
+  if (open && !open.messageId && messageId) {
+    setOpen({ ...open, messageId });
+  }
   const triggerRef = useRef<HTMLElement | null>(null);
-  const onOpen = useCallback(({ trigger, ...image }: { src: string; alt: string; trigger: HTMLElement }) => {
-    triggerRef.current = trigger;
-    setOpen(image);
-  }, []);
+  const onOpen = useCallback(
+    ({ trigger, ...image }: { src: string; alt: string; trigger: HTMLElement }) => {
+      triggerRef.current = trigger;
+      setOpen({ ...image, messageId });
+    },
+    [messageId],
+  );
   // Back to the picture that opened it: with focus left on the page, her window takes the next Escape as "go back".
   const onClose = useCallback(() => {
     setOpen(null);
@@ -208,7 +246,7 @@ export function MariImageOpener({
           src={open.src}
           alt={open.alt}
           chatId={chatId}
-          messageId={messageId}
+          messageId={open.messageId}
           onImageReplaced={onImageReplaced}
           onClose={onClose}
         />

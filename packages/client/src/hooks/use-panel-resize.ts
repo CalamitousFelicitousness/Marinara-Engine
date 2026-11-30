@@ -18,6 +18,8 @@ export function clampPanelWidth(width: number, min: number, max: number) {
 
 interface UsePanelResizeOptions {
   edge: PanelResizeEdge;
+  /** Pixels between the anchored viewport edge and the panel's outer edge, such as a pane docked outside it. */
+  edgeOffset?: number;
   /** Committed width, used as the keyboard base and the ARIA value. */
   width: number;
   min: number;
@@ -32,6 +34,7 @@ interface UsePanelResizeOptions {
 
 export function usePanelResize({
   edge,
+  edgeOffset = 0,
   width,
   min,
   max,
@@ -75,7 +78,7 @@ export function usePanelResize({
       handle.setPointerCapture(event.pointerId);
 
       const widthFor = (clientX: number) =>
-        clampPanelWidth(edge === "left" ? clientX : host.innerWidth - clientX, min, max);
+        clampPanelWidth((edge === "left" ? clientX : host.innerWidth - clientX) - edgeOffset, min, max);
 
       const flush = () => {
         frameRef.current = null;
@@ -122,7 +125,7 @@ export function usePanelResize({
       handle.addEventListener("lostpointercapture", finish);
       host.addEventListener("blur", finish);
     },
-    [disabled, edge, max, min, onCommit, publish, width],
+    [disabled, edge, edgeOffset, max, min, onCommit, publish, width],
   );
 
   const onKeyDown = useCallback(

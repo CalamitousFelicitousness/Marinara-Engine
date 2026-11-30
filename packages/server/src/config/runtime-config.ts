@@ -669,6 +669,14 @@ export function getGameDynamicImagePromptTimeoutMs() {
  * reloads do, so the same .env line would flap between boots and reloads.
  */
 const CONSTRAINED_PLATFORM_DEFAULT_MAX_RESIDENT_CHATS = 8;
+/**
+ * Desktop default. Load-and-keep used to be the desktop default, so every chat opened since launch,
+ * and every chat a sweep such as the theme row previews touched, stayed in memory until a restart.
+ * On large libraries that alone filled Node's heap (about 2 GiB on an 8 GiB Windows PC) and the
+ * server died with "JavaScript heap out of memory". 32 is far more chats than anyone switches
+ * between, and an evicted chat reloads from its own shard files in milliseconds.
+ */
+const DESKTOP_DEFAULT_MAX_RESIDENT_CHATS = 32;
 
 let cachedSteamOsDetection: boolean | null = null;
 
@@ -699,14 +707,14 @@ function constrainedPlatformDetected(): boolean {
 
 /** The parameter is a test seam; production callers use the detected value. */
 export function platformDefaultMaxResidentChatUnits(constrained = constrainedPlatformDetected()): number {
-  return constrained ? CONSTRAINED_PLATFORM_DEFAULT_MAX_RESIDENT_CHATS : 0;
+  return constrained ? CONSTRAINED_PLATFORM_DEFAULT_MAX_RESIDENT_CHATS : DESKTOP_DEFAULT_MAX_RESIDENT_CHATS;
 }
 
 /**
  * Resident chat-unit cap for the lazy file store (#5592 Phase 2 PR-B).
- * When unset or invalid, the platform default applies: 8 on SteamOS (#5838),
- * otherwise 0, which disables eviction entirely and preserves load-and-keep
- * behavior. Read per sweep so .env hot reloads apply without a restart. The
+ * When unset or invalid, the platform default applies: 8 on SteamOS (#5838)
+ * and Termux, otherwise 32. An explicit 0 disables eviction entirely and
+ * restores load-and-keep behavior. Read per sweep so .env hot reloads apply without a restart. The
  * floor of 2 keeps multi-chat operations (branching, cross-chat notes) from
  * thrashing their own working set.
  */
@@ -879,26 +887,16 @@ export function getSpotifyRedirectUri() {
   return getSpotifyRedirectUriOverride() ?? getLoopbackFallbackRedirectUri();
 }
 
-export function getCorsConfig() {
-  const raw = normalizeEnvValue(process.env.CORS_ORIGINS);
-  if (!raw) {
-    return {
-      origin: ["http://localhost:5173", "http://127.0.0.1:5173"],
-      credentials: true,
-    };
-  }
-
-  const origins = raw
+/**
+ * Cross-origin browser frontends. None by default: Marinara's own pages are same-origin, and so is the
+ * Vite dev server, which proxies /api. A default origin would let any program that serves a page on it
+ * read replies with the browser's Marinara session.
+ */
+export function getCorsConfig(): { origin: string | string[]; credentials: boolean } {
+  const origins = (normalizeEnvValue(process.env.CORS_ORIGINS) ?? "")
     .split(",")
     .map((origin) => origin.trim())
     .filter(Boolean);
-
-  if (origins.length === 0) {
-    return {
-      origin: ["http://localhost:5173", "http://127.0.0.1:5173"],
-      credentials: true,
-    };
-  }
 
   if (origins.includes("*")) {
     return {

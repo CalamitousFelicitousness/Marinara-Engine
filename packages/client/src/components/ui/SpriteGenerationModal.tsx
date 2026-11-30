@@ -4,7 +4,7 @@
 // Generates a character expression sheet via image generation,
 // slices it into individual sprites, and lets the user label/save them.
 import { useState, useRef, useMemo, useCallback, useEffect } from "react";
-import { X, Check, ImagePlus, Sparkles, ArrowLeft, Crop, RotateCcw, Film, AlertTriangle } from "lucide-react";
+import { X, Check, ImagePlus, Sparkles, ArrowLeft, Crop, RotateCcw, Film, AlertTriangle, Pencil } from "lucide-react";
 import { Modal } from "./Modal";
 import { SHEET_BUTTON_PRIMARY, SHEET_BUTTON_QUIET, SHEET_BUTTON_SECONDARY } from "./neutral-surface-styles";
 import { NeedsModelChip } from "../connections/NeedsModelChip";
@@ -16,6 +16,7 @@ import { useUIStore } from "../../stores/ui.store";
 import { api } from "../../lib/api-client";
 import { ImagePromptReviewModal, type ImagePromptOverride, type ImagePromptReviewItem } from "./ImagePromptReviewModal";
 import {
+  imageConnectionMakesTransparentPicture,
   isOpenAIGptImageModel,
   normalizeSpriteExpressionLabel,
   supportsOpenAIImageCustomSize,
@@ -53,6 +54,14 @@ interface SpriteGenerationModalProps {
   /** Faces for a 2D avatar's talking head: every face is drawn with open eyes and a closed mouth, so its
    *  blink and talk pictures can close and open them. */
   talkingHeadFaces?: boolean;
+  /** The offered expressions with no saved sprite yet: Missing faces chooses only these, so saved faces are not
+   *  drawn again. */
+  missingFaces?: readonly string[];
+  /** The line under those buttons with the saved count and the missing faces' names, worded by the caller so the
+   *  names are its translated face labels. */
+  savedFacesStatus?: string;
+  /** The expressions chosen when it opens, instead of the grid's first ones. */
+  initialExpressions?: readonly string[];
 }
 
 interface SlicedCell {
@@ -67,6 +76,8 @@ interface SlicedCell {
   sourceGrid?: SpriteGrid;
   /** The decision model thought the face does not show this expression. */
   mismatch?: boolean;
+  /** Asked for a see-through picture, the image model drew a solid background; left as drawn until cleaned. */
+  opaque?: boolean;
 }
 
 interface SpriteCleanupResult {
@@ -80,7 +91,7 @@ interface SpriteGrid {
 
 interface GenerateSheetResult {
   sheetBase64: string;
-  cells: Array<{ expression: string; base64: string; mimeType?: string; mismatch?: boolean }>;
+  cells: Array<{ expression: string; base64: string; mimeType?: string; mismatch?: boolean; opaque?: boolean }>;
   failedExpressions?: Array<{ expression: string; error: string }>;
 }
 
@@ -108,6 +119,10 @@ type GenerationConnectionOption = {
   model?: string;
   provider?: string;
   defaultForAgents?: boolean | string;
+  baseUrl?: string | null;
+  imageGenerationSource?: string | null;
+  imageService?: string | null;
+  imageTransparency?: "supported" | "unsupported" | null;
 };
 
 interface SliceAdjustments {
@@ -233,6 +248,11 @@ type PresetKey = keyof typeof EXPRESSION_PRESETS;
 function presetExpressions(key: PresetKey, choices?: readonly string[]): string[] {
   const { cols, rows, expressions } = EXPRESSION_PRESETS[key];
   return [...(choices ? choices.slice(0, cols * rows) : expressions)];
+}
+
+/** The expressions chosen when the modal opens: the ones asked for, else the default grid's. */
+function openingExpressions(initial: readonly string[] | undefined, choices?: readonly string[]): string[] {
+  return initial?.length ? [...initial] : presetExpressions(DEFAULT_SPRITE_PRESET, choices);
 }
 
 type SpriteType = "expressions" | "full-body";
@@ -499,6 +519,7 @@ function createGeneratedSpritesFromResult(
       sourceCellIndex: sourceSheetDataUrl ? index : undefined,
       sourceGrid: sourceSheetDataUrl ? grid : undefined,
       ...(cell.mismatch ? { mismatch: true } : {}),
+      ...(cell.opaque ? { opaque: true } : {}),
     })),
   };
 }
@@ -607,6 +628,9 @@ export function SpriteGenerationModal({
   expressionChoices,
   expressionGroups,
   talkingHeadFaces = false,
+  missingFaces,
+  savedFacesStatus,
+  initialExpressions,
 }: SpriteGenerationModalProps) {
   const { t: localizeUi } = useUiTranslation();
   // Step: 0 = configure, 1 = generating, 2 = preview & label
@@ -620,9 +644,11 @@ export function SpriteGenerationModal({
   const [appearance, setAppearance] = useState(defaultAppearance ?? "");
   const [referenceImages, setReferenceImages] = useState<string[]>([]);
   const [useCurrentAvatarReference, setUseCurrentAvatarReference] = useState(false);
+  // On by default: a saved sprite keeps new art looking like the art the character already has.
+  const [useSavedSpriteReference, setUseSavedSpriteReference] = useState(true);
   const [preset, setPreset] = useState<PresetKey>(DEFAULT_SPRITE_PRESET);
   const [selectedExpressions, setSelectedExpressions] = useState<string[]>(() =>
-    presetExpressions(DEFAULT_SPRITE_PRESET, expressionChoices),
+    openingExpressions(initialExpressions, expressionChoices),
   );
   const [matchExistingExpressions, setMatchExistingExpressions] = useState(false);
   const [nativeTransparentPng, setNativeTransparentPng] = useState(true);
@@ -653,10 +679,12 @@ export function SpriteGenerationModal({
   const [error, setError] = useState<string | null>(null);
   const [promptReviewItems, setPromptReviewItems] = useState<ImagePromptReviewItem[]>([]);
   const [promptReviewSubmitting, setPromptReviewSubmitting] = useState(false);
+  /** The failed picture's prompt is loading or open for an edit before its retry. */
+  const [failedBatchReview, setFailedBatchReview] = useState<"loading" | "open" | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const promptReviewResolveRef = useRef<((overrides: ImagePromptOverride[] | null) => void) | null>(null);
-  /** The prompts reviewed for a run of faces, which a Retry sends again. */
+  /** The prompts reviewed for a run of faces, and a failed picture's edited ones, which a Retry sends again. */
   const facePromptOverridesRef = useRef<ImagePromptOverride[] | undefined>(undefined);
   const generationControllerRef = useRef<AbortController | null>(null);
   const generationRunIdRef = useRef(0);
@@ -781,15 +809,39 @@ export function SpriteGenerationModal({
       ? Math.min(4, Math.max(generationGrid.cols, Math.ceil(Math.sqrt(cells.length))))
       : generationGrid.cols;
   const canAdjustSlices = !animatedExpressionMode && cells.some((cell) => !!cell.sourceSheetDataUrl);
+  // Pictures still showing the solid background a see-through Model sent back (not cleaned yet).
+  const opaqueCellCount = cells.filter((cell) => cell.opaque && cell.dataUrl === cell.rawDataUrl).length;
   const activeFrameCell = activeFrameIndex === null ? null : (cells[activeFrameIndex] ?? null);
   const hasCurrentAvatarReference = !!defaultAvatarUrl;
-  const maxUploadedReferenceImages = useCurrentAvatarReference && hasCurrentAvatarReference ? 3 : 4;
+  // The saved face the character rests on (neutral when there is one), drawn from as a reference.
+  const savedSpriteReferenceUrl = useMemo(
+    () =>
+      (
+        existingPortraitSprites.find((sprite) => sprite.expression === "neutral") ??
+        existingPortraitSprites.find((sprite) => ["idle", "default", "calm", "normal"].includes(sprite.expression)) ??
+        existingPortraitSprites[0]
+      )?.url ?? null,
+    [existingPortraitSprites],
+  );
+  const savedSpriteReferenceOn = useSavedSpriteReference && !!savedSpriteReferenceUrl;
+  const avatarReferenceOn = useCurrentAvatarReference && hasCurrentAvatarReference;
+  const maxUploadedReferenceImages = 4 - Number(avatarReferenceOn) - Number(savedSpriteReferenceOn);
+  // The saved sprite can turn on after uploads (its list loads late): never keep an upload that would not be sent.
+  useEffect(() => {
+    setReferenceImages((prev) =>
+      prev.length > maxUploadedReferenceImages ? prev.slice(0, Math.max(0, maxUploadedReferenceImages)) : prev,
+    );
+  }, [maxUploadedReferenceImages, referenceImages.length]);
   const effectiveReferenceImages = useMemo(
     () =>
-      [useCurrentAvatarReference && defaultAvatarUrl ? defaultAvatarUrl : null, ...referenceImages]
+      [
+        avatarReferenceOn ? defaultAvatarUrl : null,
+        savedSpriteReferenceOn ? savedSpriteReferenceUrl : null,
+        ...referenceImages,
+      ]
         .filter((img): img is string => !!img)
         .slice(0, 4),
-    [defaultAvatarUrl, referenceImages, useCurrentAvatarReference],
+    [avatarReferenceOn, defaultAvatarUrl, referenceImages, savedSpriteReferenceOn, savedSpriteReferenceUrl],
   );
 
   // Auto-select first image connection
@@ -807,7 +859,20 @@ export function SpriteGenerationModal({
     [animatedExpressionMode, effectiveConnectionId, imageConnections],
   );
   const selectedImageModel = selectedImageConnection?.model?.trim().toLowerCase() ?? "";
-  const selectedModelIsGptImage2 = /^gpt-image-2(?:$|-)/.test(selectedImageModel);
+  // Whether the chosen Model draws see-through pictures (its Transparent backgrounds setting, or a known model).
+  const selectedConnectionDrawsTransparency = selectedImageConnection
+    ? imageConnectionMakesTransparentPicture({
+        source: selectedImageConnection.imageGenerationSource || selectedImageConnection.model || "",
+        baseUrl: selectedImageConnection.baseUrl || "https://image.pollinations.ai",
+        serviceHint:
+          selectedImageConnection.imageService ||
+          selectedImageConnection.imageGenerationSource ||
+          selectedImageConnection.model ||
+          "",
+        model: selectedImageConnection.model || "",
+        imageTransparency: selectedImageConnection.imageTransparency,
+      })
+    : false;
   // Older GPT Image models draw every face as its own image, so each request asks for one face: it stays within
   // the request timeout and past the server's eight-face limit.
   const oneFacePerRequest =
@@ -839,6 +904,7 @@ export function SpriteGenerationModal({
     generationControllerRef.current?.abort();
     generationControllerRef.current = null;
     closePromptReview(null);
+    setFailedBatchReview(null);
   }, [closePromptReview]);
 
   useEffect(() => {
@@ -889,7 +955,7 @@ export function SpriteGenerationModal({
     setSelectedExpressions(
       initialSpriteType === "full-body"
         ? [...FULL_BODY_POSE_PRESETS[DEFAULT_SPRITE_PRESET]]
-        : presetExpressions(DEFAULT_SPRITE_PRESET, expressionChoices),
+        : openingExpressions(initialExpressions, expressionChoices),
     );
     setMatchExistingExpressions(false);
     setAnimatedPortraits(false);
@@ -921,6 +987,7 @@ export function SpriteGenerationModal({
     defaultAvatarUrl,
     entityId,
     expressionChoices,
+    initialExpressions,
     initialSpriteType,
     open,
   ]);
@@ -1652,6 +1719,89 @@ export function SpriteGenerationModal({
     runSpriteBatches,
     spriteGenerationUnavailable,
   ]);
+  // The review's retry runs with the faces as they are when the edit is confirmed, not as they were when it opened:
+  // a cleanup or a label change made meanwhile stays.
+  const retryFailedBatchRef = useRef(handleRetryFailedBatch);
+  useEffect(() => {
+    retryFailedBatchRef.current = handleRetryFailedBatch;
+  });
+
+  /** Shows the failed picture's prompt as its retry sends it (the run's reviewed prompt when it has one) and
+   *  retries with the edit. Only this picture's prompt changes: the faces made so far stay, and the later pictures
+   *  keep their own prompts. */
+  const handleReviewFailedBatch = useCallback(async () => {
+    if (!failedBatch || !faceBatchMode || spriteGenerationUnavailable || !effectiveConnectionId) return;
+    const batch = failedBatch.batches[failedBatch.batchIndex] ?? [];
+    // Held like a run's, so a reset or close cancels the preview and clears the review.
+    const controller = new AbortController();
+    generationControllerRef.current = controller;
+    const runId = generationRunIdRef.current;
+    const saved = facePromptOverridesRef.current ?? [];
+    setFailedBatchReview("loading");
+    try {
+      const preview = await api.post<GenerateSheetPreviewResult>(
+        "/sprites/generate-sheet/preview",
+        sheetRequestBody(batch, generationGrid, false),
+        { signal: controller.signal },
+      );
+      if (generationRunIdRef.current !== runId) return;
+      const faces = batch.map((expression) => expression.replace(/_/g, " ")).join(", ");
+      const title = `${localizeUi("ui.spriteGeneration.batch.pictureLabel", { number: failedBatch.batchIndex + 1 })}: ${faces}`;
+      const items = preview.items.map((item) => {
+        const override = saved.find((entry) => entry.id === item.id);
+        return {
+          ...item,
+          title,
+          details: [
+            item.width && item.height ? `${item.width}x${item.height}` : "",
+            selectedImageConnection?.name,
+            selectedImageConnection?.model,
+          ]
+            .filter(Boolean)
+            .join(" | "),
+          ...(override
+            ? { prompt: override.prompt, negativePrompt: override.negativePrompt ?? item.negativePrompt }
+            : {}),
+        };
+      });
+      setFailedBatchReview("open");
+      const reviewed = await openPromptReview(items);
+      if (!reviewed || generationRunIdRef.current !== runId) return;
+      // A prompt left as shown keeps what the picture had; an edited one replaces only this picture's.
+      const edited = reviewed.filter((entry) => {
+        const item = items.find((candidate) => candidate.id === entry.id);
+        return (
+          entry.prompt !== item?.prompt.trim() || (entry.negativePrompt ?? "") !== (item?.negativePrompt ?? "").trim()
+        );
+      });
+      if (edited.length > 0) {
+        facePromptOverridesRef.current = [
+          ...saved.filter((entry) => !edited.some((change) => change.id === entry.id)),
+          ...edited,
+        ];
+      }
+    } catch (err) {
+      if (generationRunIdRef.current === runId) setError(getGenerationErrorMessage(err));
+      return;
+    } finally {
+      // A stale preview leaves the state to the review or run that replaced it.
+      if (generationRunIdRef.current === runId && generationControllerRef.current === controller) {
+        generationControllerRef.current = null;
+        setFailedBatchReview(null);
+      }
+    }
+    await retryFailedBatchRef.current();
+  }, [
+    effectiveConnectionId,
+    faceBatchMode,
+    failedBatch,
+    generationGrid,
+    localizeUi,
+    openPromptReview,
+    selectedImageConnection,
+    sheetRequestBody,
+    spriteGenerationUnavailable,
+  ]);
 
   const handleCancelGeneration = useCallback(() => {
     abortActiveGeneration();
@@ -2033,6 +2183,8 @@ export function SpriteGenerationModal({
   }, [cells, entityId, handleCloseCellFrame, onSpritesGenerated, onClose, spriteType]);
 
   const handleReset = useCallback(() => {
+    // A failed picture's review still loading is dropped with the run it belongs to.
+    abortActiveGeneration();
     setStep(0);
     setGeneratedSheet(null);
     setGeneratedSheets([]);
@@ -2046,15 +2198,15 @@ export function SpriteGenerationModal({
     setSliceAdjustments(DEFAULT_SLICE_ADJUSTMENTS);
     setSliceApplying(false);
     setError(null);
-  }, [handleCloseCellFrame]);
+  }, [abortActiveGeneration, handleCloseCellFrame]);
 
   const handleClose = useCallback(() => {
-    abortActiveGeneration();
     setSaving(false);
     setPromptReviewSubmitting(false);
+    // handleReset aborts the active run.
     handleReset();
     onClose();
-  }, [abortActiveGeneration, handleReset, onClose]);
+  }, [handleReset, onClose]);
 
   const selectedCount = cells.filter((c) => c.selected).length;
 
@@ -2254,8 +2406,9 @@ export function SpriteGenerationModal({
                     onChange={(e) => {
                       const enabled = e.target.checked;
                       setUseCurrentAvatarReference(enabled);
+                      // Keep the uploads within what is left of the four, so every shown reference is sent.
                       if (enabled) {
-                        setReferenceImages((prev) => prev.slice(0, 3));
+                        setReferenceImages((prev) => prev.slice(0, Math.max(0, 3 - Number(savedSpriteReferenceOn))));
                       }
                     }}
                     className="accent-[var(--primary)]"
@@ -2268,6 +2421,27 @@ export function SpriteGenerationModal({
                   <span className="flex-1">
                     {localizeUi("ui.ui.spritegenerationmodal.useCurrentAvatarAsAReferenceImage")}
                   </span>
+                </label>
+              )}
+              {savedSpriteReferenceUrl && (
+                <label className="mb-2 flex items-center gap-3 rounded-lg bg-[var(--secondary)]/60 p-2.5 text-xs text-[var(--foreground)] ring-1 ring-[var(--border)]/60">
+                  <Checkbox
+                    checked={useSavedSpriteReference}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setUseSavedSpriteReference(enabled);
+                      if (enabled) {
+                        setReferenceImages((prev) => prev.slice(0, Math.max(0, 3 - Number(avatarReferenceOn))));
+                      }
+                    }}
+                    className="accent-[var(--primary)]"
+                  />
+                  <img
+                    src={savedSpriteReferenceUrl}
+                    alt={localizeUi("ui.spriteGeneration.savedSpriteReference.alt")}
+                    className="h-12 w-12 rounded-lg bg-[var(--background)] object-contain ring-1 ring-[var(--border)]"
+                  />
+                  <span className="flex-1">{localizeUi("ui.spriteGeneration.savedSpriteReference.label")}</span>
                 </label>
               )}
               <div className="flex items-start gap-3">
@@ -2356,9 +2530,13 @@ export function SpriteGenerationModal({
                         "ui.ui.spritegenerationmodal.usesNativeTransparencyWhenAvailableOtherwiseMarinaraChoosesA",
                       )}
                 </span>
-                {!animatedExpressionMode && selectedModelIsGptImage2 && nativeTransparentPng && (
+                {!animatedExpressionMode && selectedImageConnection && nativeTransparentPng && (
                   <span className="mt-1 block text-[0.625rem] max-sm:text-[13px] leading-relaxed text-[var(--muted-foreground)]">
-                    {localizeUi("ui.ui.spritegenerationmodal.gptImage2DoesNotSupportNativeTransparencyRight")}
+                    {localizeUi(
+                      selectedConnectionDrawsTransparency
+                        ? "ui.spriteGeneration.transparency.native"
+                        : "ui.spriteGeneration.transparency.flatColor",
+                    )}
                   </span>
                 )}
               </span>
@@ -2427,18 +2605,22 @@ export function SpriteGenerationModal({
                       {selectedExpressions.length} {localizeUi("ui.ui.spritegenerationmodal.selected")}
                     </label>
                     {faceBatchMode && (
-                      <div className="flex gap-1.5">
+                      <div className="flex flex-wrap gap-1.5">
                         {[
                           { faces: expressionChoices ?? [], label: localizeUi("ui.spriteGeneration.batch.allFaces") },
                           ...(mainFaces
                             ? [{ faces: mainFaces, label: localizeUi("ui.spriteGeneration.batch.mainFaces") }]
                             : []),
+                          ...(missingFaces
+                            ? [{ faces: missingFaces, label: localizeUi("ui.spriteGeneration.batch.missingFaces") }]
+                            : []),
                         ].map(({ faces, label }) => (
                           <button
                             key={label}
                             type="button"
+                            disabled={!faces.length}
                             onClick={() => setSelectedExpressions([...faces])}
-                            className="rounded-md px-2 py-0.5 text-[0.6875rem] max-sm:text-[13px] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:text-[var(--foreground)] hover:ring-[var(--primary)]/30"
+                            className="rounded-md px-2 py-0.5 text-[0.6875rem] max-sm:text-[13px] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:text-[var(--foreground)] hover:ring-[var(--primary)]/30 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             {label}
                           </button>
@@ -2446,6 +2628,11 @@ export function SpriteGenerationModal({
                       </div>
                     )}
                   </div>
+                  {faceBatchMode && savedFacesStatus && (
+                    <p className="mb-1.5 text-[0.625rem] max-sm:text-[13px] text-[var(--muted-foreground)]">
+                      {savedFacesStatus}
+                    </p>
+                  )}
                   <div className="space-y-2.5">
                     {(expressionGroups ?? [expressionChoices ?? ALL_EXPRESSIONS]).map((group) => (
                       <div key={group[0]} className="flex flex-wrap gap-1.5">
@@ -2687,7 +2874,8 @@ export function SpriteGenerationModal({
             {failedBatch && (
               <div className="rounded-lg bg-[var(--secondary)]/60 p-3 ring-1 ring-[var(--border)]/70">
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
+                  {/* On a phone the text keeps the width and the buttons wrap below it. */}
+                  <div className="min-w-0 flex-1 basis-60">
                     <p className="text-xs font-medium text-[var(--foreground)]">
                       {faceBatchMode
                         ? localizeUi("ui.spriteGeneration.batch.paused", {
@@ -2710,17 +2898,30 @@ export function SpriteGenerationModal({
                         : localizeUi("ui.spriteGeneration.matched.retryHelp")}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleRetryFailedBatch}
-                    disabled={spriteGenerationUnavailable || !effectiveConnectionId}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:opacity-90 disabled:opacity-50"
-                  >
-                    <RotateCcw size={13} />
-                    {faceBatchMode
-                      ? localizeUi("ui.spriteGeneration.batch.retry")
-                      : localizeUi("ui.spriteGeneration.matched.retry")}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {faceBatchMode && (
+                      <button
+                        type="button"
+                        onClick={handleReviewFailedBatch}
+                        disabled={spriteGenerationUnavailable || !effectiveConnectionId || failedBatchReview !== null}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--background)] px-3 py-1.5 text-xs font-medium text-[var(--foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] disabled:opacity-50"
+                      >
+                        {failedBatchReview === "loading" ? <Spinner size="sm" /> : <Pencil size={13} />}
+                        {localizeUi("ui.spriteGeneration.batch.reviewPrompt")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleRetryFailedBatch}
+                      disabled={spriteGenerationUnavailable || !effectiveConnectionId || failedBatchReview !== null}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:opacity-90 disabled:opacity-50"
+                    >
+                      <RotateCcw size={13} />
+                      {faceBatchMode
+                        ? localizeUi("ui.spriteGeneration.batch.retry")
+                        : localizeUi("ui.spriteGeneration.matched.retry")}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -2926,7 +3127,7 @@ export function SpriteGenerationModal({
                         >
                           {cleanupApplying
                             ? localizeUi("ui.ui.spritegenerationmodal.applying")
-                            : cleanupApplied
+                            : cleanupApplied && opaqueCellCount === 0
                               ? localizeUi("ui.ui.spritegenerationmodal.reapplyCleanup")
                               : localizeUi("ui.ui.spritewandcleanupeditor.applyCleanup")}
                         </button>
@@ -2945,6 +3146,14 @@ export function SpriteGenerationModal({
                   <p className="mt-1 text-[0.625rem] max-sm:text-[13px] text-[var(--muted-foreground)]">
                     {localizeUi("ui.ui.spritegenerationmodal.cleanupIsAppliedAfterGenerationWhenEnabledItPreserves")}
                   </p>
+                  {noBackground && opaqueCellCount > 0 && (
+                    <p
+                      role="status"
+                      className="mt-2 rounded-md bg-amber-500/10 px-2 py-1.5 text-[0.6875rem] max-sm:text-[13px] leading-relaxed text-[var(--foreground)] ring-1 ring-amber-500/30"
+                    >
+                      {localizeUi("ui.spriteGeneration.transparency.opaqueResult", { count: opaqueCellCount })}
+                    </p>
+                  )}
                 </div>
               )}
               {!animatedExpressionMode && activeFrameCell && (
@@ -3139,6 +3348,23 @@ export function SpriteGenerationModal({
         open={promptReviewItems.length > 0}
         items={promptReviewItems}
         isSubmitting={promptReviewSubmitting}
+        notice={
+          failedBatchReview === "open" && failedBatch ? (
+            <div className="rounded-lg bg-[var(--marinara-app-accent-static)]/10 px-3 py-2 text-xs leading-relaxed">
+              <p className="text-[var(--marinara-app-accent-static)]">
+                {localizeUi("ui.spriteGeneration.batch.failed", {
+                  current: failedBatch.batchIndex + 1,
+                  total: failedBatch.batches.length,
+                  error: failedBatch.error,
+                })}
+              </p>
+              <p className="mt-1 text-[var(--muted-foreground)]">
+                {localizeUi("ui.spriteGeneration.batch.reviewHelp")}
+              </p>
+            </div>
+          ) : undefined
+        }
+        confirmLabel={failedBatchReview === "open" ? localizeUi("ui.spriteGeneration.batch.retry") : undefined}
         onCancel={() => closePromptReview(null)}
         onConfirm={(overrides) => closePromptReview(overrides)}
       />

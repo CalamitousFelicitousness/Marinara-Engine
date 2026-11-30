@@ -150,7 +150,8 @@ export const createConnectionSchema = z.object({
   useForRandom: z.boolean().default(false),
   defaultForAgents: z.boolean().default(false),
   fallbackForAgents: z.boolean().default(false),
-  enableCaching: z.boolean().default(false),
+  /** Prompt caching. Unset, a new Model takes its service's default: on for OpenRouter, off elsewhere. */
+  enableCaching: z.boolean().optional(),
   anthropicExtendedCacheTtl: z.boolean().default(false),
   cachingAtDepth: z.number().int().min(0).default(5),
   embeddingModel: z.string().default(""),
@@ -186,6 +187,8 @@ export const createConnectionSchema = z.object({
     .default(null),
   /** null = Automatic: the Model's catalog decides whether it reads images. */
   imageInput: z.enum(["reads", "text"]).nullable().default(null),
+  /** null = Automatic: known image models decide whether pictures can come back see-through. */
+  imageTransparency: z.enum(["supported", "unsupported"]).nullable().default(null),
   audioVoice: z.string().nullable().default(null),
   audioSoundEffects: z.boolean().default(false),
   audioMusic: z.boolean().default(false),

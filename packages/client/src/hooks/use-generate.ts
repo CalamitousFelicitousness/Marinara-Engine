@@ -161,12 +161,12 @@ function setAgentFailureError(failures: AgentFailure[], force = false) {
 function showAgentFailuresError(failures: AgentFailure[], onRetry?: () => void, code?: unknown) {
   const hasIllustratorFailure = failures.some((failure) => failure.agentType === "illustrator");
   setAgentFailureError(failures);
-  // A missing image Model fails again on retry, so the toast opens the Connections sidebar, whose Jobs box sets Images.
+  // A missing image Model fails again on retry, so the toast opens the Connections Jobs page, where Images is set.
   const action =
     code === "image_connection_missing"
       ? {
           label: translate("connections.defaults.setUp"),
-          onClick: () => useUIStore.getState().openRightPanel("connections"),
+          onClick: () => useUIStore.getState().openConnectionsPanelPage("jobs"),
         }
       : hasIllustratorFailure && onRetry
         ? { label: "Try again", onClick: () => onRetry() }
@@ -677,7 +677,7 @@ function createGenerationSubmissionId(): string {
 }
 import { useChatStore } from "../stores/chat.store";
 import { useAgentStore } from "../stores/agent.store";
-import { agentResultMatchesVisibleSwipe } from "../lib/agent-result-ownership";
+import { agentResultMatchesVisibleSwipe, shouldQueueAgentWriteApproval } from "../lib/agent-result-ownership";
 import { isDiceRollResult } from "../lib/dice-roll-result";
 import { useGameModeStore } from "../stores/game-mode.store";
 import { useMultiSwipeStore } from "../stores/multi-swipe.store";
@@ -1232,7 +1232,12 @@ function applyGameStatePatchToStore(
   const current = useGameStateStore.getState().current;
 
   if (current?.chatId === chatId) {
-    const lockedPatch = applyTrackerFieldLocksToGameStatePatch(patch, current);
+    // A handover to a card (#9556) sends the locks under their new keys; merge with those, not the old ones.
+    const patchLocks =
+      patch.fieldLocks && typeof patch.fieldLocks === "object"
+        ? (patch.fieldLocks as Record<string, boolean>)
+        : undefined;
+    const lockedPatch = applyTrackerFieldLocksToGameStatePatch(patch, current, patchLocks ?? current.fieldLocks);
     const merged = { ...current, ...lockedPatch, chatId, ...(anchor ?? {}) };
     if (lockedPatch.playerStats && typeof lockedPatch.playerStats === "object" && current.playerStats) {
       const mergedPS = { ...current.playerStats, ...(lockedPatch.playerStats as object) };
@@ -2394,6 +2399,8 @@ export function useGenerate() {
                 const bg = result.data as { chosen?: string | null; generated?: boolean };
                 if (bg.chosen) {
                   applyAgentBackgroundChoice(bg.chosen);
+                  // A pinned place saves its "why" note without a metadata_patch event.
+                  void qc.invalidateQueries({ queryKey: chatKeys.detail(params.chatId) });
                 }
                 if (bg.generated) {
                   qc.invalidateQueries({ queryKey: ["backgrounds"] });
@@ -4140,7 +4147,14 @@ export function useGenerate() {
                     result.resultType,
                   )
                 : null;
-              if (writeApproval && shouldApplyVisibleResult) {
+              if (
+                writeApproval &&
+                shouldQueueAgentWriteApproval({
+                  isActiveChat: isActiveChat(),
+                  ownsVisibleSwipe,
+                  backfill: options?.customLorebookBackfill === true || options?.lorebookKeeperBackfill === true,
+                })
+              ) {
                 enqueuePendingAgentWriteApproval(createPendingAgentWriteApproval(writeApproval));
                 useUIStore.getState().openModal("agent-write-approval");
               }
@@ -4216,6 +4230,8 @@ export function useGenerate() {
                   const bg = result.data as { chosen?: string | null; generated?: boolean };
                   if (bg.chosen) {
                     applyAgentBackgroundChoice(bg.chosen);
+                    // The retry route saved the pick and its "why" note without a metadata_patch event.
+                    void qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
                   }
                   if (bg.generated) {
                     qc.invalidateQueries({ queryKey: ["backgrounds"] });

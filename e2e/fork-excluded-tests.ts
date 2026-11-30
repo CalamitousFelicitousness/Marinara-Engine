@@ -31,7 +31,11 @@ const DOCKED_TRACKER_PANEL_TESTS = [
 
 // Upstream tests of designs this fork replaced, skipped on every project. The Text to Speech card picks
 // no Audio connection as its Source: speech resolves its engine through the audio connection defaults.
-const REPLACED_DESIGN_TESTS = ["An Audio connection chosen as the Source is saved by ID and reported when it is gone"];
+// Chat parameters choose Connection, Override or Off per parameter instead of a Send switch.
+const REPLACED_DESIGN_TESTS = [
+  "An Audio connection chosen as the Source is saved by ID and reported when it is gone",
+  "game chat inherits connection send switches after editing another value and preserves explicit overrides",
+];
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 

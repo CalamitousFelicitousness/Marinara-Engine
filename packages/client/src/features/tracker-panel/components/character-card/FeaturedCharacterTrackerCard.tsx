@@ -96,6 +96,7 @@ export function FeaturedCharacterTrackerCard({
   onToggleCollapsed,
   onUploadAvatar,
   onGeneratePortrait,
+  onRevertScenePortrait,
 }: {
   character: PresentCharacter;
   spriteCharacterId?: string | null;
@@ -116,8 +117,9 @@ export function FeaturedCharacterTrackerCard({
   addMode: boolean;
   onToggleFeatured?: () => void;
   onToggleCollapsed?: () => void;
-  onUploadAvatar: () => void;
+  onUploadAvatar?: () => void;
   onGeneratePortrait?: (includeOutfit: boolean) => Promise<void>;
+  onRevertScenePortrait?: () => void;
 }) {
   useRenderTimer(`tracker-featured:${characterIndex}`); // [#3104 diagnostic]
   const { t: localizeUi } = useUiTranslation();
@@ -261,6 +263,7 @@ export function FeaturedCharacterTrackerCard({
               outsideSide={featuredPortraitSide}
               onUploadAvatar={onUploadAvatar}
               onGeneratePortrait={onGeneratePortrait}
+              onRevertScenePortrait={onRevertScenePortrait}
               onPortraitFocusChange={(portraitFocusX, portraitFocusY, portraitZoom) =>
                 onUpdate({ ...character, portraitFocusX, portraitFocusY, portraitZoom })
               }

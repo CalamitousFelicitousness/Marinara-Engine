@@ -179,7 +179,7 @@ export function CharacterTrackerCard({
   addMode: boolean;
   onToggleFeatured: () => void;
   onToggleCollapsed: () => void;
-  onUploadAvatar: () => void;
+  onUploadAvatar?: () => void;
 }) {
   useRenderTimer(`tracker-card:${characterIndex}`); // [#3104 diagnostic]
   const { t: localizeUi } = useUiTranslation();
@@ -187,8 +187,12 @@ export function CharacterTrackerCard({
   const mutations = useCharacterCardMutations({ character, characterIndex, onUpdate });
   const customFields = readCharacterCustomFieldEntries(character);
   const characterStats = Array.isArray(character.stats) ? character.stats : [];
-  const avatarMedia = characterPicture ?? character.avatarPath ?? null;
-  const compactAvatarUpload = characterPicture ? undefined : onUploadAvatar;
+  const scenePortrait =
+    typeof character.scenePortraitPath === "string" && character.scenePortraitPath.trim()
+      ? character.scenePortraitPath.trim()
+      : null;
+  const avatarMedia = scenePortrait ?? characterPicture ?? character.avatarPath ?? null;
+  const compactAvatarUpload = onUploadAvatar;
   const fieldHidden = (field: HideableCharacterField) => mutations.isFieldHidden(field);
   const moodHidden = fieldHidden("mood");
   const appearanceHidden = fieldHidden("appearance");

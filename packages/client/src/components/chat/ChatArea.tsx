@@ -60,9 +60,12 @@ import { useKeepLatestChatMessageVisible } from "../../hooks/use-visual-viewport
 import { useChatOpeningScroll } from "../../hooks/use-chat-opening-scroll";
 import { api, ApiError, isRequestTimeoutError } from "../../lib/api-client";
 import { getChatDisplayName, getConnectedChatDisplayName, parseChatMetadata } from "../../lib/chat-display";
-import { getChatCharacterIds } from "../../lib/chat-macros";
+import { getChatCharacterIds, resolveSpokenMessageMacros } from "../../lib/chat-macros";
+import { readChatVariables } from "../../lib/state-editor/chat-variables-editor-source";
+import { usePresetVariablesResolver } from "../../hooks/use-message-preset-variables";
 import { resolveSpriteExpression } from "../../lib/sprite-expression-match";
 import { parseCharacterDisplayData } from "../../lib/character-display";
+import { isModalOverlayOpen } from "../../lib/layer-stack";
 import { showChoiceDialog, showConfirmDialog } from "../../lib/app-dialogs";
 import { parseMessageExtraRecord } from "../../lib/chat-message-extra";
 import { trimInactiveMessagePageCaches } from "../../lib/message-page-cache";
@@ -3342,7 +3345,8 @@ const LocalChatArea = memo(function LocalChatArea({
     if (!supportsMode) return;
 
     const handleArrowUp = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || (isModalOverlayOpen() && document.querySelector('.mari-modal[aria-modal="true"]')))
+        return;
       if (event.key !== "ArrowUp") return;
       if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       if (!latestMessageForEdit) return;
@@ -3648,6 +3652,7 @@ const LocalChatArea = memo(function LocalChatArea({
     window.addEventListener("marinara:generation-error", handleGenerationError);
     return () => window.removeEventListener("marinara:generation-error", handleGenerationError);
   }, []);
+  const resolvePresetVariables = usePresetVariablesResolver();
   const runTTSAutoplayMessage = useCallback(
     async (
       lastMsg: TTSAutoplayMessage,
@@ -3707,7 +3712,19 @@ const LocalChatArea = memo(function LocalChatArea({
         const visualNovel =
           mode === "roleplay" &&
           (chatMeta.roleplayDisplayStyle ?? useUIStore.getState().roleplayDisplayStyle) === "visual-novel";
+        const chatMetadata = (chat as unknown as { metadata?: unknown } | null)?.metadata;
+        const chatVariables = readChatVariables(chatMetadata);
         const requestsFor = async (message: TTSAutoplayMessage) => {
+          // Read the message as the chat shows it: {{user}}, {{char}} and the other macros resolved.
+          const text = resolveSpokenMessageMacros(message, {
+            mode,
+            characters: characterMap,
+            chatCharacterIds: chatCharIds,
+            persona: personaInfo,
+            chatMetadata,
+            chatVariables,
+            presetVariables: resolvePresetVariables(`${message.id}:${message.activeSwipeIndex ?? 0}`),
+          });
           const persona = resolveTTSMessagePersona(message, personaInfo);
           const ownUserMessage = message.role === "user";
           const fallbackSpeaker = ownUserMessage
@@ -3725,7 +3742,7 @@ const LocalChatArea = memo(function LocalChatArea({
           if (mode === "roleplay" && cfg.roleplaySpeakerExtractorEnabled && !ownUserMessage) {
             try {
               const extracted = await extractRoleplayTTSSpeakers({
-                message: filterTTSText(message.content, cfg),
+                message: filterTTSText(text, cfg),
                 group: getChatDisplayName(chat) || characterNames.join(", "),
                 user: personaInfo?.name || "User",
                 characters: characterNames,
@@ -3743,20 +3760,20 @@ const LocalChatArea = memo(function LocalChatArea({
               );
             } catch (error) {
               console.warn("[TTS] Roleplay speaker extractor failed; using standard autoplay.", error);
-              requests = buildTTSVoiceRequests(message.content, cfg, fallbackSpeaker, fallbackId, resolveSpeakerId, {
+              requests = buildTTSVoiceRequests(text, cfg, fallbackSpeaker, fallbackId, resolveSpeakerId, {
                 fastFirstChunk: cfg.progressivePlayback,
                 persona,
                 isAmbiguousSpeaker: ambiguousSpeaker,
               });
             }
           } else {
-            requests = buildTTSVoiceRequests(message.content, cfg, fallbackSpeaker, fallbackId, resolveSpeakerId, {
+            requests = buildTTSVoiceRequests(text, cfg, fallbackSpeaker, fallbackId, resolveSpeakerId, {
               fastFirstChunk: cfg.progressivePlayback,
               persona,
               isAmbiguousSpeaker: ambiguousSpeaker,
             });
           }
-          return visualNovel ? withRoleplayTTSParagraphs(requests, message.content, cfg) : requests;
+          return visualNovel ? withRoleplayTTSParagraphs(requests, text, cfg) : requests;
         };
         // A reply split at scene breaks (#7481) is read part by part, in order, as one sequence. Its parts are
         // prepared at once so playback doesn't wait one round trip per part.
@@ -3802,7 +3819,16 @@ const LocalChatArea = memo(function LocalChatArea({
         announceVoice(false);
       }
     },
-    [characterMap, characterNames, chat, chatMeta.roleplayDisplayStyle, personaInfo, ttsLineVolume],
+    [
+      characterMap,
+      characterNames,
+      chat,
+      chatCharIds,
+      chatMeta.roleplayDisplayStyle,
+      personaInfo,
+      resolvePresetVariables,
+      ttsLineVolume,
+    ],
   );
   // Readings run one after another, so a persona line finishes before the reply it prompted starts.
   const speakTTSAutoplayMessage = useCallback(

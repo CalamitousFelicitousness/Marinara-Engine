@@ -21,6 +21,8 @@ const {
   SHARED_AGENT_RESULT_EFFECT_TYPES,
   applyAgentResultEffect,
 } = await import("../../../packages/server/src/services/generation/agent-result-effects/index.js");
+const { compactGameStateForAgentContext } =
+  await import("../../../packages/server/src/services/agents/agent-executor.js");
 const { createFileNativeDB } = await import("../../../packages/server/src/db/file-backed-store.js");
 const { createChatsStorage } = await import("../../../packages/server/src/services/storage/chats.storage.js");
 const { createGameStateStorage } = await import("../../../packages/server/src/services/storage/game-state.storage.js");
@@ -68,6 +70,8 @@ function fakeDeps(
     portraitSettings?: Record<string, unknown> | null;
     drawPortrait?: (name: string) => Promise<string>;
     world?: Partial<WorldStateTarget>;
+    cards?: Array<Record<string, unknown>>;
+    history?: Array<Record<string, unknown>>;
   } = {},
 ) {
   const writes: Write[] = [];
@@ -101,8 +105,8 @@ function fakeDeps(
         (await gameStates.getByChatAndMessage(chatId, "msg-1", 0)) as unknown as TrackerSnapshotRow | null,
       emitGameStatePatch: (patch) => patches.push(patch),
       characters: {
-        cards: [{ id: "card-alice", name: "Alice", avatarPath: "/api/avatars/alice.png" }] as never,
-        history: [],
+        cards: (options.cards ?? [{ id: "card-alice", name: "Alice", avatarPath: "/api/avatars/alice.png" }]) as never,
+        history: options.history ?? [],
         gameNpcs: [],
         settings: options.portraitSettings ?? null,
         loadBaseline: async () =>
@@ -501,6 +505,121 @@ try {
       },
     },
     {
+      name: "an NPC keeps the id the server gave it when the model writes the id differently (#9541)",
+      run: async () => {
+        for (const origin of ["generate", "retry"] as const) {
+          const tracker = await trackerChat();
+          const turn = (presentCharacters: Array<Record<string, unknown>>) =>
+            applyAgentResultEffect(
+              result({ ...characterResult, data: { presentCharacters } }),
+              fakeDeps({ origin }, { chatId: tracker.chatId }).deps,
+            );
+          await turn([
+            { characterId: "Alice", name: "Alice" },
+            { characterId: "Garrick Thum", name: "Garrick Thum", mood: "calm" },
+          ]);
+          const [alice, garrick] = await presentCharactersOf(tracker);
+          assert.equal(alice!.characterId, "card-alice", origin);
+          assert.match(String(garrick!.characterId), /^npc-/, origin);
+          await turn([
+            { characterId: "Alice", name: "Alice" },
+            { characterId: "garrick_thum", name: "Garrick Thum", mood: "angry" },
+          ]);
+          const after = await presentCharactersOf(tracker);
+          assert.equal(after[1]!.characterId, garrick!.characterId, origin);
+          assert.equal(after[1]!.mood, "angry", origin);
+        }
+      },
+    },
+    {
+      name: "avatar, crop, portrait framing and id aliases stay the server's: omitted ones survive, model-written ones are ignored (#9555)",
+      run: async () => {
+        for (const origin of ["generate", "retry"] as const) {
+          const tracker = await trackerChat();
+          const turn = (presentCharacters: unknown) =>
+            applyAgentResultEffect(
+              result({ ...characterResult, data: { presentCharacters } }),
+              fakeDeps({ origin }, { chatId: tracker.chatId }).deps,
+            );
+          await turn([
+            { name: "Alice", mood: "calm" },
+            { name: "Garrick Thum", mood: "calm" },
+          ]);
+          const [, first] = await presentCharactersOf(tracker);
+          const garrickId = String(first!.characterId);
+          const crop = { srcX: 0.1, srcY: 0.2, srcWidth: 0.5, srcHeight: 0.6 };
+          const storedAvatar = `/api/avatars/npc/${tracker.chatId}/garrick-portrait.png`;
+          const stored = (await presentCharactersOf(tracker)).map((row) =>
+            row.name === "Garrick Thum"
+              ? {
+                  ...row,
+                  avatarPath: storedAvatar,
+                  avatarCrop: crop,
+                  portraitFocusX: 40,
+                  portraitFocusY: 20,
+                  portraitZoom: 1.5,
+                  idAliases: ["garrick-old"],
+                }
+              : row,
+          );
+          await gameStates.updateByMessage("msg-1", 0, tracker.chatId, { presentCharacters: stored } as never);
+
+          const assertServerOwned = async (label: string) => {
+            const rows = await presentCharactersOf(tracker);
+            const alice = rows.find((row) => row.name === "Alice");
+            const garrick = rows.find((row) => row.name === "Garrick Thum");
+            assert.equal(alice!.avatarPath, "/api/avatars/alice.png", `${origin} ${label}: card avatar`);
+            assert.equal(garrick!.characterId, garrickId, `${origin} ${label}: id`);
+            assert.equal(garrick!.avatarPath, storedAvatar, `${origin} ${label}: avatar`);
+            assert.deepEqual(garrick!.avatarCrop, crop, `${origin} ${label}: crop`);
+            assert.equal(garrick!.portraitFocusX, 40, `${origin} ${label}: focus x`);
+            assert.equal(garrick!.portraitFocusY, 20, `${origin} ${label}: focus y`);
+            assert.equal(garrick!.portraitZoom, 1.5, `${origin} ${label}: zoom`);
+            assert.ok((garrick!.idAliases as string[]).includes("garrick-old"), `${origin} ${label}: aliases kept`);
+            assert.ok(!(garrick!.idAliases as string[]).includes("bogus"), `${origin} ${label}: no model alias`);
+            return rows;
+          };
+
+          // Full-array output without the fields, as the model now sees the rows.
+          await turn([
+            { characterId: "card-alice", name: "Alice", mood: "calm" },
+            { characterId: garrickId, name: "Garrick Thum", mood: "tired" },
+          ]);
+          await assertServerOwned("omitted");
+
+          // Full-array output with guessed values.
+          const guessed = {
+            avatarPath: "/evil.png",
+            avatarCrop: { srcX: 0, srcY: 0, srcWidth: 0.9, srcHeight: 0.9 },
+            portraitFocusX: 99,
+            portraitFocusY: 99,
+            portraitZoom: 9,
+            idAliases: ["bogus"],
+          };
+          await turn([
+            { characterId: "card-alice", name: "Alice", ...guessed },
+            { characterId: garrickId, name: "Garrick Thum", mood: "angry", ...guessed },
+          ]);
+          const afterFull = await assertServerOwned("full array");
+          assert.equal(afterFull.find((row) => row.name === "Garrick Thum")!.mood, "angry", origin);
+
+          // Incremental output with guessed values, plus a new arrival with a guessed avatar.
+          await turn({
+            updates: [
+              { characterId: garrickId, name: "Garrick Thum", mood: "wary", ...guessed },
+              { name: "Pell", mood: "curious", appearance: "short", avatarPath: "/evil.png" },
+            ],
+          });
+          const afterUpdate = await assertServerOwned("incremental");
+          assert.equal(afterUpdate.find((row) => row.name === "Garrick Thum")!.mood, "wary", origin);
+          const pell = afterUpdate.find((row) => row.name === "Pell");
+          assert.ok(pell, origin);
+          assert.notEqual(pell!.avatarPath, "/evil.png", origin);
+          assert.equal(pell!.idAliases === undefined || !(pell!.idAliases as string[]).includes("bogus"), true);
+        }
+      },
+    },
+    {
       name: "World State from generate: every field, missing ones from the previous row, saved and sent to the HUD",
       run: async () => {
         const tracker = await worldChat({ location: "Harbor", weather: "rain", time: "dawn" });
@@ -641,6 +760,210 @@ try {
           name: "AbortError",
         });
         assert.deepEqual([(await tracker.row()).location, cancelled.patches], ["Harbor", []]);
+      },
+    },
+    {
+      name: "card scenePortraitPath survives tracker runs, ignores model guesses, never resurrects from history, skips auto-draw, and stays out of agent context",
+      run: async () => {
+        for (const origin of ["generate", "retry"] as const) {
+          const tracker = await trackerChat();
+          const scenePortrait = `/api/avatars/npc/${tracker.chatId}/scene-alice-12345678.png`;
+          const olderScenePortrait = `/api/avatars/npc/${tracker.chatId}/scene-alice-old00001.png`;
+          const history = [
+            {
+              characterId: "card-alice",
+              name: "Alice",
+              mood: "calm",
+              scenePortraitPath: olderScenePortrait,
+              portraitFocusX: 12,
+              portraitFocusY: 34,
+              portraitZoom: 1.8,
+            },
+          ];
+          const turn = (
+            presentCharacters: unknown,
+            extraOptions: { portraitSettings?: Record<string, unknown> } = {},
+          ) =>
+            applyAgentResultEffect(
+              result({ ...characterResult, data: { presentCharacters } }),
+              fakeDeps({ origin }, { chatId: tracker.chatId, history, ...extraOptions }).deps,
+            );
+
+          await gameStates.updateByMessage("msg-1", 0, tracker.chatId, {
+            presentCharacters: [
+              {
+                characterId: "card-alice",
+                name: "Alice",
+                mood: "calm",
+                avatarPath: "/api/avatars/alice.png",
+                scenePortraitPath: scenePortrait,
+              },
+            ],
+          } as never);
+
+          // Omitted and model-guessed scenePortraitPath both keep the stored scene portrait while card avatarPath stays current.
+          await turn([{ characterId: "card-alice", name: "Alice", mood: "happy", scenePortraitPath: "/evil.png" }]);
+          let rows = await presentCharactersOf(tracker);
+          assert.equal(rows[0]!.avatarPath, "/api/avatars/alice.png", origin);
+          assert.equal(rows[0]!.scenePortraitPath, scenePortrait, origin);
+
+          await turn({
+            updates: [{ characterId: "card-alice", name: "Alice", mood: "alert", scenePortraitPath: "/evil-inc.png" }],
+          });
+          rows = await presentCharactersOf(tracker);
+          assert.equal(rows[0]!.scenePortraitPath, scenePortrait, origin);
+
+          // Reverting clears scenePortraitPath to null; the next turn must not resurrect older history's portrait or framing.
+          await gameStates.updateByMessage("msg-1", 0, tracker.chatId, {
+            presentCharacters: [
+              {
+                characterId: "card-alice",
+                name: "Alice",
+                mood: "alert",
+                avatarPath: "/api/avatars/alice.png",
+                scenePortraitPath: null,
+              },
+            ],
+          } as never);
+          await turn([{ characterId: "card-alice", name: "Alice", mood: "relieved" }]);
+          rows = await presentCharactersOf(tracker);
+          assert.equal(rows[0]!.scenePortraitPath, undefined, `${origin}: reverted scene portrait stays cleared`);
+          assert.equal(rows[0]!.portraitZoom, undefined, `${origin}: reset framing stays cleared`);
+          assert.equal(rows[0]!.portraitFocusX, undefined, `${origin}: reset focusX stays cleared`);
+
+          // Auto-draw skips an avatar-less card row once it already has a scenePortraitPath.
+          const noAvatarTracker = await trackerChat();
+          await gameStates.updateByMessage("msg-1", 0, noAvatarTracker.chatId, {
+            presentCharacters: [
+              {
+                characterId: "card-no-avatar",
+                name: "Alice",
+                appearance: "silver hair",
+                mood: "calm",
+                scenePortraitPath: scenePortrait,
+              },
+            ],
+          } as never);
+          const autoRun = fakeDeps(
+            { origin },
+            {
+              chatId: noAvatarTracker.chatId,
+              cards: [{ id: "card-no-avatar", name: "Alice", avatarPath: null }],
+              portraitSettings: portraitsOn,
+            },
+          );
+          await applyAgentResultEffect(
+            result({
+              ...characterResult,
+              data: {
+                presentCharacters: [
+                  { characterId: "card-no-avatar", name: "Alice", appearance: "silver hair", mood: "calm" },
+                ],
+              },
+            }),
+            autoRun.deps,
+          );
+          assert.deepEqual(autoRun.portraitCalls, [], `${origin}: scenePortraitPath suppresses auto-draw`);
+
+          // A scene portrait upload or revert landing while fillAvatars is awaiting survives target.save().
+          const concurrentChat = await trackerChat();
+          await gameStates.updateByMessage("msg-1", 0, concurrentChat.chatId, {
+            presentCharacters: [
+              {
+                characterId: "card-alice",
+                name: "Alice",
+                mood: "calm",
+                avatarPath: "/api/avatars/alice.png",
+              },
+            ],
+          } as never);
+          const concurrentUpload = fakeDeps({ origin }, { chatId: concurrentChat.chatId });
+          let baselineReads = 0;
+          const origLoadBaseline = concurrentUpload.deps.trackers.characters.loadBaseline;
+          concurrentUpload.deps.trackers.characters.loadBaseline = async () => {
+            baselineReads += 1;
+            if (baselineReads === 2) {
+              await gameStates.updateByMessage("msg-1", 0, concurrentChat.chatId, {
+                presentCharacters: [
+                  {
+                    characterId: "card-alice",
+                    name: "Alice",
+                    mood: "calm",
+                    avatarPath: "/api/avatars/alice.png",
+                    scenePortraitPath: scenePortrait,
+                    portraitFocusX: 40,
+                  },
+                ],
+              } as never);
+            }
+            return origLoadBaseline();
+          };
+          await applyAgentResultEffect(
+            result({
+              ...characterResult,
+              data: { presentCharacters: [{ characterId: "card-alice", name: "Alice", mood: "happy" }] },
+            }),
+            concurrentUpload.deps,
+          );
+          rows = await presentCharactersOf(concurrentChat);
+          assert.equal(
+            rows[0]!.scenePortraitPath,
+            scenePortrait,
+            `${origin}: concurrent upload during fillAvatars survives save`,
+          );
+          assert.equal(rows[0]!.portraitFocusX, 40, `${origin}: concurrent framing during fillAvatars survives save`);
+
+          let revertReads = 0;
+          const concurrentRevert = fakeDeps({ origin }, { chatId: concurrentChat.chatId });
+          const origRevertBaseline = concurrentRevert.deps.trackers.characters.loadBaseline;
+          concurrentRevert.deps.trackers.characters.loadBaseline = async () => {
+            revertReads += 1;
+            if (revertReads === 2) {
+              await gameStates.updateByMessage("msg-1", 0, concurrentChat.chatId, {
+                presentCharacters: [
+                  {
+                    characterId: "card-alice",
+                    name: "Alice",
+                    mood: "happy",
+                    avatarPath: "/api/avatars/alice.png",
+                    scenePortraitPath: null,
+                  },
+                ],
+              } as never);
+            }
+            return origRevertBaseline();
+          };
+          await applyAgentResultEffect(
+            result({
+              ...characterResult,
+              data: { presentCharacters: [{ characterId: "card-alice", name: "Alice", mood: "relieved" }] },
+            }),
+            concurrentRevert.deps,
+          );
+          rows = await presentCharactersOf(concurrentChat);
+          assert.equal(
+            rows[0]!.scenePortraitPath,
+            undefined,
+            `${origin}: concurrent revert during fillAvatars stays cleared`,
+          );
+        }
+
+        const compacted = compactGameStateForAgentContext(
+          {
+            presentCharacters: [
+              {
+                characterId: "card-alice",
+                name: "Alice",
+                mood: "calm",
+                avatarPath: "/api/avatars/alice.png",
+                scenePortraitPath: "/api/avatars/npc/chat-1/scene-alice-12345678.png",
+              },
+            ],
+          },
+          ["character-tracker"],
+        ) as { presentCharacters: Array<Record<string, unknown>> };
+        assert.equal("scenePortraitPath" in compacted.presentCharacters[0]!, false);
+        assert.equal("avatarPath" in compacted.presentCharacters[0]!, false);
       },
     },
     {

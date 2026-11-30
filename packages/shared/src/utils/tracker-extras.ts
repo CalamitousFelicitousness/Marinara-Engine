@@ -22,7 +22,7 @@ function encodeSegment(value: string | number | null | undefined) {
 }
 
 /**
- * Keys `PresentCharacter` renders natively. Everything else is an extra.
+ * Keys `PresentCharacter` declares, rendered natively or owned by the server. Everything else is an extra.
  *
  * Deliberately a denylist rather than requiring a container object: existing
  * custom prompts already emit their schema at the top level of each character,
@@ -30,6 +30,7 @@ function encodeSegment(value: string | number | null | undefined) {
  */
 export const KNOWN_PRESENT_CHARACTER_KEYS: ReadonlySet<string> = new Set([
   "characterId",
+  "idAliases",
   "name",
   "emoji",
   "action",
@@ -38,6 +39,7 @@ export const KNOWN_PRESENT_CHARACTER_KEYS: ReadonlySet<string> = new Set([
   "outfit",
   "avatarPath",
   "avatarCrop",
+  "scenePortraitPath",
   "portraitFocusX",
   "portraitFocusY",
   "portraitZoom",

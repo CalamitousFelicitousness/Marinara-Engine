@@ -50,7 +50,7 @@ Before you start: add an image generation connection.
 
 ### Fix how a sheet was cut
 
-After a sticker or emoji sheet is generated, each sticker is found by its outline, its green background is removed, and it appears as its own tile with its name. Saved stickers are at most 512 by 512 pixels and emoji at most 256 by 256, and each is tagged with its name.
+After a sticker or emoji sheet is generated, each sticker is found by its outline, its green background is removed, and it appears as its own tile with its name. On a model that draws see-through pictures (see [Transparent backgrounds](../media/image-providers.md#transparent-backgrounds)), the sheet is asked for a see-through background instead, with green only as the fallback, and a sheet that comes back see-through keeps its edges as drawn. Saved stickers are at most 512 by 512 pixels and emoji at most 256 by 256, and each is tagged with its name.
 
 - Click a tile to keep or skip it. Skipped tiles are not saved.
 - Edit the name under a tile to rename it.
@@ -92,7 +92,7 @@ Any gallery picture can have a short description of what it shows. Conversation 
 - To write one, click the tag button in the image's top-left corner and choose **Add description**, or **Edit description** to change it.
 - To have AI write them, click **Select images**, pick the pictures, then click **Describe with AI**. The **Image reading** model looks at each one and writes a short description. If some already have one, choose to describe only the ones without or all of them again.
 
-Before you start: AI descriptions need a model that can read images. Marinara uses the **Image reading** model if you set one under **Behind the scenes** in your connection settings, and otherwise your agents' model. Up to 8 pictures are sent at a time, so a large selection takes a moment.
+Before you start: AI descriptions need a model that can read images. Marinara uses the **Image reading** model if you set one on the **Jobs** page in **Connections**, and otherwise your agents' model. Up to 8 pictures are sent at a time, so a large selection takes a moment.
 
 A chat's own gallery has the same **Describe with AI** in its select mode.
 

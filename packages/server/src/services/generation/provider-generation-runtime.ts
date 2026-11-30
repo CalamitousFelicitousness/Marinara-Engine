@@ -3,7 +3,7 @@ import {
   capabilityModelId,
   chatOverridesAsStoredParameters,
   effectiveChatParameterOverrides,
-  isClaudeAdaptiveOnlyNoSamplingModel,
+  isClaudeNoSamplingModel,
   normalizeThinkingTagPairs,
   resolveManagedGenerationParameters,
   resolveProviderReasoningEffort,
@@ -314,7 +314,7 @@ export function resolveGenerationParameterRuntime(args: GenerationParameterRunti
           ? undefined
           : "none"
         : (resolvedEffort ?? undefined);
-  const isClaudeNoSampling = isClaudeAdaptiveOnlyNoSamplingModel(modelLower);
+  const isClaudeNoSampling = isClaudeNoSamplingModel(modelLower);
   if (isClaudeNoSampling) {
     runtime.temperature = undefined;
     runtime.topP = undefined;
@@ -328,11 +328,12 @@ export function resolveGenerationParameterRuntime(args: GenerationParameterRunti
     !isClaudeNoSampling &&
     (/claude-(opus|sonnet)-4-[56]/.test(modelLower) || /claude-(opus|sonnet)-4\.[56]/.test(modelLower));
   if (isClaudeTemperatureOnly) {
+    // Opus/Sonnet 4.5 and 4.6 reject temperature and top_p together, so top_p goes. Top-k is still accepted with
+    // thinking off (https://platform.claude.com/docs/en/build-with-claude/extended-thinking); thinking drops it.
     runtime.topP = undefined;
-    runtime.topK = 0;
     runtime.frequencyPenalty = 0;
     runtime.presencePenalty = 0;
-    labelLayer("model rule", ["topP", "topK", "frequencyPenalty", "presencePenalty"]);
+    labelLayer("model rule", ["topP", "frequencyPenalty", "presencePenalty"]);
   }
 
   return {

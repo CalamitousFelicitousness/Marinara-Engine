@@ -204,6 +204,36 @@ for (const mode of ["roleplay", "conversation"] as const) {
       await request.delete(`/api/chats/${chat.id}`);
     }
   });
+
+  test(`With Send on Enter off, Enter adds a line and Ctrl/Cmd+Enter sends in ${mode}`, async ({ page, request }) => {
+    const response = await request.post("/api/chats", { data: { name: "Send keys", mode } });
+    expect(response.ok(), await response.text()).toBeTruthy();
+    const chat = (await response.json()) as { id: string };
+    try {
+      await openChat(page, chat.id, {
+        chatHelpSeenModes: ["roleplay", "conversation"],
+        enterToSendRP: false,
+        enterToSendConvo: false,
+      });
+      const stored = async () =>
+        ((await (await request.get(`/api/chats/${chat.id}/messages`)).json()) as any[])
+          .filter((message) => message.role === "user")
+          .map((message) => message.content as string);
+      const composer = page.locator("textarea[data-chat-composer]");
+      await composer.fill("/send By Ctrl.");
+      await composer.press("Enter");
+      await expect(composer).toHaveValue("/send By Ctrl.\n");
+      await composer.fill("/send By Ctrl.");
+      await composer.press("Control+Enter");
+      await expect.poll(stored).toEqual(["By Ctrl."]);
+      await expect(composer).toHaveValue("");
+      await composer.fill("/send By Cmd.");
+      await composer.press("Meta+Enter");
+      await expect.poll(stored).toEqual(["By Ctrl.", "By Cmd."]);
+    } finally {
+      await request.delete(`/api/chats/${chat.id}`);
+    }
+  });
 }
 
 test("Roleplay interruptions trim the latest message and restore its original safely", async ({
@@ -2554,7 +2584,10 @@ test("Render in-line shows each illustrate command's images where the command wa
         .nth(index)
         .getByRole("button", { name: /^Open /u })
         .click();
-      await expect(page.getByText(expected).first()).toBeVisible();
+      // The preview's prompt reader starts collapsed (#9621).
+      const viewer = page.getByRole("dialog", { name: "Image preview", exact: true });
+      await viewer.getByRole("button", { name: "Expand panel", exact: true }).click();
+      await expect(viewer.getByText(expected).first()).toBeVisible();
     }
     await testInfo.attach(`roleplay-inline-illustration-lightbox-${testInfo.project.name}.png`, {
       body: await page.screenshot({
@@ -2840,7 +2873,13 @@ for (const theme of ["dark", "light"] as const) {
       await terminal.scrollIntoViewIfNeeded();
       await page.screenshot({ path: info.outputPath(`document-terminal-${theme}.png`), animations: "disabled" });
 
-      const notice = page.locator('[data-roleplay-command="document"]').filter({ has: letter });
+      // #9649 renders a message's documents above its command notices, not inside them, so the letter's notice is
+      // found by its place: the second (activity index 1) in the letter's message.
+      const notice = page
+        .locator("[data-roleplay-command-results]")
+        .filter({ has: letter })
+        .locator('[data-roleplay-command="document"]')
+        .nth(1);
       await notice.getByRole("button", { name: "Alice used document command!", exact: true }).click();
       await notice.getByRole("button", { name: "Edit", exact: true }).click();
       const editor = page.locator('[data-component="ExpandedTextarea"]');

@@ -5,8 +5,8 @@ Text to speech (TTS) reads chat messages and game narration out loud. This guide
 ## Quick start
 
 1. Click **Connections** in the top bar, then **Add**, and add a voice service (steps below).
-2. In the **Jobs** box, set the **Voice** row to that connection.
-3. Click the gear on the **Voice** row and turn on **Enable TTS**.
+2. Click **All jobs** under **Jobs**, then click **Voice** and pick that connection.
+3. Click the gear beside **Voice** on the **Jobs** page and turn on **Enable TTS**.
 4. In a chat, click **Speak** under a message.
 
 ## Where TTS settings live
@@ -15,7 +15,7 @@ Settings sit in two places, split by what they belong to.
 
 A speech engine is an **audio connection**, saved in the **Connections** panel beside your model connections. It holds the service, the key, the voice casting, and everything about how that engine sounds. You can save as many as you like and switch between them, the same way you switch model connections.
 
-Playback belongs to the app, not to any engine. The gear on the **Voice** row in the **Jobs** box opens the playback settings: **Enable TTS**, auto-play, the speaker extractor, and cached clips. The card shows which connection currently speaks.
+Playback belongs to the app, not to any engine. The gear beside **Voice** on the **Jobs** page opens the playback settings: **Enable TTS**, auto-play, the speaker extractor, and cached clips. The card shows which connection currently speaks.
 
 Requests go through Marinara's own server. Your API key is stored encrypted on the server. After you save a key the field shows a row of dots, and the real key is never sent back to your browser.
 
@@ -27,11 +27,11 @@ Game Mode can generate three kinds of audio, and each one picks its own connecti
 
 | Purpose | What it covers | Chosen in |
 | --- | --- | --- |
-| Voice | Spoken chat messages, game narration, combat lines | **Voice** row, or a game's voice pin |
-| Sound effects | Short generated effects for scenes | **Sound effects** row, or a game's pin |
-| Music | Area and encounter tracks | **Music** row, or a game's pin |
+| Voice | Spoken chat messages, game narration, combat lines | **Voice** job, or a game's voice pin |
+| Sound effects | Short generated effects for scenes | **Sound effects** job, or a game's pin |
+| Music | Area and encounter tracks | **Music** job, or a game's pin |
 
-The **Jobs** box at the top of the Connections panel has a row for each, with an **If it fails** fallback. Voice uses an audio connection. Sound effects and Music use a **Music & Sound Effects** connection with **Sound-effect generation** or **Music generation** turned on. A connection that cannot do a job is not offered for it. A Sound effects or Music row left empty uses the general Music & Sound Effects default.
+The **Jobs** page (click **All jobs** under **Jobs** in the Connections panel) has a job for each, with an **If it fails** fallback. Voice uses an audio connection. Sound effects and Music use a **Music & Sound Effects** connection with **Sound-effect generation** or **Music generation** turned on. A connection that cannot do a job is not offered for it. A Sound effects or Music job left empty uses the general Music & Sound Effects default, and its row names that connection.
 
 Set them separately when you want different engines for different work, such as a local engine for voice and ElevenLabs for music.
 
@@ -49,7 +49,7 @@ Pricing differs in kind, not just amount. Some models bill per second, so a long
 2. Under **Voice**, pick **ElevenLabs** or **PocketTTS**. OpenAI, xAI and NanoGPT voices are set up through their own service tiles.
 3. Enter the key or address and click **Test voice**. A passing test adds the connection.
 
-If you keep several engines, set the one you want on the **Voice** row in the **Jobs** box. That is the engine chats and games speak with unless a game pins its own.
+If you keep several engines, pick the one you want for **Voice** on the **Jobs** page. That is the engine chats and games speak with unless a game pins its own.
 
 ## Step 2: Pick the source and enter a key
 
@@ -121,7 +121,7 @@ Open **Voice casting** on the connection. Casting lives here rather than app-wid
 
 **Random NPC voices** gives spare voices to minor game characters. It works only in Game Mode, and only for NPCs that Game Mode tracks. Turn it on and tick the voices each pool may draw from. A tracked NPC without a personal voice gets a stable pick from the matching pool and keeps it for the session. If the app cannot detect labeled male or female voices, each pool uses the full voice list.
 
-You can also pick a character's voice in the **Character Editor**, on its **Voice** tab. It edits the cast of the connection on the **Voice** row, so both places always show the same voice.
+You can also pick a character's voice in the **Character Editor**, on its **Voice** tab. It edits the cast of the connection picked for **Voice**, so both places always show the same voice.
 
 ## Synthesis defaults
 
@@ -250,7 +250,7 @@ Click the **Export cached TTS clips** button (the download icon) to save every c
 - **Conversation** uses the **Conversation messages** toggle and the same controls. Audio calls are covered in [Conversation Audio and Video Calls](../conversation/calls.md).
 - **Game Mode** uses the **Game narration** toggle. Its mixer has a **TTS** channel next to **Master**, **Music**, **Sound Effects** and **Ambient**. It sets the volume of spoken game audio and starts at 100 percent. See [The Game's controls](../game/getting-started.md#the-games-controls).
 
-A game can pin its own connection for each of the three purposes. The setup wizard asks when you create the game, and the **Game Audio** card in the chat settings drawer changes them afterwards, along with whether the game generates sound effects and music at all. A lane you leave unpinned follows its row in the **Jobs** box.
+A game can pin its own connection for each of the three purposes. The setup wizard asks when you create the game, and the **Game Audio** card in the chat settings drawer changes them afterwards, along with whether the game generates sound effects and music at all. A lane you leave unpinned follows its job on the **Jobs** page.
 
 ### Phonetic name (pronunciation in calls)
 
@@ -259,7 +259,7 @@ If the voice mispronounces a character or persona name, add a **Phonetic name** 
 ## Troubleshooting
 
 - **Nothing speaks**: check that **Enable TTS** is on. Then check the right **Auto-play** toggle, or use **Speak** on a message. The **Speak** button and auto-play options only appear after TTS is enabled.
-- **The card shows Selected connection is unavailable**: the connection on the **Voice** row was deleted or cannot be used. Pick another one on that row.
+- **The card shows Selected connection is unavailable**: the connection picked for **Voice** was deleted or cannot be used. Pick another one for **Voice** on the **Jobs** page.
 - **No voices in the list**: save the connection with a valid API key, then click **Refresh**. The official PocketTTS server uses Marinara's built-in list because it has no voice-list endpoint. For a compatible PocketTTS wrapper, check that `<Base URL>/v1/voices` responds.
 - **ElevenLabs will not speak**: pick a real voice, not the "Select an ElevenLabs voice" placeholder. Check that **Model** is a speech model, not a voice-design model whose ID contains `ttv`.
 - **A self-hosted server on a private or LAN address is blocked**: the server has `TTS_LOCAL_URLS_ENABLED=false` set. Remove that line and restart. Loopback addresses such as `localhost` and `127.0.0.1` work either way. See [Server Configuration Reference](../CONFIGURATION.md).
@@ -279,7 +279,7 @@ These sections are for advanced setups.
 2. Enter the address, key and model for your music or sound-effect server.
 3. Set **Generation API format** and enter the endpoint paths your server provides. A blank path leaves that capability unavailable.
 4. Turn on **Music generation**, **Sound-effect generation**, or both.
-5. Set this connection on the **Music** or **Sound effects** row in the **Jobs** box, or pick it in Game setup or the game's audio settings. Speech stays on the **Voice** row.
+5. Pick this connection for **Music** or **Sound effects** on the **Jobs** page, or pick it in Game setup or the game's audio settings. Speech stays on the **Voice** job.
 
 Endpoint paths are added to the connection's Base URL. For `http://localhost:8002/v1`, use `chat/completions` to reach `/v1/chat/completions`. Local and private addresses work unless the server sets `TTS_LOCAL_URLS_ENABLED=false`, like other local audio requests.
 

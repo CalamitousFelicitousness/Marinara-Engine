@@ -1,3 +1,4 @@
+import { repairEntityImageVariants } from "../services/image/entity-image-variants.js";
 import { embedCharacterBookImages, LOREBOOK_EXPORT_IMAGE_MAX_BYTES } from "../services/lorebook/lorebook-images.js";
 // ──────────────────────────────────────────────
 // Routes: Characters, Personas & Groups
@@ -5,6 +6,8 @@ import { embedCharacterBookImages, LOREBOOK_EXPORT_IMAGE_MAX_BYTES } from "../se
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
+  buildChatImageGenerationRecord,
+  parseChatImageGenerationRecord,
   canonicalizeLegacyPersonaInput,
   unassignCardFieldAlternatives,
   createCharacterSchema,
@@ -29,9 +32,16 @@ import {
   isEmptyCharacterTagEdit,
   GREETING_IMAGE_BAKE_MAX_PER_REQUEST,
   restoreBakedGreetingImages,
+  imageConnectionMakesTransparentPicture,
+  imageConnectionUsesTransparencyTags,
+  NOVELAI_TRANSPARENCY_TAGS,
   resolveOpenAIGifAnimation,
   gallerySheetGrid,
   parseGallerySheetNames,
+  BUILT_IN_AGENTS,
+  DEFAULT_AGENT_PROMPT_TEMPLATE_ID,
+  getAgentPromptTemplateOptions,
+  resolveDefaultAgentPromptTemplateId,
 } from "@marinara-engine/shared";
 import type {
   CharacterData,
@@ -76,6 +86,14 @@ import { readGalleryTagPayload } from "../services/image/gallery-tag-payload.js"
 import { resolveImagePromptReviewSize } from "../services/image/image-prompt-review.js";
 import { resolveImageConnectionFallback } from "../services/generation/media-connection-fallback.js";
 import { buildAvatarPortraitLeadPrompt } from "../services/image/avatar-generation-prompt.js";
+import {
+  NOVELAI_V5_MAX_CHARACTER_PROMPTS,
+  resolveNovelAiCharacterPromptLimit,
+  sanitizeCharacterPrompts,
+  supportsNovelAiCharacterPrompts,
+} from "../services/image/character-prompts.js";
+import { createAgentsStorage } from "../services/storage/agents.storage.js";
+import { getAgentFallbackPrompt, resolveEffectiveAgentSettings } from "../services/generation/agent-resolution.js";
 import { downloadGreetingImage } from "../services/image/greeting-image-bake.js";
 import { GREETING_IMAGE_BAKE_RATE_LIMIT } from "../middleware/rate-limit.js";
 import {
@@ -153,6 +171,12 @@ import {
   mutateAvatarReferencesAndCleanup,
   removeUnattachedAvatarFile,
 } from "../services/image/avatar-file-lifecycle.js";
+import type { DB } from "../db/connection.js";
+import {
+  entityImageEditRoutes,
+  resolveEntityImageGeneration,
+  loadEntityImageGenerationSources,
+} from "./entity-image-edit.routes.js";
 import { notFound } from "../utils/not-found.js";
 
 const CHARACTER_GALLERY_ROOT = join(DATA_DIR, "gallery", "characters");
@@ -494,11 +518,19 @@ type AvatarGenerationBody = {
   /** Sticker and emoji sheets: the names drawn, one cell each, in grid order. */
   stickers?: string[];
   referenceImages?: string[];
+  /** NovelAI V5: false when the prompt names the outfit, so the references keep only the likeness. */
+  preferReferenceOutfit?: boolean;
   width?: number;
   height?: number;
   styleProfileId?: string | null;
   debugMode?: boolean;
   promptOverrides?: AvatarGenerationPromptOverride[];
+  /**
+   * NovelAI V4+ per-character captions ({ name, prompt, negativePrompt?, position? }), as the Illustrator sends them:
+   * native on a NovelAI connection that takes them (see GET /avatar-generation/prompt-writer), else added to the
+   * prompt as "name: prompt" lines.
+   */
+  characterPrompts?: unknown[];
   /** One looping GIF drawn from the prompt alone; refused with 400 code "animation-unsupported" (see generateImage). */
   animation?: ImageAnimation;
 };
@@ -620,10 +652,78 @@ const GALLERY_BACKGROUND_HARD_NEGATIVE_PROMPT =
 const STICKER_SHEET_HARD_NEGATIVE_PROMPT =
   "text, captions, speech bubbles, lettering, logos, watermarks, grid lines, frames, overlapping stickers, cropped stickers, busy background, unrelated characters, inconsistent faces";
 
+/** Whether a gallery sheet is asked to come back see-through: sticker and emoji sheets on a Model that draws
+ *  see-through pictures (its "Transparent backgrounds" setting, or a model known to). */
+function gallerySheetWantsTransparency(
+  purpose: AvatarGenerationBody["purpose"],
+  conn: {
+    model?: string | null;
+    baseUrl?: string | null;
+    imageGenerationSource?: string | null;
+    imageService?: string | null;
+    imageTransparency?: string | null;
+  },
+): boolean {
+  if (purpose !== "sticker-sheet" && purpose !== "emoji-sheet") return false;
+  const model = conn.model || "";
+  const source = conn.imageGenerationSource || model;
+  return imageConnectionMakesTransparentPicture({
+    source,
+    baseUrl: conn.baseUrl || "https://image.pollinations.ai",
+    serviceHint: conn.imageService || source,
+    model,
+    imageTransparency:
+      conn.imageTransparency === "supported" || conn.imageTransparency === "unsupported"
+        ? conn.imageTransparency
+        : null,
+  });
+}
+
+/** Whether a see-through sheet request to this connection is written as NovelAI's transparency tags. */
+function gallerySheetUsesTransparencyTags(conn: {
+  model?: string | null;
+  baseUrl?: string | null;
+  imageGenerationSource?: string | null;
+  imageService?: string | null;
+}): boolean {
+  const model = conn.model || "";
+  const source = conn.imageGenerationSource || model;
+  return imageConnectionUsesTransparencyTags({
+    source,
+    baseUrl: conn.baseUrl || "https://image.pollinations.ai",
+    serviceHint: conn.imageService || source,
+    model,
+  });
+}
+
+/** Ask for a see-through sheet, keeping the green screen as the fallback the gallery keys out when the service
+ *  paints a backdrop anyway. A prompt edited so it no longer names the green screen gets the request added. On
+ *  NovelAI (`tags`) the request is its transparency tags with no green fallback, which a tag model would paint. */
+export function withGallerySheetTransparency(prompt: string, tags = false): string {
+  const greenScreen =
+    /Plain flat solid pure green \(#00FF00\) background everywhere, like a green screen, (with no green in the [^;.]+?)(;|\.)/iu;
+  if (tags) {
+    const request = `${NOVELAI_TRANSPARENCY_TAGS}, no background`;
+    if (greenScreen.test(prompt))
+      return prompt.replace(greenScreen, (_match, _noGreen: string, end: string) => `${request}${end}`);
+    return `${prompt.trimEnd()} ${request}.`;
+  }
+  if (greenScreen.test(prompt)) {
+    return prompt.replace(
+      greenScreen,
+      (_match, noGreen: string, end: string) =>
+        `Transparent background everywhere (no backdrop at all, real PNG alpha); only if transparency is impossible, a plain flat solid pure green (#00FF00) background like a green screen, ${noGreen}${end}`,
+    );
+  }
+  return `${prompt.trimEnd()} Transparent background everywhere (no backdrop at all, real PNG alpha).`;
+}
+
 async function buildAvatarGenerationPrompt(
   promptOverridesStorage: ReturnType<typeof createPromptOverridesStorage>,
   body: AvatarGenerationBody,
   profile: Pick<ImageStyleProfile, "promptMode" | "subjectTags">,
+  seeThrough = false,
+  transparencyTags = false,
 ): Promise<string> {
   const name = body.name?.trim() || (body.purpose === "cover" ? "Lorebook" : "Character");
   const appearance = body.appearance?.trim() || name;
@@ -640,11 +740,12 @@ async function buildAvatarGenerationPrompt(
     const parsed = parseGallerySheetNames(body.stickers);
     const stickers = parsed.length ? parsed : DEFAULT_GALLERY_SHEET_NAMES;
     const { cols, rows } = gallerySheetGrid(stickers.length);
-    return loadPrompt(
+    const sheetPrompt = await loadPrompt(
       promptOverridesStorage,
       body.purpose === "emoji-sheet" ? CHARACTERS_EMOJI_SHEET : CHARACTERS_STICKER_SHEET,
       { name, appearance, count: stickers.length, cols, rows, expressions: stickers.join(", ") },
     );
+    return seeThrough ? withGallerySheetTransparency(sheetPrompt, transparencyTags) : sheetPrompt;
   }
   return buildAvatarPortraitLeadPrompt({
     name,
@@ -672,6 +773,11 @@ async function resolveAvatarGenerationConnection(app: FastifyInstance, body: Ava
     return { error: "Image generation connection not found or could not be decrypted" as const };
   }
   return { conn };
+}
+
+/** How many native NovelAI captions a connection takes: 0 for any connection that is not NovelAI V4+ on its own host. */
+function nativeCaptionLimit(conn: { model?: unknown; baseUrl?: unknown }): number {
+  return supportsNovelAiCharacterPrompts(conn) ? resolveNovelAiCharacterPromptLimit(String(conn.model ?? "")) : 0;
 }
 
 type ExportFormat = "native" | "compatible";
@@ -867,6 +973,7 @@ async function copyGalleryImageToAvatar(
   entityKind: "character" | "persona",
   entityId: string,
   galleryFilePath: string,
+  sourceImageId: string,
 ): Promise<string> {
   const galleryRoot = join(DATA_DIR, "gallery");
   const sourcePath = resolveInside(galleryRoot, galleryFilePath);
@@ -875,7 +982,7 @@ async function copyGalleryImageToAvatar(
   if (!imageInfo) throw new Error("Unsupported or invalid gallery image");
 
   await mkdir(AVATAR_ROOT, { recursive: true });
-  const filename = `${entityKind}-${entityId}-${newId()}.${imageInfo.ext}`;
+  const filename = `${entityKind}-${entityId}.gallery64.${Buffer.from(sourceImageId).toString("base64url")}.${newId()}.${imageInfo.ext}`;
   const avatarFilePath = resolveInside(AVATAR_ROOT, filename);
   try {
     await writeFile(avatarFilePath, imageBuffer);
@@ -937,10 +1044,13 @@ async function readSpritesForId(
 // Read each gallery image for an owner (metadata row + binary on disk) as it is
 // written, so a large gallery is never held in memory at once (#7115).
 async function* galleryExportEntries(
+  db: DB,
   images: any[],
   characterSheetImageId: string | null,
 ): AsyncGenerator<Record<string, unknown>> {
+  const sources = await loadEntityImageGenerationSources(db, images);
   for (const img of images) {
+    const generation = parseChatImageGenerationRecord(await resolveEntityImageGeneration(db, img, sources));
     // img.filePath is stored relative to data/gallery/ — usually
     // "characters/<id>/<filename>", but GENERATED images keep their canonical
     // chat-scoped or "shared/<filename>" path. Resolve through the same helper
@@ -955,6 +1065,10 @@ async function* galleryExportEntries(
       filename: storedFile.filename,
       data: dataUrl,
       prompt: img.prompt ?? "",
+      ...(generation ? { generation } : {}),
+      ...(img.variantGroupId
+        ? { variantGroupId: img.variantGroupId, variantSelected: img.variantSelected ?? 0, createdAt: img.createdAt }
+        : {}),
       provider: img.provider ?? "",
       model: img.model ?? "",
       width: img.width ?? null,
@@ -989,6 +1103,7 @@ async function* spriteExportEntries(id: string): AsyncGenerator<{ filename: stri
 type NativeExport = { envelope: ExportEnvelope; slot: string; parts: JsonSlotPart[] };
 
 function nativeExportImageParts(
+  db: DB,
   avatarPath: string | null | undefined,
   ownerId: string,
   gallery: any[],
@@ -997,7 +1112,7 @@ function nativeExportImageParts(
   return [
     { key: "avatar", value: () => readAvatarDataUrl(avatarPath) },
     { key: "sprites", items: spriteExportEntries(ownerId) },
-    { key: "gallery", items: galleryExportEntries(gallery, characterSheetImageId) },
+    { key: "gallery", items: galleryExportEntries(db, gallery, characterSheetImageId) },
   ];
 }
 
@@ -1017,6 +1132,7 @@ function cardFieldAlternativesForExport(value: unknown) {
 }
 
 async function buildNativeCharacterExport(
+  db: DB,
   char: { id: string; createdAt: string; updatedAt: string; comment?: string | null; avatarPath?: string | null },
   data: any,
   galleryStorage: { listByCharacterId: (id: string) => Promise<any[]> },
@@ -1052,7 +1168,7 @@ async function buildNativeCharacterExport(
       },
     },
     slot,
-    parts: nativeExportImageParts(char.avatarPath, char.id, gallery, characterSheetImageId),
+    parts: nativeExportImageParts(db, char.avatarPath, char.id, gallery, characterSheetImageId),
   };
 }
 
@@ -1102,6 +1218,7 @@ export function buildCompatibleCharacterExport(
 }
 
 async function buildNativePersonaExport(
+  db: DB,
   persona: Record<string, unknown>,
   galleryStorage: { listByPersonaId: (id: string) => Promise<any[]> },
 ): Promise<NativeExport> {
@@ -1136,6 +1253,7 @@ async function buildNativePersonaExport(
     },
     slot,
     parts: nativeExportImageParts(
+      db,
       typeof avatarPath === "string" ? avatarPath : null,
       personaId,
       gallery,
@@ -1253,6 +1371,7 @@ export async function validateCharacterGalleryReferences<T extends Record<string
 }
 
 export async function charactersRoutes(app: FastifyInstance) {
+  await entityImageEditRoutes(app);
   const storage = createCharactersStorage(app.db);
   const catalog = createCharacterCatalog(app.db);
   const characterGallery = createCharacterGalleryStorage(app.db);
@@ -1659,6 +1778,45 @@ export async function charactersRoutes(app: FastifyInstance) {
     }
   });
 
+  /**
+   * What a package's image prompt writer needs to write for this connection as the Illustrator does: an Illustrator
+   * prompt mode in full, `promptModeId` when it names one ("default" is Illustration), else the one selected as the
+   * Illustrator's default (null while the Illustrator is not installed); and the native NovelAI captions the connection
+   * takes (null for any other connection). The connection's own Image prompting instructions are on GET /api/connections.
+   */
+  app.get<{ Querystring: { connectionId?: string; promptModeId?: string } }>(
+    "/avatar-generation/prompt-writer",
+    async (req, reply) => {
+      const conn = req.query.connectionId ? await connections.getById(req.query.connectionId) : null;
+      if (!conn || conn.provider !== "image_generation") {
+        return reply.status(404).send({ error: "Image generation connection not found" });
+      }
+      const limit = nativeCaptionLimit(conn);
+      let illustratorPromptMode: { id: string; name: string; promptTemplate: string } | null = null;
+      if (BUILT_IN_AGENTS.some((agent) => agent.id === "illustrator")) {
+        const config = await createAgentsStorage(app.db).getByType("illustrator");
+        const settings = resolveEffectiveAgentSettings({ agentType: "illustrator", settings: config?.settings ?? {} });
+        const options = getAgentPromptTemplateOptions({
+          promptTemplate: typeof config?.promptTemplate === "string" ? config.promptTemplate : "",
+          fallbackPromptTemplate: getAgentFallbackPrompt("illustrator", settings),
+          settings,
+        });
+        const wanted = req.query.promptModeId?.trim();
+        const selectedId =
+          wanted && options.some((entry) => entry.id === wanted)
+            ? wanted
+            : resolveDefaultAgentPromptTemplateId(settings);
+        const option =
+          options.find((entry) => entry.id === selectedId) ??
+          options.find((entry) => entry.id === DEFAULT_AGENT_PROMPT_TEMPLATE_ID);
+        if (option?.promptTemplate.trim()) {
+          illustratorPromptMode = { id: option.id, name: option.name, promptTemplate: option.promptTemplate };
+        }
+      }
+      return { illustratorPromptMode, characterPrompts: limit > 0 ? { limit } : null };
+    },
+  );
+
   app.post("/avatar-generation/preview", async (req, reply) => {
     const body = req.body as AvatarGenerationBody;
     const resolved = await resolveAvatarGenerationConnection(app, body);
@@ -1681,7 +1839,13 @@ export async function charactersRoutes(app: FastifyInstance) {
     );
     const compiled = compileImagePrompt({
       kind: purposeInfo.kind,
-      prompt: await buildAvatarGenerationPrompt(promptOverridesStorage, body, avatarStyleProfile),
+      prompt: await buildAvatarGenerationPrompt(
+        promptOverridesStorage,
+        body,
+        avatarStyleProfile,
+        gallerySheetWantsTransparency(body.purpose, resolved.conn),
+        gallerySheetUsesTransparencyTags(resolved.conn),
+      ),
       userPositive: purposeInfo.kind === "avatar" ? body.appearance : undefined,
       styleProfiles: imageSettings.styleProfiles,
       styleProfileId: body.styleProfileId,
@@ -1765,6 +1929,7 @@ export async function charactersRoutes(app: FastifyInstance) {
       body.styleProfileId || imageDefaults?.styleProfileId || imageSettings.styleProfiles.defaultProfileId,
     );
     const imageFallback = await resolveImageConnectionFallback(connections, conn.id);
+    const seeThrough = gallerySheetWantsTransparency(body.purpose, conn);
     const compiled = promptOverride
       ? {
           prompt: promptOverride.prompt,
@@ -1772,13 +1937,31 @@ export async function charactersRoutes(app: FastifyInstance) {
         }
       : compileImagePrompt({
           kind: purposeInfo.kind,
-          prompt: await buildAvatarGenerationPrompt(promptOverridesStorage, body, avatarStyleProfile),
+          prompt: await buildAvatarGenerationPrompt(
+            promptOverridesStorage,
+            body,
+            avatarStyleProfile,
+            seeThrough,
+            seeThrough && gallerySheetUsesTransparencyTags(conn),
+          ),
           userPositive: purposeInfo.kind === "avatar" ? body.appearance : undefined,
           styleProfiles: imageSettings.styleProfiles,
           styleProfileId: body.styleProfileId,
           imageDefaults,
           hardNegative: purposeInfo.hardNegative,
         });
+
+    // Any connection keeps them: generateImage sends them natively where NovelAI takes them, else as prompt lines.
+    const captionNames = (Array.isArray(body.characterPrompts) ? body.characterPrompts : []).map((entry) =>
+      entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string"
+        ? (entry as { name: string }).name.trim()
+        : "",
+    );
+    const characterPrompts = sanitizeCharacterPrompts(
+      body.characterPrompts,
+      captionNames.filter(Boolean),
+      nativeCaptionLimit(conn) || NOVELAI_V5_MAX_CHARACTER_PROMPTS,
+    );
 
     const debugOverrideEnabled = body.debugMode === true || isDebugAgentsEnabled();
     logDebugOverride(
@@ -1787,6 +1970,14 @@ export async function charactersRoutes(app: FastifyInstance) {
       body.purpose ?? "avatar",
       compiled.prompt,
     );
+    if (characterPrompts.length) {
+      logDebugOverride(
+        debugOverrideEnabled,
+        "[debug/characters/%s-generation] character prompts:\n%s",
+        body.purpose ?? "avatar",
+        JSON.stringify(characterPrompts, null, 2),
+      );
+    }
     if (compiled.negativePrompt) {
       logDebugOverride(
         debugOverrideEnabled,
@@ -1805,10 +1996,15 @@ export async function charactersRoutes(app: FastifyInstance) {
         height,
         referenceImage: referenceImages[0],
         referenceImages: referenceImages.length > 1 ? referenceImages : undefined,
+        ...(body.preferReferenceOutfit === false ? { preferReferenceOutfit: false } : {}),
+        ...(characterPrompts.length ? { characterPrompts } : {}),
         imageEndpointId: conn.imageEndpointId || undefined,
         comfyWorkflow: conn.comfyuiWorkflow || undefined,
         imageDefaults,
         quality: resolveConnectionImageQuality(conn),
+        // A see-through sheet keeps its alpha: no WebP re-encode, and the gallery skips keying a sheet already clear.
+        ...(seeThrough ? { transparentBackground: true, preserveProviderOutput: true } : {}),
+        ...(body.purpose === "background" ? { sceneBackground: true } : {}),
         animation:
           body.animation && typeof body.animation === "object" ? resolveOpenAIGifAnimation(body.animation) : undefined,
         debugMode: debugOverrideEnabled,
@@ -1817,7 +2013,18 @@ export async function charactersRoutes(app: FastifyInstance) {
       });
       return {
         image: `data:${result.mimeType};base64,${result.base64}`,
-        prompt: compiled.prompt,
+        prompt: result.effectivePrompt ?? compiled.prompt,
+        generation: buildChatImageGenerationRecord({
+          prompt: compiled.prompt,
+          negativePrompt: compiled.negativePrompt,
+          connectionId: result.effectiveConnection?.connectionId ?? conn.id,
+          seed: result.seed,
+          ...(characterPrompts.length ? { characterPrompts } : {}),
+        }),
+        width: result.width ?? width,
+        height: result.height ?? height,
+        provider: result.effectiveConnection?.provider ?? conn.provider,
+        model: result.effectiveConnection?.model || imgModel,
       };
     } catch (err) {
       if (err instanceof ImageAnimationUnsupportedError) {
@@ -2024,15 +2231,20 @@ export async function charactersRoutes(app: FastifyInstance) {
     const char = await storage.getById(req.params.id);
     if (!char) return notFound(reply, "Character not found");
 
+    await repairEntityImageVariants(app.db, "character", req.params.id);
     const images = await characterGallery.listByCharacterId(req.params.id);
     const kept = isUnsafePathSegment(req.params.id)
       ? new Set<string>()
       : await listCleanUpOriginalIds(join(CHARACTER_GALLERY_ROOT, req.params.id));
-    return images.map((img) => ({
-      ...img,
-      hasCleanUpOriginal: kept.has(img.id),
-      url: `/api/characters/${req.params.id}/gallery/file/${encodeURIComponent(img.filePath.split("/").pop()!)}`,
-    }));
+    const generationSources = await loadEntityImageGenerationSources(app.db, images);
+    return Promise.all(
+      images.map(async (img) => ({
+        ...img,
+        generation: await resolveEntityImageGeneration(app.db, img, generationSources),
+        hasCleanUpOriginal: kept.has(img.id),
+        url: `/api/characters/${req.params.id}/gallery/file/${encodeURIComponent(img.filePath.split("/").pop()!)}`,
+      })),
+    );
   });
 
   app.get<{ Params: { id: string } }>("/:id/gallery/clips", async (req, reply) => {
@@ -2401,7 +2613,7 @@ export async function charactersRoutes(app: FastifyInstance) {
     const char = await storage.getById(id);
     if (!char) return notFound(reply, "Character not found");
 
-    const data = await req.file({ limits: { fileSize: CALL_VIDEO_CLIP_UPLOAD_MAX_BYTES } });
+    const data = await req.file({ limits: { fileSize: CALL_VIDEO_CLIP_UPLOAD_MAX_BYTES, fieldSize: 3_200_000 } });
     if (!data) {
       return reply.status(400).send({ error: "No file uploaded" });
     }
@@ -2424,12 +2636,20 @@ export async function charactersRoutes(app: FastifyInstance) {
     const prompt = fields?.prompt?.value ?? "";
     const provider = fields?.provider?.value ?? "";
     const model = fields?.model?.value ?? "";
+    const generationValue = fields?.generation?.value;
+    const generation =
+      generationValue && generationValue.length <= 800_000 ? parseChatImageGenerationRecord(generationValue) : null;
+    if (generationValue && !generation) {
+      await unlink(filePath).catch(() => undefined);
+      return reply.status(400).send({ error: "Invalid image generation metadata" });
+    }
     const width = fields?.width?.value ? parseInt(fields.width.value, 10) : undefined;
     const height = fields?.height?.value ? parseInt(fields.height.value, 10) : undefined;
 
     const image = await characterGallery.create({
       characterId: id,
       filePath: `characters/${id}/${filename}`,
+      generation,
       prompt,
       provider,
       model,
@@ -2563,7 +2783,7 @@ export async function charactersRoutes(app: FastifyInstance) {
 
     let avatarPath: string | null = null;
     try {
-      avatarPath = await copyGalleryImageToAvatar("character", id, image.filePath);
+      avatarPath = await copyGalleryImageToAvatar("character", id, image.filePath, image.id);
       const updated = await storage.updateAvatar(id, avatarPath);
       if (!updated) {
         await removeUnattachedAvatarFile({ avatarPath });
@@ -2644,7 +2864,7 @@ export async function charactersRoutes(app: FastifyInstance) {
       `attachment; filename="${encodeURIComponent(charData.name || "character")}.${compatible ? "json" : "marinara.json"}"`,
     );
     if (compatible) return reply.send(buildCompatibleCharacterExport(charData));
-    const nativeExport = await buildNativeCharacterExport(char, charData, characterGallery);
+    const nativeExport = await buildNativeCharacterExport(app.db, char, charData, characterGallery);
     return reply.type("application/json; charset=utf-8").send(toByteStream(streamNativeExport(nativeExport)));
   });
 
@@ -2674,7 +2894,7 @@ export async function charactersRoutes(app: FastifyInstance) {
           content:
             format === "compatible"
               ? singleChunk(JSON.stringify(buildCompatibleCharacterExport(charData), null, 2))
-              : streamNativeExport(await buildNativeCharacterExport(char, charData, characterGallery), 2),
+              : streamNativeExport(await buildNativeCharacterExport(app.db, char, charData, characterGallery), 2),
         };
       }
     })();
@@ -3251,15 +3471,20 @@ export async function charactersRoutes(app: FastifyInstance) {
     const persona = await storage.getPersona(req.params.id);
     if (!persona) return notFound(reply, "Persona not found");
 
+    await repairEntityImageVariants(app.db, "persona", req.params.id);
     const images = await personaGallery.listByPersonaId(req.params.id);
     const kept = isUnsafePathSegment(req.params.id)
       ? new Set<string>()
       : await listCleanUpOriginalIds(join(PERSONA_GALLERY_ROOT, req.params.id));
-    return images.map((img) => ({
-      ...img,
-      hasCleanUpOriginal: kept.has(img.id),
-      url: `/api/characters/personas/${req.params.id}/gallery/file/${encodeURIComponent(img.filePath.split("/").pop()!)}`,
-    }));
+    const generationSources = await loadEntityImageGenerationSources(app.db, images);
+    return Promise.all(
+      images.map(async (img) => ({
+        ...img,
+        generation: await resolveEntityImageGeneration(app.db, img, generationSources),
+        hasCleanUpOriginal: kept.has(img.id),
+        url: `/api/characters/personas/${req.params.id}/gallery/file/${encodeURIComponent(img.filePath.split("/").pop()!)}`,
+      })),
+    );
   });
 
   app.get<{ Params: { id: string } }>("/personas/:id/gallery/clips", async (req, reply) => {
@@ -3632,7 +3857,7 @@ export async function charactersRoutes(app: FastifyInstance) {
     const persona = await storage.getPersona(id);
     if (!persona) return notFound(reply, "Persona not found");
 
-    const data = await req.file();
+    const data = await req.file({ limits: { fieldSize: 3_200_000 } });
     if (!data) {
       return reply.status(400).send({ error: "No file uploaded" });
     }
@@ -3655,6 +3880,13 @@ export async function charactersRoutes(app: FastifyInstance) {
     const prompt = fields?.prompt?.value ?? "";
     const provider = fields?.provider?.value ?? "";
     const model = fields?.model?.value ?? "";
+    const generationValue = fields?.generation?.value;
+    const generation =
+      generationValue && generationValue.length <= 800_000 ? parseChatImageGenerationRecord(generationValue) : null;
+    if (generationValue && !generation) {
+      await unlink(filePath).catch(() => undefined);
+      return reply.status(400).send({ error: "Invalid image generation metadata" });
+    }
     const width = fields?.width?.value ? parseInt(fields.width.value, 10) : undefined;
     const height = fields?.height?.value ? parseInt(fields.height.value, 10) : undefined;
 
@@ -3662,6 +3894,7 @@ export async function charactersRoutes(app: FastifyInstance) {
       const image = await personaGallery.create({
         personaId: id,
         filePath: `personas/${id}/${filename}`,
+        generation,
         prompt,
         provider,
         model,
@@ -3731,7 +3964,7 @@ export async function charactersRoutes(app: FastifyInstance) {
 
     let avatarPath: string | null = null;
     try {
-      avatarPath = await copyGalleryImageToAvatar("persona", id, image.filePath);
+      avatarPath = await copyGalleryImageToAvatar("persona", id, image.filePath, image.id);
       // The previous crop was normalized against the old image's framing, so
       // it must not carry over to the replacement avatar.
       const updated = await enqueueUpdate(personaUpdateQueues, id, () =>
@@ -3821,7 +4054,7 @@ export async function charactersRoutes(app: FastifyInstance) {
         `attachment; filename="${encodeURIComponent(toSafeExportName(canonical.usesFallbackName ? "" : String(canonical.row.name), "unnamed-persona"))}.${compatible ? "json" : "marinara.json"}"`,
       );
       if (compatible) return reply.send(buildCompatiblePersonaExport(canonical.row));
-      const nativeExport = await buildNativePersonaExport(canonical.row, personaGallery);
+      const nativeExport = await buildNativePersonaExport(app.db, canonical.row, personaGallery);
       return reply.type("application/json; charset=utf-8").send(toByteStream(streamNativeExport(nativeExport)));
     },
   );
@@ -3854,7 +4087,7 @@ export async function charactersRoutes(app: FastifyInstance) {
           content:
             format === "compatible"
               ? singleChunk(JSON.stringify(buildCompatiblePersonaExport(canonical.row), null, 2))
-              : streamNativeExport(await buildNativePersonaExport(canonical.row, personaGallery), 2),
+              : streamNativeExport(await buildNativePersonaExport(app.db, canonical.row, personaGallery), 2),
         };
       }
     })();

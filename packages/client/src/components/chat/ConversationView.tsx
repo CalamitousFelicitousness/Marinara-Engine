@@ -63,6 +63,7 @@ import { CapabilityElement } from "../capabilities/CapabilityElement";
 import { TURN_GAME_BOT_REQUEST_EVENT } from "../../lib/capability-turn-game-events";
 import { useGenerate } from "../../hooks/use-generate";
 import { useChatOpeningScroll } from "../../hooks/use-chat-opening-scroll";
+import { useChatRowsMeasured } from "../../hooks/use-chat-rows-measured";
 import {
   useChatComposerFocused,
   useChatKeyboardOpen,
@@ -623,6 +624,7 @@ export function ConversationView({
   );
 
   useKeepLatestChatMessageVisible(scrollRef, scrollToMessagesBottom);
+  useChatRowsMeasured(scrollRef);
   const followOpeningScroll = useChatOpeningScroll(
     gotoRequest?.chatId === chatId ? null : chatId,
     scrollRef,

@@ -18,6 +18,7 @@ import {
   type SafeFetchOptions,
 } from "../../utils/security.js";
 import { estimateTextTokens, sliceTextToTokenBudget, type GenerationParameterSendKey } from "@marinara-engine/shared";
+import { embeddingVectorProblem } from "./embedding-vector.js";
 
 /** For models that reject assistant prefill but can continue an existing reply from history. */
 export const ASSISTANT_CONTINUATION_PROMPT =
@@ -589,11 +590,12 @@ export function fitMessagesToContext(
   let estimatedTokensAfter = estimateMessagesTokens(fittedMessages);
   const hasAnnotatedHistory = hasRemovableHistory;
 
+  // The estimate is a sum over messages, so subtract what each pass removes. Recounting the whole prompt after every
+  // removal took over a minute for a chat of a few thousand messages far over its window.
   while (estimatedTokensAfter > inputBudget && fittedMessages.length > 1) {
     const block = findOldestRemovableConversationBlock(fittedMessages, "history");
     if (!block) break;
-    fittedMessages.splice(block.start, block.deleteCount);
-    estimatedTokensAfter = estimateMessagesTokens(fittedMessages);
+    estimatedTokensAfter -= estimateMessagesTokens(fittedMessages.splice(block.start, block.deleteCount));
   }
 
   // Some legacy/manual prompt paths do not annotate chat turns. Only treat
@@ -603,8 +605,7 @@ export function fitMessagesToContext(
     while (estimatedTokensAfter > inputBudget && fittedMessages.length > 1) {
       const block = findOldestRemovableConversationBlock(fittedMessages);
       if (!block) break;
-      fittedMessages.splice(block.start, block.deleteCount);
-      estimatedTokensAfter = estimateMessagesTokens(fittedMessages);
+      estimatedTokensAfter -= estimateMessagesTokens(fittedMessages.splice(block.start, block.deleteCount));
     }
   }
 
@@ -621,15 +622,13 @@ export function fitMessagesToContext(
   while (estimatedTokensAfter > inputBudget && fittedMessages.length > 1) {
     const block = findOldestRemovableConversationBlock(fittedMessages);
     if (!block) break;
-    fittedMessages.splice(block.start, block.deleteCount);
-    estimatedTokensAfter = estimateMessagesTokens(fittedMessages);
+    estimatedTokensAfter -= estimateMessagesTokens(fittedMessages.splice(block.start, block.deleteCount));
   }
 
   while (estimatedTokensAfter > inputBudget && fittedMessages.length > 1) {
     const removableSystemIndex = findOldestRemovableSystemMessage(fittedMessages);
     if (removableSystemIndex < 0) break;
-    fittedMessages.splice(removableSystemIndex, 1);
-    estimatedTokensAfter = estimateMessagesTokens(fittedMessages);
+    estimatedTokensAfter -= estimateMessagesTokens(fittedMessages.splice(removableSystemIndex, 1));
   }
 
   // Keep the usual history/output passes above. Before cutting core system instructions, shorten
@@ -933,6 +932,10 @@ export function parseEmbeddingResponse(json: unknown): number[][] {
     if (!isPlainRecord(item) || !Array.isArray(item.embedding)) {
       throw new Error("Embedding response contained an invalid embedding item.");
     }
+    // #9960: a nested or non-numeric vector is refused here, where Test embedding and Vectorize see the reason,
+    // rather than stored and then dropped at chat time.
+    const problem = embeddingVectorProblem(item.embedding);
+    if (problem) throw new Error(problem);
     const rawIndex = item.index;
     let index: number | null = null;
     if (rawIndex !== undefined) {

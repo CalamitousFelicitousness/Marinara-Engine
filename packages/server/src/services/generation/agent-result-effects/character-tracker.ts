@@ -7,6 +7,9 @@
 import {
   applyTrackerFieldLocksToGameStatePatch,
   isTrackerRowsUpdate,
+  normalizeTrackerFieldLocks,
+  normalizeTrackerHiddenFields,
+  renameTrackerFieldLockPrefix,
   normalizeTextForMatch,
   type AgentResult,
   type GameNpc,
@@ -16,7 +19,10 @@ import { join } from "node:path";
 import { logger } from "../../../lib/logger.js";
 import {
   applyTrackerCharacterCardIdentity,
+  assignTrackerCharacterIds,
+  handOverTrackerNpcsToCards,
   isManualTrackerCharacterId,
+  mergeLiveTrackerPortraitChanges,
   parseGameStateRow,
   preserveTrackerCharacterUiFields,
   resolveTrackerGroupUpdate,
@@ -60,6 +66,38 @@ function portraitKey(chatId: string, character: TrackedCharacter): string {
     .toLowerCase()}`;
 }
 
+/**
+ * Row fields the server and the UI own: avatar, crop, portrait framing and id aliases. The model
+ * never sees them (#9555), so a value it sends is a guess; dropping it before the merge keeps the
+ * stored, card or server-resolved value, exactly as when the model leaves the field out.
+ */
+const SERVER_OWNED_CHARACTER_FIELDS = [
+  "avatarPath",
+  "avatarCrop",
+  "scenePortraitPath",
+  "portraitFocusX",
+  "portraitFocusY",
+  "portraitZoom",
+  "idAliases",
+] as const;
+
+function withoutServerOwnedFields(row: unknown): unknown {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return row;
+  if (!SERVER_OWNED_CHARACTER_FIELDS.some((field) => field in row)) return row;
+  const next = { ...(row as Record<string, unknown>) };
+  for (const field of SERVER_OWNED_CHARACTER_FIELDS) delete next[field];
+  return next;
+}
+
+/** Strips server-owned fields from full-array output and from incremental `updates` rows. */
+export function stripServerOwnedCharacterFields(presentCharacters: unknown): unknown {
+  if (Array.isArray(presentCharacters)) return presentCharacters.map(withoutServerOwnedFields);
+  if (isTrackerRowsUpdate(presentCharacters) && Array.isArray(presentCharacters.updates)) {
+    return { ...presentCharacters, updates: presentCharacters.updates.map(withoutServerOwnedFields) };
+  }
+  return presentCharacters;
+}
+
 /** Character Tracker agent: merges the present characters into this message's snapshot. */
 export async function applyCharacterTrackerResult(result: AgentResult, deps: AgentResultEffectDeps): Promise<void> {
   if (!deps.trackers.canEditTrackers(result)) return;
@@ -85,7 +123,6 @@ export async function applyCharacterTrackerResult(result: AgentResult, deps: Age
     const previousSnapshot = await target.loadBaseline();
     deps.signal?.throwIfAborted();
     const stored = readStoredCharacters(previousSnapshot?.presentCharacters);
-    const previousCharacters = stored.characters;
     if (stored.damage) {
       // A damaged row merges onto an empty list rather than failing the run; say so, without logging its contents.
       logger.warn(
@@ -98,24 +135,104 @@ export async function applyCharacterTrackerResult(result: AgentResult, deps: Age
         deps.swipeIndex,
       );
     }
-    const lockState = previousSnapshot
-      ? parseGameStateRow({ ...previousSnapshot, presentCharacters: previousCharacters })
+    const storedState = previousSnapshot
+      ? parseGameStateRow({ ...previousSnapshot, presentCharacters: stored.characters })
       : null;
-    let characters =
-      resolveTrackerGroupUpdate(data.presentCharacters, previousCharacters, lockState, "presentCharacters") ??
-      previousCharacters;
-    const cardCharacterIds = applyTrackerCharacterCardIdentity(characters, target.cards, {
-      previousCharacters: [...previousCharacters, ...target.history],
+    // A card that joined the chat takes over its NPC row, locks and hidden fields included, before anything merges
+    // onto the stored rows (#9556).
+    const handover = handOverTrackerNpcsToCards({
+      previousCharacters: stored.characters,
+      history: target.history,
+      fieldLocks: storedState?.fieldLocks,
+      hiddenFields: storedState?.hiddenTrackerFields,
+      cards: target.cards,
     });
-    preserveTrackerCharacterUiFields(characters, previousCharacters);
-    preserveTrackerCharacterUiFields(characters, target.history);
+    const previousCharacters = handover.previousCharacters;
+    const history = handover.history;
+    const lockState = storedState
+      ? {
+          ...storedState,
+          presentCharacters: previousCharacters as unknown as typeof storedState.presentCharacters,
+          fieldLocks: handover.fieldLocks,
+          hiddenTrackerFields: handover.hiddenFields,
+        }
+      : null;
+    if (handover.handedOver.length > 0) {
+      logger.info(
+        "[agent-effects] character-tracker handed %d NPC row(s) over to their cards origin=%s messageId=%s swipeIndex=%d",
+        handover.handedOver.length,
+        deps.origin,
+        deps.messageId,
+        deps.swipeIndex,
+      );
+    }
+    if (handover.ambiguousCardIds.length > 0) {
+      logger.warn(
+        "[agent-effects] character-tracker left %d card(s) without a handover: several NPC rows match each origin=%s messageId=%s swipeIndex=%d",
+        handover.ambiguousCardIds.length,
+        deps.origin,
+        deps.messageId,
+        deps.swipeIndex,
+      );
+    }
+    let characters =
+      resolveTrackerGroupUpdate(
+        stripServerOwnedCharacterFields(data.presentCharacters),
+        previousCharacters,
+        lockState,
+        "presentCharacters",
+      ) ?? previousCharacters;
+    const cardCharacterIds = applyTrackerCharacterCardIdentity(characters, target.cards, {
+      previousCharacters: [...previousCharacters, ...history],
+    });
+    // The server owns NPC ids; the model's id only helps find the stored row it means (#9541).
+    assignTrackerCharacterIds(characters, {
+      previousCharacters,
+      history,
+      cardIds: target.cards.map((card) => card.id),
+    });
+    // Only carry scenePortraitPath from the immediate baseline so reverting on turn N stays cleared across turns.
+    const preservedFromPrevious = preserveTrackerCharacterUiFields(characters, previousCharacters, {
+      preserveScenePortrait: true,
+    });
+    preserveTrackerCharacterUiFields(characters, history, {
+      skipFramingFor: preservedFromPrevious,
+    });
     const lockedPatch = applyTrackerFieldLocksToGameStatePatch({ presentCharacters: characters }, lockState);
     characters = Array.isArray(lockedPatch.presentCharacters) ? lockedPatch.presentCharacters : characters;
 
     if (steps.fillAvatars) await fillAvatars(characters, cardCharacterIds, deps);
 
     deps.signal?.throwIfAborted();
-    await target.save(characters);
+    // Refresh after `fillAvatars` so concurrent scene-portrait changes, framing edits, and lock renames survive.
+    const current = await target.loadBaseline();
+    deps.signal?.throwIfAborted();
+    const currentState = current ? parseGameStateRow(current) : storedState;
+    if (current) {
+      const liveStored = readStoredCharacters(current.presentCharacters);
+      const liveCharacters =
+        handover.handedOver.length > 0
+          ? handOverTrackerNpcsToCards({
+              previousCharacters: liveStored.characters,
+              history: [],
+              fieldLocks: currentState?.fieldLocks,
+              hiddenFields: currentState?.hiddenTrackerFields,
+              cards: target.cards,
+            }).previousCharacters
+          : liveStored.characters;
+      mergeLiveTrackerPortraitChanges(characters, previousCharacters, liveCharacters);
+    }
+    let movedKeys: { fieldLocks: Record<string, boolean>; hiddenTrackerFields: Record<string, boolean> } | undefined;
+    if (handover.renamedLockPrefixes.length > 0) {
+      let fieldLocks = normalizeTrackerFieldLocks(currentState?.fieldLocks);
+      let hiddenTrackerFields = normalizeTrackerHiddenFields(currentState?.hiddenTrackerFields);
+      for (const { from, to } of handover.renamedLockPrefixes) {
+        fieldLocks = renameTrackerFieldLockPrefix(fieldLocks, from, to);
+        hiddenTrackerFields = renameTrackerFieldLockPrefix(hiddenTrackerFields, from, to);
+      }
+      movedKeys = { fieldLocks, hiddenTrackerFields };
+    }
+    await target.save(characters, movedKeys);
     deps.signal?.throwIfAborted();
     logger.info(
       "[agent-effects] character-tracker saved %d characters origin=%s messageId=%s swipeIndex=%d",
@@ -124,7 +241,7 @@ export async function applyCharacterTrackerResult(result: AgentResult, deps: Age
       deps.messageId,
       deps.swipeIndex,
     );
-    deps.trackers.emitGameStatePatch({ presentCharacters: characters });
+    deps.trackers.emitGameStatePatch({ presentCharacters: characters, ...movedKeys });
     // Only after the save: the portrait task merges onto the saved row, and must not race the save that creates it.
     if (steps.drawPortraits) drawMissingPortraits(characters, deps);
 
@@ -235,6 +352,7 @@ function drawMissingPortraits(characters: TrackedCharacter[], deps: AgentResultE
   const needingPortraits = characters.filter(
     (character) =>
       !character.avatarPath &&
+      !character.scenePortraitPath &&
       !isManualTrackerCharacterId(character.characterId) &&
       typeof character.name === "string" &&
       character.name &&
@@ -268,8 +386,10 @@ function drawMissingPortraits(characters: TrackedCharacter[], deps: AgentResultE
         : characters;
       const merged = current.map((character) => {
         const avatarPath = drawn.get(portraitKey(deps.chatId, character));
-        // An avatar set meanwhile (by the user or another run) wins over the drawn one.
-        return avatarPath && !character.avatarPath ? { ...character, avatarPath } : character;
+        // An avatar or scene portrait set meanwhile (by the user or another run) wins over the drawn one.
+        return avatarPath && !character.avatarPath && !character.scenePortraitPath
+          ? { ...character, avatarPath }
+          : character;
       });
       const lockedPatch = applyTrackerFieldLocksToGameStatePatch({ presentCharacters: merged }, latestState);
       const presentCharacters = Array.isArray(lockedPatch.presentCharacters) ? lockedPatch.presentCharacters : merged;
@@ -295,6 +415,8 @@ async function journalNewNpcs(
   for (const character of characters) {
     const name = (character.name as string) ?? "";
     if (!name || previousNames.has(normalizeTextForMatch(name))) continue;
+    // Card characters aren't NPCs, also when the tracker shows them under one of their Other names.
+    if (cards.some((card) => card.id === character.characterId)) continue;
     if (cards.some((card) => normalizeTextForMatch(card.name) === normalizeTextForMatch(name))) continue;
     const mood = (character.mood as string) || "";
     const npc: GameNpc = {

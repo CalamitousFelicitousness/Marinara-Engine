@@ -1,5 +1,10 @@
 import { withLorebookImageCompatibility } from "../../services/llm/lorebook-image-provider.js";
 import {
+  labelInjectedParts,
+  worldInfoPeekBlocks,
+  type PeekInjectedBlock,
+} from "../../services/prompt/peek-injected-parts.js";
+import {
   appendLorebookImageMessages,
   type LorebookImageEntry,
 } from "../../services/generation/lorebook-image-prompt.js";
@@ -123,7 +128,12 @@ import {
   type AssemblerInput,
 } from "../../services/prompt/index.js";
 import { parsePresetParameters } from "../../services/prompt/assembler.js";
-import { cardPromptText, impersonatePublicFaceText } from "../../services/prompt/card-text.js";
+import {
+  cardPromptText,
+  createPromptCardTexts,
+  impersonatePublicFaceText,
+  recordCardText,
+} from "../../services/prompt/card-text.js";
 import { resolveChatUserIdentity } from "../../services/chat-user-identity.js";
 import { wrapContent } from "../../services/prompt/format-engine.js";
 import { yieldToEventLoop, type BaseLLMProvider, type ChatMessage } from "../../services/llm/base-provider.js";
@@ -912,6 +922,11 @@ export async function registerDryRunRoute(app: FastifyInstance) {
 
     // Build prompt messages
     let finalMessages: DryRunPromptMessage[] = [];
+    // Blocks injected at a depth (World Info @depth, the Author's Note). Post-processing can merge them into a
+    // nearby user message; Peek prompt uses these to name them inside it. Never sent to the provider.
+    const injectedBlocks: PeekInjectedBlock[] = [];
+    const noteDepthEntries = (entries: Array<{ content: string; depth: number }>) =>
+      injectedBlocks.push(...worldInfoPeekBlocks(entries));
     let lorebookImageEntries: LorebookImageEntry[] = [];
     const trackerSectionTokens = new Map<string, RuntimeAgentSectionTokens>();
     const runtimeAgentSectionTypes = new Set<string>();
@@ -939,6 +954,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       dryRunGroupChatMode === "individual" &&
       Boolean(promptTargetCharacterId) &&
       !impersonate;
+    // What each character's card adds to this preview, so scoping drops exactly the others' (#9904).
+    const promptCardTexts = createPromptCardTexts();
     const promptGroupResponseOrder = (chatMeta.groupResponseOrder as string) ?? "sequential";
     const deferCharacterMacros =
       characterIds.length > 1 &&
@@ -1543,7 +1560,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       const characterBlocks: string[] = [];
       if (includeCharacters && promptCharacterIds.length > 0) {
         const charRows = await Promise.all(promptCharacterIds.map((id) => chars.getById(id, chatId)));
-        for (const row of charRows) {
+        for (const [index, row] of charRows.entries()) {
+          const characterId = promptCharacterIds[index]!;
           if (!row?.data) continue;
           try {
             const data = JSON.parse(row.data) as Record<string, unknown>;
@@ -1585,6 +1603,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
                 wrapFormat,
               ).trim();
               if (faceBlock) characterBlocks.push(faceBlock);
+              recordCardText(promptCardTexts.cards, characterId, faceBlock);
               continue;
             }
 
@@ -1604,6 +1623,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
 
             const block = wrapContent(lines.join("\n\n"), name, wrapFormat).trim();
             if (block) characterBlocks.push(block);
+            recordCardText(promptCardTexts.cards, characterId, block);
           } catch {
             // ignore malformed character JSON
           }
@@ -1802,6 +1822,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
             finalMessages.some((m) => m.role === "user" || m.role === "assistant")
           ) {
             finalMessages = injectAtDepth(finalMessages as any, lorebookPayload.depthEntries) as any;
+            noteDepthEntries(lorebookPayload.depthEntries);
           }
           continue;
         }
@@ -1847,6 +1868,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         ]),
       );
 
+      const authorNotePresets = await authorNotePresetsStore.list();
+      const authorNoteSources = collectAuthorNoteEntries(chatMeta, authorNotePresets, (raw) => raw);
       const assemblerInput: AssemblerInput = {
         worldState: promptMacroContext.worldState,
         model: conn.model,
@@ -1864,6 +1887,11 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         characterIds: promptCharacterIds,
         lorebookCharacterIds: withIdentityLorebookScope(promptCharacterIds),
         groupCharacterIds: characterIds,
+        // This preview is scoped to its responder below, as an Individual turn is.
+        individualGroupTurns: deferGroupPromptRegex,
+        cardTexts: promptCardTexts,
+        // Every active author's note, injected below after assembly.
+        sharedReferenceSources: authorNoteSources.map((entry) => entry.content),
         personaId,
         personaName,
         personaDescription,
@@ -1928,6 +1956,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
 
       const assembled = await assemblePrompt(assemblerInput);
       Object.assign(promptMacroContext.variables, assembled.macroVariables);
+      // The Author's Note is resolved after assembly, so its `{{<ID>}}` macros need the preset's references.
+      Object.assign(promptMacroContext, assembled.referenceMacros);
       // Values are in hand; deferred names resolve preset-first from here on,
       // and conditionals encoded during history resolution are settled now.
       delete promptMacroContext.deferredPresetVariableNames;
@@ -1938,6 +1968,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       };
       finalMessages = assembled.messages;
       lorebookImageEntries = assembled.lorebookScanResult?.imageEntries ?? [];
+      // The assembler injects the preset's World Info @depth entries itself.
+      noteDepthEntries(assembled.lorebookScanResult?.depthEntries ?? []);
       advancedMemoryPlacements = assembled.advancedMemoryPlacements ?? [];
       if (!isStockMarinaraUniversalPreset(effectivePreset)) {
         parameterValues = presetGenerationParameterValues(assembled.parameters);
@@ -2130,6 +2162,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       }
       if (lorebookResult.depthEntries.length > 0) {
         finalMessages = injectAtDepth(finalMessages as any, lorebookResult.depthEntries) as any;
+        noteDepthEntries(lorebookResult.depthEntries);
       }
     }
 
@@ -2142,6 +2175,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         wrapFormat,
         undefined,
         impersonatePublicFaces,
+        promptCardTexts,
       );
       if (characterAdvancedPromptEntries.length > 0) {
         finalMessages = injectAtDepth(finalMessages as any, characterAdvancedPromptEntries) as any;
@@ -2154,6 +2188,13 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     );
     if (authorNoteEntries.length > 0) {
       finalMessages = injectAtDepth(finalMessages as any, toAuthorNoteDepthEntries(authorNoteEntries)) as any;
+      injectedBlocks.push(
+        ...authorNoteEntries.map((entry) => ({
+          label: "authorsNote" as const,
+          depth: entry.depth,
+          content: entry.content,
+        })),
+      );
     }
 
     // Optional injection: tracker context (read-only snapshot)
@@ -2223,6 +2264,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
             });
           }
         },
+        promptCardTexts,
       );
       // #9425: the same block a generation adds for this responder, after scoping like there.
       if (promptTargetCharacterId && chatMeta.groupPublicFacesEnabled === true) {
@@ -2517,9 +2559,10 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       return reply.send({
         prompt: {
           ...(decisionDebug ? { decisionDebug } : {}),
-          messages: providerMessages.map((message) => ({
+          messages: labelInjectedParts(providerMessages, injectedBlocks).map(({ message, parts }) => ({
             role: message.role,
             content: message.content,
+            ...(parts.length > 0 ? { parts } : {}),
             ...(message.images?.length ? { images: message.images } : {}),
             ...(message.files?.length ? { files: message.files } : {}),
             ...(message.providerMetadata ? { providerMetadata: message.providerMetadata } : {}),

@@ -6,7 +6,7 @@
  * role-only bodies (the character summary and greeting/onboarding dialogue)
  * through a field's `render`; variable chips stay at the callsite.
  */
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import { CARD_FIELD_KEYS } from "@marinara-engine/shared";
 import type {
@@ -14,6 +14,7 @@ import type {
   CardFieldDraft,
   CardFieldGenerationDraft,
   CardFieldKey,
+  WardrobeItem,
 } from "@marinara-engine/shared";
 
 import { CardFieldAlternatives } from "../characters/CardFieldAlternatives";
@@ -24,10 +25,14 @@ import {
   AppearanceTabHint,
   AppearanceTabs,
   changeImageTags,
+  changeNegativeImageTags,
+  NegativeImageTagsField,
   type AppearanceImageTagsState,
   type AppearanceTab,
 } from "./AppearanceImageTags";
 import { CardProseDescription, CardProseTextarea, type CardProseVariant } from "./CardProse";
+import { CardWardrobe } from "./CardWardrobe";
+import type { CardWardrobeJumps } from "./use-wardrobe-sprite-jumps";
 
 export type CardFieldsTabLabels = ReturnType<typeof useCardFieldGeneration>["labels"];
 
@@ -81,6 +86,11 @@ export type CardFieldsTabProps = {
   imageAppearance: CardFieldsTabImageAppearance;
   alternatives: CardFieldAlternative[];
   onAlternativesChange: (alternatives: CardFieldAlternative[]) => void;
+  /** The card's wardrobe (#10061), shown right after Appearance. */
+  wardrobe: WardrobeItem[];
+  onWardrobeChange: (items: WardrobeItem[]) => void;
+  /** Jumps between a wardrobe item and its sprite folder (#10095), from `useWardrobeSpriteJumps`. */
+  wardrobeJumps?: CardWardrobeJumps;
   /** Persona derives jump labels from the generation labels; character's are static. */
   renderJumps: (labels: CardFieldsTabLabels) => ReactNode;
   /** Content shown above the alternatives selector, e.g. variable chips. */
@@ -99,6 +109,9 @@ export function CardFieldsTab({
   imageAppearance,
   alternatives,
   onAlternativesChange,
+  wardrobe,
+  onWardrobeChange,
+  wardrobeJumps,
   renderJumps,
   renderFooter,
   onTextareaRef,
@@ -200,6 +213,11 @@ export function CardFieldsTab({
           footer={
             <>
               <AppearanceTabHint tab="imageTags" state={imageAppearance} />
+              <NegativeImageTagsField
+                enabled={imageAppearance.enabled}
+                value={imageAppearance.negative}
+                onChange={(next) => changeNegativeImageTags(imageAppearance, next)}
+              />
               {/* No variable chips: they insert into the Appearance prose, which this tab hides. */}
               {alternativesFooter}
             </>
@@ -244,9 +262,20 @@ export function CardFieldsTab({
       {renderJumps(generation.labels)}
       <div className="space-y-10">
         {fields.map((field) => (
-          <EditorSectionAnchor key={field.key} id={field.sectionId}>
-            {renderField(field)}
-          </EditorSectionAnchor>
+          <Fragment key={field.key}>
+            <EditorSectionAnchor id={field.sectionId}>{renderField(field)}</EditorSectionAnchor>
+            {field.key === "appearance" && (
+              <EditorSectionAnchor id={`${variant}-card-wardrobe`}>
+                <CardWardrobe
+                  variant={variant}
+                  entityId={entityId}
+                  items={wardrobe}
+                  onChange={onWardrobeChange}
+                  {...wardrobeJumps}
+                />
+              </EditorSectionAnchor>
+            )}
+          </Fragment>
         ))}
       </div>
     </>

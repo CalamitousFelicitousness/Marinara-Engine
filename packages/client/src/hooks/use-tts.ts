@@ -89,6 +89,11 @@ export function useEffectiveTTSConfig(connectionId?: string) {
   });
 }
 
+/** What an unattended speak request reaches, as already loaded by useEffectiveTTSConfig(), without asking the server. */
+export function getCachedEffectiveTTSConfig(qc: QueryClient): TTSEffectiveConfigResponse | undefined {
+  return qc.getQueryData<TTSEffectiveConfigResponse>(ttsKeys.effectiveConfig("auto"));
+}
+
 export interface GameAudioLaneReadiness {
   /** The Music & Sound Effects connection that answers for this lane, or null when none does. */
   connectionId: string | null;

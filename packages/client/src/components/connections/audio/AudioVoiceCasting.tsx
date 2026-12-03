@@ -11,15 +11,24 @@
 // Leaving a field alone follows the app-level TTS setting, the same as the rest
 // of a connection's settings.
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, Plus, UserRound, X } from "lucide-react";
 import { useTranslation as useUiTranslation } from "react-i18next";
-import type { AudioConnectionSettings, AudioGenerationSource, TTSVoiceAssignment } from "@marinara-engine/shared";
+import type {
+  AudioConnectionSettings,
+  AudioGenerationSource,
+  TTSVoiceAssignment,
+  TTSVoicesResponse,
+} from "@marinara-engine/shared";
 import { useCharacters, usePersonas } from "../../../hooks/use-characters";
+import { useConnections } from "../../../hooks/use-connections";
 import { useTTSVoices } from "../../../hooks/use-tts";
 import { parseCharacterDisplayData } from "../../../lib/character-display";
+import { filterTTSConnections } from "../../../lib/connection-filters";
 import { cn } from "../../../lib/utils";
 import { SettingsSwitch } from "../../panels/settings/SettingControls";
+import { HelpTooltip } from "../../ui/HelpTooltip";
+import { ConnectionSelect, type ConnectionChoiceFilter } from "../ConnectionSelect";
 import {
   addSavedVoiceOption,
   CharacterSelect,
@@ -27,6 +36,7 @@ import {
   ELEVENLABS_DEFAULT_FEMALE_VOICE_NAMES,
   ELEVENLABS_DEFAULT_MALE_VOICE_NAMES,
   ELEVENLABS_DEFAULT_VOICE_OPTIONS,
+  INPUT_CLS,
   isElevenLabsVoiceForGender,
   NpcDefaultVoicePool,
   PickOrTypeVoiceControl,
@@ -34,6 +44,27 @@ import {
   type CharacterOption,
   type VoiceOption,
 } from "./voice-controls";
+
+/** One engine's voices, as a voice control lists them. */
+type VoiceCatalog = { source: AudioGenerationSource; options: VoiceOption[]; fetching: boolean };
+
+/** `/connections` rows are untyped; the narrator picker reads these fields. */
+type NarratorConnectionRow = {
+  id: string;
+  provider?: unknown;
+  profileImportReviewRequired?: unknown;
+  audioSource?: AudioGenerationSource | null;
+};
+
+/** A catalog's voices, or ElevenLabs' premade voices while it lists none. */
+function voiceOptionsOf(voicesData: TTSVoicesResponse | undefined, source: AudioGenerationSource): VoiceOption[] {
+  const fromProvider =
+    voicesData?.voiceOptions?.map((option) => ({ ...option })) ??
+    voicesData?.voices?.map((id) => ({ id, name: id })) ??
+    [];
+  if (fromProvider.length > 0) return fromProvider;
+  return source === "elevenlabs" ? ELEVENLABS_DEFAULT_VOICE_OPTIONS : [];
+}
 
 export interface AudioVoiceCastingProps {
   connectionId: string;
@@ -58,14 +89,37 @@ export function AudioVoiceCasting({ connectionId, source, model, value, onChange
   const assignments = useMemo(() => value.voiceAssignments ?? [], [value.voiceAssignments]);
   const perCharacter = value.voiceMode === "per-character";
 
-  const voiceOptions = useMemo<VoiceOption[]>(() => {
-    const fromProvider =
-      voicesData?.voiceOptions?.map((option) => ({ ...option })) ??
-      voicesData?.voices?.map((id) => ({ id, name: id })) ??
-      [];
-    if (fromProvider.length > 0) return fromProvider;
-    return source === "elevenlabs" ? ELEVENLABS_DEFAULT_VOICE_OPTIONS : [];
-  }, [voicesData, source]);
+  const voiceOptions = useMemo(() => voiceOptionsOf(voicesData, source), [voicesData, source]);
+
+  // The narrator's own connection (#9970). The server narrates with this one when that row is gone or under review.
+  const { data: connections } = useConnections();
+  const narratorSourceId = (value.narratorSource ?? "").trim();
+  const audioRows = useMemo(
+    () => filterTTSConnections(connections as NarratorConnectionRow[] | undefined),
+    [connections],
+  );
+  const narratorRow = narratorSourceId ? audioRows.find((row) => row.id === narratorSourceId) : undefined;
+  // Only once the list has loaded, so a chosen connection is not reported missing while it loads.
+  const narratorSourceMissing = !!narratorSourceId && connections !== undefined && !narratorRow;
+  const narratorSource = narratorRow ? (narratorRow.audioSource ?? "elevenlabs") : null;
+  const narratorScope = useMemo(() => ({ connectionId: narratorSourceId }), [narratorSourceId]);
+  const { data: narratorVoicesData, isFetching: fetchingNarratorVoices } = useTTSVoices(
+    narratorSource ?? source,
+    narratorScope,
+    expanded && Boolean(value.narratorVoiceEnabled) && narratorSource !== null,
+  );
+  const narratorCatalog = useMemo<VoiceCatalog | null>(
+    () =>
+      narratorSource
+        ? {
+            source: narratorSource,
+            options: voiceOptionsOf(narratorVoicesData, narratorSource),
+            fetching: fetchingNarratorVoices,
+          }
+        : null,
+    [fetchingNarratorVoices, narratorSource, narratorVoicesData],
+  );
+  const otherAudioConnection = useCallback<ConnectionChoiceFilter>((row) => row.id !== connectionId, [connectionId]);
 
   // Personas share the cast: a persona row voices the user's own lines.
   const characterOptions = useMemo<CharacterOption[]>(() => {
@@ -101,14 +155,19 @@ export function AudioVoiceCasting({ connectionId, source, model, value, onChange
     patch({ voiceAssignments: assignments.map((entry, i) => (i === index ? { ...entry, ...next } : entry)) });
   };
 
-  const renderVoiceControl = (current: string, onVoiceChange: (next: string) => void, ariaLabel: string) => {
-    const options = addSavedVoiceOption(voiceOptions, current);
-    if (source === "elevenlabs") {
+  const renderVoiceControl = (
+    current: string,
+    onVoiceChange: (next: string) => void,
+    ariaLabel: string,
+    catalog: VoiceCatalog = { source, options: voiceOptions, fetching: isFetching },
+  ) => {
+    const options = addSavedVoiceOption(catalog.options, current);
+    if (catalog.source === "elevenlabs") {
       return (
         <VoiceSelect
           value={current}
           options={options}
-          disabled={isFetching}
+          disabled={catalog.fetching}
           placeholder={localizeUi("ui.connections.audioconnectionsettings.chooseAVoice")}
           ariaLabel={ariaLabel}
           compact
@@ -116,7 +175,7 @@ export function AudioVoiceCasting({ connectionId, source, model, value, onChange
         />
       );
     }
-    if (source === "openai") {
+    if (catalog.source === "openai") {
       return (
         <CustomizableVoiceInput
           value={current}
@@ -133,7 +192,7 @@ export function AudioVoiceCasting({ connectionId, source, model, value, onChange
       <PickOrTypeVoiceControl
         value={current}
         options={options}
-        fetching={isFetching}
+        fetching={catalog.fetching}
         selectLabel={ariaLabel}
         inputLabel={localizeUi("ui.connections.audioconnectionsettings.customVoiceId")}
         onChange={onVoiceChange}
@@ -256,12 +315,44 @@ export function AudioVoiceCasting({ connectionId, source, model, value, onChange
             checked={value.narratorVoiceEnabled ?? false}
             onChange={(checked) => patch({ narratorVoiceEnabled: checked })}
           />
-          {value.narratorVoiceEnabled &&
-            renderVoiceControl(
-              value.narratorVoice ?? "",
-              (next) => patch({ narratorVoice: next }),
-              localizeUi("ui.connections.audiovoicecasting.narratorVoice"),
-            )}
+          {value.narratorVoiceEnabled && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1">
+                <span className="text-[0.6875rem] font-medium text-[var(--foreground)]">
+                  {localizeUi("tts.narratorSource.label")}
+                </span>
+                <HelpTooltip text={localizeUi("tts.narratorSource.help")} />
+              </div>
+              {/* Another connection has other voices, so its voice starts at that connection's own. */}
+              <ConnectionSelect
+                kind="audio"
+                job={localizeUi("connections.picker.job.narration")}
+                value={narratorSourceId || null}
+                onChange={(id) => patch({ narratorSource: id ?? "", narratorSourceVoice: "" })}
+                defaultLabel={localizeUi("tts.narratorSource.sameAsCharacters")}
+                rowFilter={otherAudioConnection}
+                aria-label={localizeUi("tts.narratorSource.label")}
+                className={cn(INPUT_CLS, "h-auto cursor-pointer")}
+              />
+              {narratorSourceMissing && (
+                <p className="text-[0.625rem] leading-relaxed text-amber-300/80">
+                  {localizeUi("tts.narratorSource.missing")}
+                </p>
+              )}
+              {narratorCatalog
+                ? renderVoiceControl(
+                    value.narratorSourceVoice ?? "",
+                    (next) => patch({ narratorSourceVoice: next }),
+                    localizeUi("ui.connections.audiovoicecasting.narratorVoice"),
+                    narratorCatalog,
+                  )
+                : renderVoiceControl(
+                    value.narratorVoice ?? "",
+                    (next) => patch({ narratorVoice: next }),
+                    localizeUi("ui.connections.audiovoicecasting.narratorVoice"),
+                  )}
+            </div>
+          )}
 
           <SettingsSwitch
             label={localizeUi("ui.connections.audiovoicecasting.randomNpcVoices")}

@@ -6593,6 +6593,9 @@ test(
         .locator("[data-message-id]")
         .filter({ hasText: "Original message with retained draft" });
       await expect(justSentMessage).toBeVisible();
+      // The row keeps its temporary id until the stream's message_saved event lands, which can come after the provider
+      // already has the request; an edit sent for the temporary id finds no message (nightly run 46562023409).
+      await expect(justSentMessage).not.toHaveAttribute("data-message-id", /^__optimistic_/);
       const justSentMessageId = await justSentMessage.getAttribute("data-message-id");
       expect(justSentMessageId).toBeTruthy();
       const stoppedRefreshGate = createDeferred();
@@ -7166,6 +7169,8 @@ test("empty focused chat composers keep keyboard swipe navigation", async ({ pag
     await seedUIState(page, {
       intuitiveSwipeNavigation: true,
       intuitiveSwipeRerollLatest: false,
+      // The chat can be the only Roleplay chat, and the first-chat help would take the composer's focus.
+      chatHelpSeenModes: ["conversation", "roleplay", "game"],
     });
     await page.addInitScript((chatId) => {
       localStorage.setItem("marinara-active-chat-id", chatId);
@@ -7320,6 +7325,8 @@ test("goto keeps stale CYOA choices out of the chat tail", async ({ page, reques
       messagesPerPage: 100,
       sidebarOpen: false,
       rightPanelOpen: false,
+      // The imported chat can be the only Roleplay chat, and the first-chat help would cover Send.
+      chatHelpSeenModes: ["conversation", "roleplay", "game"],
     });
     await page.addInitScript((chatId) => {
       localStorage.setItem("marinara-active-chat-id", chatId);
@@ -7372,6 +7379,8 @@ test("CYOA choices go to the message box when the add-to-message setting is on",
       sidebarOpen: false,
       rightPanelOpen: false,
       addCyoaChoicesToMessage: true,
+      // The imported chat can be the only Roleplay chat, and the first-chat help would cover the choices.
+      chatHelpSeenModes: ["conversation", "roleplay", "game"],
     });
     await page.addInitScript((chatId) => {
       localStorage.setItem("marinara-active-chat-id", chatId);
@@ -18161,6 +18170,11 @@ test("World Maps stays in Agents and Chat Settings", async ({ page, request }, t
     await expect(page.getByTestId("hierarchical-maps-detail")).toContainText(
       "roleplay Hierarchical Maps Agent Menu Smoke",
     );
+    // #9968: the agent page covers the chat on desktop, so the open chat reaches it without ChatArea, as after a reload.
+    await page.reload();
+    await expect(page.getByTestId("hierarchical-maps-detail")).toContainText(
+      "roleplay Hierarchical Maps Agent Menu Smoke",
+    );
     await expect(page.getByText("System Prompt", { exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "Back to Agents" }).click();
     await expect(page.getByTestId("hierarchical-maps-detail")).toHaveCount(0);
@@ -18777,18 +18791,24 @@ test("Professor Mari transcript preserves server message order after reload", as
 
   const assertTurnOrder = async () => {
     const transcript = page.locator('[data-component="HomeProfessorMariChat.Transcript"]');
-    const offsets = await Promise.all(
-      turns.map(async ({ content }) => {
-        const message = transcript.getByText(content, { exact: true });
-        await expect(message).toBeVisible();
-        return message.evaluate((node) => {
-          let index = 0;
-          let cursor: Node | null = node;
-          while ((cursor = cursor.previousSibling)) index += 1;
-          return node.getBoundingClientRect().top + index / 1_000;
-        });
-      }),
-    );
+    const messages = turns.map(({ content }) => transcript.getByText(content, { exact: true }));
+    for (const message of messages) await expect(message).toBeVisible();
+    // #9968: the turns can show before her transcript lands on its newest line (landProfessorMariTranscript).
+    // Read every position in one call: separate reads can fall on both sides of that scroll.
+    const offsets = await messages
+      .reduce((all, message) => all.or(message))
+      .evaluateAll(
+        (nodes, contents) =>
+          contents.map((content) => {
+            const node = nodes.find((candidate) => candidate.textContent === content);
+            if (!node) throw new Error(`"${content}" is not in her transcript`);
+            let index = 0;
+            let cursor: Node | null = node;
+            while ((cursor = cursor.previousSibling)) index += 1;
+            return node.getBoundingClientRect().top + index / 1_000;
+          }),
+        turns.map(({ content }) => content),
+      );
     expect(offsets).toEqual([...offsets].sort((left, right) => left - right));
   };
 
@@ -19841,7 +19861,7 @@ test("selected Lorebook entries mirror safe edits and choose a move destination 
   }
 });
 
-test("Lorebook context filter chips expose installed package triggers and keep complete borders", async ({
+test("Lorebook context filters pick from searchable lists, keep package triggers and complete chip borders", async ({
   page,
 }, testInfo) => {
   test.skip(testInfo.project.name.includes("mobile"), "Desktop Lorebook filter geometry is covered on desktop.");
@@ -19905,7 +19925,11 @@ test("Lorebook context filter chips expose installed package triggers and keep c
     },
   });
   const filterArea = page.locator("details").filter({ hasText: "Context filters & matching sources" });
+  // Only "Additional matching sources" keeps chips; the three filters are pickers.
   const chips = filterArea.locator("button.mari-editor-chip");
+  const generationButton = filterArea.getByRole("button", { name: "Choose generation types", exact: true });
+  const generationWindow = page.getByRole("dialog", { name: /^Generation/u });
+  const triggerRow = (label: string) => generationWindow.locator(`[data-pick-row][title="${label}"]`);
   const openFilters = async () => {
     await page.goto("/");
     await clickTopbarPanel(page, "lorebooks");
@@ -19918,6 +19942,11 @@ test("Lorebook context filter chips expose installed package triggers and keep c
     await page.getByRole("button", { name: "Expand entry" }).click();
     await page.getByText("Context filters & matching sources", { exact: true }).click();
     await expect(chips.first()).toBeVisible();
+    await expect(generationButton).toBeVisible();
+  };
+  const openGenerationWindow = async () => {
+    await generationButton.click();
+    await expect(triggerRow("Conversation")).toBeVisible();
   };
   const savedGenerationTriggers = async () => {
     const entriesResponse = await page.request.get(`/api/lorebooks/${lorebook.id}/entries`);
@@ -19927,34 +19956,46 @@ test("Lorebook context filter chips expose installed package triggers and keep c
 
   try {
     await openFilters();
-    await expect(filterArea.getByRole("button", { name: "Noodle", exact: true })).toHaveCount(0);
-    await expect(filterArea.getByRole("button", { name: "Slurp", exact: true })).toHaveCount(0);
+    // Picked values show as rows under each field without opening a window, each with a remove button.
+    await expect(filterArea.getByText(characterName, { exact: true })).toBeVisible();
+    await expect(filterArea.getByRole("button", { name: `Remove ${characterName}`, exact: true })).toBeVisible();
+    await expect(filterArea.getByText(characterTag, { exact: true })).toBeVisible();
+    // The character field opens the character picker.
+    await filterArea.getByRole("button", { name: "Choose characters", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: /^Characters/u })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(filterArea.getByText("Conversation", { exact: true })).toBeVisible();
+    await openGenerationWindow();
+    await expect(triggerRow("Noodle")).toHaveCount(0);
+    await expect(triggerRow("Slurp")).toHaveCount(0);
+    await expect(triggerRow("Lorebook Assistant")).toHaveCount(0);
+    await page.keyboard.press("Escape");
 
     installedPackages = [packageFixture("noodle", "Noodle"), packageFixture("slurp2", "Slurp Remastered")];
     await openFilters();
-    expect(await chips.count()).toBeGreaterThan(8);
-    await expect(filterArea.locator("button.mari-editor-chip--accent")).toHaveCount(4);
-
-    const noodleChip = filterArea.getByRole("button", { name: "Noodle", exact: true });
-    await expect(noodleChip).toBeVisible();
-    await noodleChip.click();
-    await expect(noodleChip).toHaveClass(/mari-editor-chip--accent/u);
+    await openGenerationWindow();
+    await triggerRow("Noodle").click();
+    await expect(triggerRow("Noodle")).toHaveAttribute("aria-pressed", "true");
     await expect.poll(savedGenerationTriggers).toContain("noodle");
-
-    const slurpChip = filterArea.getByRole("button", { name: "Slurp", exact: true });
-    await expect(slurpChip).toBeVisible();
-    await slurpChip.click();
-    await expect(slurpChip).toHaveClass(/mari-editor-chip--accent/u);
+    await triggerRow("Slurp").click();
+    await expect(triggerRow("Slurp")).toHaveAttribute("aria-pressed", "true");
     await expect.poll(savedGenerationTriggers).toEqual(["conversation", "noodle", "slurp"]);
+    await page.keyboard.press("Escape");
 
-    // Removing the packages hides their chips, and toggling another chip keeps the hidden values.
+    // Removing the packages keeps the saved values by name, greyed out in the window, and picking another
+    // trigger keeps them.
     installedPackages = [];
     await openFilters();
-    await expect(filterArea.getByRole("button", { name: "Noodle", exact: true })).toHaveCount(0);
-    await expect(filterArea.getByRole("button", { name: "Slurp", exact: true })).toHaveCount(0);
-    await filterArea.getByRole("button", { name: "Game", exact: true }).click();
+    await expect(filterArea.getByText("Noodle", { exact: true })).toBeVisible();
+    await openGenerationWindow();
+    await expect(triggerRow("Noodle")).toBeDisabled();
+    await expect(triggerRow("Slurp")).toBeDisabled();
+    await triggerRow("Game").click();
     await expect.poll(savedGenerationTriggers).toEqual(["conversation", "noodle", "slurp", "game"]);
+    await page.keyboard.press("Escape");
 
+    expect(await chips.count()).toBe(7);
+    await expect(filterArea.locator("button.mari-editor-chip--accent")).toHaveCount(1);
     const invalidBorders = await chips.evaluateAll((elements) =>
       elements
         .map((element) => {
@@ -24011,16 +24052,24 @@ test("mobile composers preserve history position and restore focus in Conversati
         .poll(() => transcript.evaluate((element) => element.scrollHeight - element.clientHeight))
         .toBeGreaterThan(400);
 
-      // Re-apply the up-scroll until it sticks: the chat's initial
-      // pin-to-bottom hydration effects can land after a single manual scroll
-      // on slow runners and re-pin the transcript.
+      // Scroll up with no touch or wheel, as find in page or a screen reader
+      // does, and measure a few frames later, after the app has reacted. The
+      // move starts just above the bottom so the transcript sees the reader
+      // leave it, which folds the Conversation composer. The opening
+      // bottom-follow took that fold as late layout and pulled the transcript
+      // back down, so the position kept below could be read mid-pull, 19px
+      // above the bottom (#10105). Re-apply the up-scroll until it sticks.
       await expect
         .poll(() =>
-          transcript.evaluate((element) => {
+          transcript.evaluate(async (element) => {
             const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
             if (distance <= 180) {
-              element.scrollTop = Math.max(0, element.scrollHeight - element.clientHeight - 320);
+              const bottom = element.scrollHeight - element.clientHeight;
+              element.scrollTop = bottom - 20;
+              for (let frame = 0; frame < 2; frame += 1) await new Promise(requestAnimationFrame);
+              element.scrollTop = Math.max(0, bottom - 320);
             }
+            for (let frame = 0; frame < 4; frame += 1) await new Promise(requestAnimationFrame);
             return element.scrollHeight - element.scrollTop - element.clientHeight;
           }),
         )
@@ -24039,7 +24088,16 @@ test("mobile composers preserve history position and restore focus in Conversati
       let composerFocused = false;
       const focusDeadline = Date.now() + 15_000;
       while (!composerFocused && Date.now() < focusDeadline) {
-        if (await showComposer.isVisible()) await activateControl(showComposer, testInfo);
+        // The button detaches when the composer unfolds, possibly between isVisible() and the
+        // click, which then waits with no action timeout. Bound it like the steps below; the
+        // loop retries and the focus checks after it still decide the result.
+        if (await showComposer.isVisible()) {
+          await (
+            testInfo.project.name.includes("webkit")
+              ? showComposer.dispatchEvent("click", undefined, { timeout: 2_000 })
+              : showComposer.click({ timeout: 2_000 })
+          ).catch(() => undefined);
+        }
         composerFocused = await textarea
           .evaluate(
             (element) => {

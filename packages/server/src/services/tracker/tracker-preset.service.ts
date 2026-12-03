@@ -411,7 +411,7 @@ export async function applyTrackerPresetToChat(
     const charactersStore = createCharactersStorage(app.db);
     const personas = await charactersStore.listPersonas();
     const persona = resolveActivePersonaCandidate(personas, options.personaId ?? null, "roleplay");
-    const personaConfig = persona ? normalizePersonaStats(persona.personaStats) : undefined;
+    const personaConfig = persona ? normalizePersonaStats(persona.data.extensions.personaStats) : undefined;
 
     const cardBars = Array.isArray(personaConfig?.bars) ? (personaConfig.bars as CharacterStat[]) : [];
     const cardFields = normalizeCharacterTrackerCustomFieldDefaults(personaConfig?.fields);

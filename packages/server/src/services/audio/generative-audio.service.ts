@@ -17,7 +17,7 @@ import {
   legacyGenerationSupport,
   migrateGenerativeAudioConnections,
 } from "../connections/generative-audio-connection-migration.js";
-import { buildAssetManifest, GAME_ASSETS_DIR } from "../game/asset-manifest.service.js";
+import { buildAssetManifest, describeGeneratedGameAsset, GAME_ASSETS_DIR } from "../game/asset-manifest.service.js";
 import { createAppSettingsStorage } from "../storage/app-settings.storage.js";
 import { createConnectionsStorage } from "../storage/connections.storage.js";
 import { reserveOutboundSlot } from "../connections/outbound-request-pacer.js";
@@ -268,9 +268,20 @@ async function compose(
   const filename = context ? `generated-${hash.slice(0, 16)}.mp3` : `${hash}.mp3`;
   const path = `${category}/${filename}`;
   const tag = `${category.replaceAll("/", ":")}:${filename.replace(/\.mp3$/, "")}`;
+  // A clip made for a prompt keeps the prompt as its description, so a later request worded differently can find it
+  // in the library. A clip made before descriptions were kept gets one the next time its prompt asks for it.
+  const describe = () => {
+    if (context) return;
+    try {
+      if (describeGeneratedGameAsset(path, prompt)) scheduleManifestRebuild();
+    } catch (error) {
+      logger.warn(error, "Failed to save a generated clip's description");
+    }
+  };
   if (!isConnectionTest) {
     try {
       await access(join(GAME_ASSETS_DIR, path));
+      describe();
       return { tag, path, cached: true };
     } catch {
       /* compose below */
@@ -285,6 +296,7 @@ async function compose(
   });
   await mkdir(directory, { recursive: true });
   await writeFileAtomic(join(GAME_ASSETS_DIR, path), bytes);
+  describe();
   if (isConnectionTest) {
     const previousTracks = await readdir(directory, { withFileTypes: true }).catch((error) => {
       logger.warn(error, "Failed to list previous connection test tracks");

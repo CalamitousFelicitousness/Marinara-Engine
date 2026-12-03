@@ -126,8 +126,8 @@ export function toAuthorNoteDepthEntries(
 }
 
 /**
- * Flatten to the single string agents get as the `authorNotes` context source.
- * Depth does not apply there; joined in prompt order.
+ * Flatten to the single string agents get as the `authorNotes` context source, joined in prompt order.
+ * Agents place the whole block at the chat's note depth (`authorNotesDepth`), not at each entry's own depth.
  */
 export function toAuthorNotesContextText(entries: AuthorNoteEntry[]): string | null {
   if (entries.length === 0) return null;

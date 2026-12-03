@@ -5,7 +5,6 @@
 // or chip opens the job's one picker; a job with settings of its own keeps them behind a gear.
 // ──────────────────────────────────────────────
 import {
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -54,6 +53,8 @@ import { showConfirmDialog } from "../../lib/app-dialogs";
 import { i18n } from "../../localization/i18n";
 import { openAddConnection, type SetupItem } from "../../lib/add-connection";
 import { createLocalSidecarConnectionOption, isConnectionFlagTrue } from "../../lib/connection-filters";
+import { preloadedLazy } from "../../lib/preloaded-lazy";
+import { ConnectionEditorLoading } from "./ConnectionEditorLoading";
 import { cn } from "../../lib/utils";
 import { ToggleSetting } from "../panels/settings/SettingControls";
 import { TTSConfigCard } from "../panels/settings/TTSConfigCard";
@@ -61,6 +62,7 @@ import { WebSearchSettings } from "../panels/settings/WebSearchSettings";
 import { useWebSearchSettings } from "../../hooks/use-web-search-settings";
 import { SpeechToTextCard } from "../panels/settings/SpeechToTextCard";
 import { Modal } from "../ui/Modal";
+import type { ConnectionEditorProps } from "./ConnectionEditor";
 import { ConnectionSelect } from "./ConnectionSelect";
 import {
   FLAG_JOBS,
@@ -202,7 +204,8 @@ export function useConnectionDefaults(connectionsList: ConnectionRowData[]) {
       short: t("connections.defaults.warning.needsKeyShort"),
       fix: {
         label: t("connections.defaults.fix.addKey"),
-        run: () => openModal("connection-account", { accountId: account.id }),
+        // The Jobs page shows in the Connections panel: a model opened from the account steps its window aside.
+        run: () => openModal("connection-account", { accountId: account.id, stepAside: true }),
       },
     };
   };
@@ -710,9 +713,15 @@ function AgentsSettings() {
   );
 }
 
-const ConnectionEditor = lazy(() =>
-  import("./ConnectionEditor").then((module) => ({ default: module.ConnectionEditor })),
+// A plain lazy() suspended on its first render even with the code loaded, and React held the part back for its 300 ms
+// fallback throttle: a Decision model picked in its settings window grew the window under the next tap (#10105). Rows
+// with a settings window preload it, so the part opens with the window or the pick.
+const ConnectionEditor = preloadedLazy<ConnectionEditorProps>(() =>
+  import("./ConnectionEditor").then((module) => module.ConnectionEditor),
 );
+
+/** Loads the editor's code ahead, for a settings window opened from outside the Jobs list (ModalRenderer). */
+export const preloadConnectionEditor = () => ConnectionEditor.preload().catch(() => undefined);
 
 /** Chat Models whose own row overrides the Embeddings or Image reading job. */
 function overridesOf(key: JobKey, rows: readonly ConnectionRowData[]) {
@@ -806,6 +815,7 @@ function DefaultsJobRow({
   // A settings window that no longer applies (Embeddings' last override cleared) must not hold the job as busy.
   useEffect(() => {
     if (!hasSettings) setSettingsOpen(false);
+    else ConnectionEditor.preload().catch(() => undefined);
   }, [hasSettings]);
   const model = embeddings || decision || job.device ? null : modelFor(job);
   const title = t(jobLabelKey(job));
@@ -932,7 +942,7 @@ function DefaultsJobRow({
             {job.key === "webSearch" && <WebSearchSettings />}
             {decision && <DecisionDefaultControl settings />}
             {decision && tile.source?.provider === "decision" && (
-              <Suspense fallback={null}>
+              <Suspense fallback={<ConnectionEditorLoading />}>
                 <ConnectionEditor connectionId={tile.source.id} part="decision" />
               </Suspense>
             )}
@@ -946,7 +956,7 @@ function DefaultsJobRow({
                 {overrides.map((row) => (
                   <div key={row.id} className="space-y-2">
                     <p className="text-xs font-medium">{row.name}</p>
-                    <Suspense fallback={null}>
+                    <Suspense fallback={<ConnectionEditorLoading />}>
                       <ConnectionEditor
                         connectionId={row.id}
                         part={job.key === "vision" ? "captioning" : "embeddings"}
@@ -988,7 +998,7 @@ export function VoiceJobSettings() {
     <>
       <TTSConfigCard defaultExpanded />
       {row?.provider === "audio" && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ConnectionEditorLoading />}>
           <ConnectionEditor connectionId={row.id} part="voice" />
         </Suspense>
       )}

@@ -81,7 +81,10 @@ import { TTS_RETRY_BASE_DELAY_MS, type TTSSynthesisPolicy } from "../../lib/tts-
 import {
   findTTSCharacterIdBySpeakerName,
   isTTSSpeakerAmbiguous,
+  getTTSNarratorSource,
+  getTTSNarratorSourceCacheKeyParts,
   getTTSPersonaVoice,
+  isTTSNarratorSourceLine,
   resolveTTSChunkCharLimit,
   resolveTTSNarratorVoice,
   resolveTTSVoiceForSpeaker,
@@ -218,6 +221,8 @@ interface GameSegmentVoiceRequest {
   speaker?: string;
   tone?: string;
   voice?: string;
+  /** Read by the narrator voice on the narrator's own source (getTTSNarratorSource). */
+  narrator?: boolean;
   chunks: string[];
 }
 
@@ -280,6 +285,7 @@ interface GameVoiceAudioJob {
   voice?: string;
   /** The engine this line was planned against, carried so playback speaks through it. */
   audioConnectionId?: string;
+  narrator?: boolean;
 }
 
 interface GameVoiceEntryPlan {
@@ -704,6 +710,8 @@ function buildVoiceConfigSignature(config?: TTSConfig | null, resolvedConnection
     // fields ("all"/"") so existing voice-line cache keys stay valid.
     "all",
     "",
+    // Only a narrator source of its own adds to the key, so every other key stays valid.
+    ...getTTSNarratorSourceCacheKeyParts(config),
   ].join("|");
 }
 
@@ -723,6 +731,7 @@ function buildVoiceLineTextCacheKey(
     job.speaker ?? "",
     job.tone ?? "",
     job.chunk,
+    ...(job.narrator ? getTTSNarratorSourceCacheKeyParts(config) : []),
   ].join("\n");
   return `game-voice-line-v3:${rawKey.length}:${hashVoiceKey(rawKey)}`;
 }
@@ -748,6 +757,7 @@ function buildGameVoiceAudioJobs(
         tone: request.tone,
         voice: request.voice,
         audioConnectionId,
+        narrator: request.narrator,
       };
       const textCacheKey = buildVoiceLineTextCacheKey(config, job);
       return {
@@ -768,6 +778,7 @@ function generateGameVoiceJobBlob(job: GameVoiceAudioJob, controller: AbortContr
     speaker: job.speaker,
     tone: job.tone,
     voice: job.voice,
+    narrator: job.narrator,
     audioConnectionId: job.audioConnectionId,
     cacheKey: job.cacheKey,
     cacheAliases: [job.textCacheKey],
@@ -862,12 +873,14 @@ function getGameSegmentVoiceRequest(
           findNpcVoiceHint(segment.speaker, gameNpcs),
           Boolean(options.isAmbiguousSpeaker?.(segment.speaker)),
         );
-    if (config.source === "elevenlabs" && !voice) return null;
+    const narrator = !playerSpeaker && isTTSNarratorSourceLine(config, segment.speaker);
+    if (config.source === "elevenlabs" && !voice && !narrator) return null;
     return {
       chunks,
       speaker: playerSpeaker ? options.persona?.name || segment.speaker : segment.speaker,
       tone,
       voice,
+      ...(narrator ? { narrator } : {}),
     };
   }
 
@@ -875,8 +888,10 @@ function getGameSegmentVoiceRequest(
   const chunks = splitTTSChunks(segment.content, { ...config, maxChars: resolveTTSChunkCharLimit(config) });
   if (chunks.length === 0) return null;
   const voice = resolveTTSNarratorVoice(config);
-  if (config.source === "elevenlabs" && !voice) return null;
-  return { chunks, voice };
+  // Narration with no named speaker is the narrator's, so it goes to the narrator's own source when one is set.
+  const narrator = Boolean(getTTSNarratorSource(config));
+  if (config.source === "elevenlabs" && !voice && !narrator) return null;
+  return { chunks, voice, ...(narrator ? { narrator } : {}) };
 }
 
 function getGameSegmentVoiceKeyForRequests(

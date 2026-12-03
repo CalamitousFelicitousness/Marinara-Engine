@@ -1,4 +1,6 @@
 import { restoreSpriteCatalog } from "../sprites/sprite-catalog.js";
+import { personaWriteFromEncoded } from "../personas/persona-card-storage.js";
+import { discardRestoredWardrobeImages, restoreWardrobeImages } from "../lorebook/wardrobe-images.js";
 import {
   decodeLorebookImages,
   saveDecodedLorebookImages,
@@ -16,7 +18,7 @@ import {
 import type { DB } from "../../db/connection.js";
 import { readGalleryTagPayload } from "../image/gallery-tag-payload.js";
 import { inArray } from "../../db/file-query.js";
-import { characters, chats, personas } from "../../db/schema/index.js";
+import { characters, chats } from "../../db/schema/index.js";
 import {
   canReparentFolder,
   unassignCardFieldAlternatives,
@@ -166,10 +168,23 @@ function readLinkIds(ids: unknown, legacyId: unknown): string[] {
 }
 
 /** The given IDs that name a row of `table` on this install, in their original order. */
-async function keepLocalIds(db: DB, table: typeof characters | typeof personas | typeof chats, ids: string[]) {
+async function keepLocalIds(db: DB, table: typeof characters | typeof chats, ids: string[]) {
   if (ids.length === 0) return [];
   const rows = await db.select({ id: table.id }).from(table).where(inArray(table.id, ids));
   const local = new Set(rows.map((row) => row.id));
+  return ids.filter((id) => local.has(id));
+}
+
+/** The given IDs that name a card of this install filed in `library`, in their original order. */
+async function keepLocalCardIds(db: DB, library: "character" | "persona", ids: string[]) {
+  if (ids.length === 0) return [];
+  const rows = await db
+    .select({ id: characters.id, library: characters.library })
+    .from(characters)
+    .where(inArray(characters.id, ids));
+  const local = new Set(
+    rows.filter((row) => (row.library === "persona" ? "persona" : "character") === library).map((row) => row.id),
+  );
   return ids.filter((id) => local.has(id));
 }
 
@@ -599,21 +614,32 @@ async function importCharacter(data: unknown, db: DB, overwriteId?: string | nul
     charData.extensions = extensions;
   }
 
+  // Wardrobe pictures arrive embedded; write them to the store before the card is parsed (#10096).
+  const restoredWardrobeImages = await restoreWardrobeImages(charData);
   const normalizedCharacterData = normalizeNativeCharacterData(charData);
   if (!normalizedCharacterData) {
+    await discardRestoredWardrobeImages(restoredWardrobeImages);
     return { success: false, type: "marinara_character" as const, error: "Invalid character data" };
   }
 
   // Updating keeps the id, so chats, gallery and linked lorebooks stay attached
-  // and storage files the previous card as a version.
+  // and storage files the previous card as a version. A persona-library card is never a target.
   const replacing = overwriteId ? await storage.getById(overwriteId) : null;
-  const result = replacing
-    ? await storage.update(overwriteId!, normalizedCharacterData, undefined, {
-        versionSource: "import",
-        comment,
-        versionReason: `Replaced by an import of ${normalizedCharacterData.name}`,
-      })
-    : await storage.create(normalizedCharacterData, undefined, readTimestampOverrides(d), comment);
+  const replaceId = replacing && replacing.library !== "persona" ? replacing.id : null;
+  let result: Awaited<ReturnType<typeof storage.create>>;
+  try {
+    result = replaceId
+      ? await storage.update(replaceId, normalizedCharacterData, undefined, {
+          versionSource: "import",
+          comment,
+          versionReason: `Replaced by an import of ${normalizedCharacterData.name}`,
+        })
+      : await storage.create(normalizedCharacterData, undefined, readTimestampOverrides(d), comment);
+  } catch (error) {
+    await discardRestoredWardrobeImages(restoredWardrobeImages);
+    throw error;
+  }
+  if (!result?.id) await discardRestoredWardrobeImages(restoredWardrobeImages);
   if (result?.id) {
     const avatar = await saveAvatarFromDataUrl(d.avatar, "character", result.id);
     if (avatar) {
@@ -735,6 +761,7 @@ async function importPersona(data: unknown, db: DB, overwriteId?: string | null)
     // so a persona round-trip lost the switch and the text.
     ...(typeof d.imageAppearanceEnabled === "boolean" ? { imageAppearanceEnabled: d.imageAppearanceEnabled } : {}),
     ...(typeof d.imageAppearance === "string" ? { imageAppearance: d.imageAppearance } : {}),
+    ...(typeof d.imageNegativeTags === "string" ? { imageNegativeTags: d.imageNegativeTags } : {}),
   };
   for (const field of [
     "comment",
@@ -766,20 +793,21 @@ async function importPersona(data: unknown, db: DB, overwriteId?: string | null)
   const { name, description, extra } = encodePersonaCreate(parsed);
   const useCharacterSheetAsReference =
     d.useCharacterSheetAsReference === true || d.useCharacterSheetAsReference === "true";
+  const personaWrite = personaWriteFromEncoded({
+    ...extra,
+    name,
+    description,
+    characterSheetImageId: null,
+    useCharacterSheetAsReference: "false",
+  });
+  // getPersona without a chat reads only the persona library, so a character card is never a target.
   const replacingPersona = overwriteId ? await storage.getPersona(overwriteId) : null;
   const result = replacingPersona
-    ? await storage.updatePersona(
-        overwriteId!,
-        { name, description, ...extra, characterSheetImageId: null, useCharacterSheetAsReference: "false" },
-        { versionSource: "import", versionReason: `Replaced by an import of ${name}` },
-      )
-    : await storage.createPersona(
-        name,
-        description,
-        undefined,
-        { ...extra, characterSheetImageId: null, useCharacterSheetAsReference: "false" },
-        timestampOverrides,
-      );
+    ? await storage.updatePersona(replacingPersona.id, personaWrite, {
+        versionSource: "import",
+        versionReason: `Replaced by an import of ${name}`,
+      })
+    : await storage.createPersona(personaWrite, { timestampOverrides });
   if (result?.id) {
     let avatar: SavedAvatar | null = null;
     try {
@@ -802,7 +830,10 @@ async function importPersona(data: unknown, db: DB, overwriteId?: string | null)
       if (characterSheetImageId) {
         await storage.updatePersona(
           result.id,
-          { characterSheetImageId, useCharacterSheetAsReference: String(useCharacterSheetAsReference) },
+          personaWriteFromEncoded({
+            characterSheetImageId,
+            useCharacterSheetAsReference: String(useCharacterSheetAsReference),
+          }),
           { skipVersionSnapshot: true },
         );
       }
@@ -848,8 +879,9 @@ async function importLorebookPayload(data: unknown, db: DB, overwriteId?: string
   const scope = readLorebookScope(lb.scope);
   const legacyChatId = typeof lb.chatId === "string" ? lb.chatId : null;
   const [characterIds, personaIds, localChatIds] = await Promise.all([
-    keepLocalIds(db, characters, readLinkIds(lb.characterIds, lb.characterId)),
-    keepLocalIds(db, personas, readLinkIds(lb.personaIds, lb.personaId)),
+    // Personas are cards in `characters` since storage format 12 (#10015): each link keeps its own library.
+    keepLocalCardIds(db, "character", readLinkIds(lb.characterIds, lb.characterId)),
+    keepLocalCardIds(db, "persona", readLinkIds(lb.personaIds, lb.personaId)),
     keepLocalIds(db, chats, legacyChatId ? [...scope.chatIds, legacyChatId] : scope.chatIds),
   ]);
   const scopeChatIds = scope.chatIds.filter((chatId) => localChatIds.includes(chatId));

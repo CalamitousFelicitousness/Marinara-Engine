@@ -150,6 +150,31 @@ try {
     assert.deepEqual(conflicts, [], "a character named Mari is not a lorebook named Mari");
   }
 
+  // Characters and personas share one table, and each matches only its own library
+  {
+    const created = await post("/api/characters/personas", { name: "Nori", description: "the persona" });
+    assert.equal(created.status, 200, "a persona can be made");
+    const personaId = created.body.id as string;
+
+    assert.deepEqual(
+      await conflictsFor([{ kind: "character", name: "Nori" }]),
+      [],
+      "a persona named Nori is not a character named Nori",
+    );
+    const [personaConflict] = await conflictsFor([{ kind: "persona", name: "Nori" }]);
+    assert.equal(personaConflict?.existingId, personaId, "but it is a persona named Nori");
+
+    const imported = await post("/api/import/st-character", {
+      ...card("Nori", "the character"),
+      overwriteId: personaId,
+    });
+    assert.equal(imported.body.success, true, "a character overwrite aimed at a persona imports as new");
+    const persona = await get("/api/characters/personas/" + personaId);
+    assert.equal(persona.body.description, "the persona", "and leaves the persona as it was");
+    const [characterConflict] = await conflictsFor([{ kind: "character", name: "Nori" }]);
+    assert.ok(characterConflict && characterConflict.existingId !== personaId, "the new card is a character");
+  }
+
   // A malformed request is refused rather than guessed at
   {
     const bad = await post("/api/import/name-conflicts", { candidates: "Mari" });

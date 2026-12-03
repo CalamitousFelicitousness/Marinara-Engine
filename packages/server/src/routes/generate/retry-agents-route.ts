@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { randomUUID } from "crypto";
 import { logger, logDebugOverride } from "../../lib/logger.js";
 import {
+  activeWardrobeReferenceImages,
   BUILT_IN_AGENTS,
   findImageStyleProfile,
   DEFAULT_AGENT_TOOLS,
@@ -34,6 +35,13 @@ import {
   type WrapFormat,
   type ManagedGenerationParameterDefinition,
   CUSTOM_GENERATION_PARAMETERS_SETTINGS_KEY,
+  activeWardrobeOutfitTags,
+  activeWardrobeSpriteLink,
+  wardrobeLinkedSpriteFolderIds,
+  wardrobeOutfitChoices,
+  TRACKER_WARDROBE_DESCRIPTION_MAX,
+  type WardrobeSpriteLink,
+  activeWardrobeOutfitText,
   buildChatImageGenerationRecord,
   parseManagedGenerationParameterDefinitions,
   removeCopiedPromptGuidance,
@@ -59,6 +67,7 @@ import {
   executeAgent,
   executeAgentBatch,
   normalizeAgentContextSize,
+  normalizeAuthorNotesDepth,
 } from "../../services/agents/agent-executor.js";
 import { mergeRetriedAgentTraces } from "../../services/agents/agent-progress.js";
 import { DECISION_SETTINGS_KEYS, resolveDecisionBackend } from "../../services/decision/decision-default.js";
@@ -83,6 +92,7 @@ import {
   normalizeNameAliases,
   parseDecisionPromptQuestionLimit,
   readImageAppearanceOverride,
+  readImageNegativeTags,
   UTILITY_SIDECAR_CONNECTION_ID,
 } from "@marinara-engine/shared";
 import { buildSpotifyDjConstraints } from "../../services/spotify/spotify-dj-constraints.js";
@@ -153,6 +163,7 @@ import {
   isMemoryRecallVectorizerAvailable,
   resolveMemoryRecallEmbeddingSource,
 } from "../../services/memory-recall-embedding.js";
+import { warmLorebookEntryEmbeddings } from "../../services/lorebook/embeddings.js";
 import {
   loadImageGenerationUserSettings,
   resolveIllustratorImageSize,
@@ -171,6 +182,10 @@ import { createReplyFallbackNotifier } from "./fallback-notification.js";
 import { mediaProviderLanesEnabled } from "../../services/image/image-generation-queue.js";
 import { generateIllustratorImageVariants } from "../../services/image/illustrator-image-variants.js";
 import {
+  createPendingGalleryImages,
+  generatedGalleryPictureDataUrl,
+} from "../../services/image/gallery-image-generation.js";
+import {
   WRITER_REFERENCE_MEMORY_KEY,
   collectWriterReferencePictures,
   imageConnectionTakesEntryPictures,
@@ -183,13 +198,13 @@ import {
   generateCheckedPicture,
   normalizePictureCheckMode,
   parsePictureCheckLines,
-  pictureDataUrl,
   resolvePictureDecisionBackend,
   type PictureCheckLine,
 } from "../../services/decision/picture-decisions.js";
 import {
-  buildUncaptionedCharacterAppearanceBlock,
+  buildIllustratorAppearanceAppendix,
   IMAGE_APPEARANCE_OVERRIDES_MEMORY_KEY,
+  IMAGE_NEGATIVE_TAGS_MEMORY_KEY,
   personaEntityId,
   readCharacterPrompts,
   readIllustratorImageAppearanceOverride,
@@ -212,7 +227,22 @@ import {
   resolveLorebookGenerationTriggers,
   resolveLorebookTokenBudget,
 } from "../../services/generation/lorebook-generation-runtime.js";
-import { BACKGROUND_CHOICE_NOTE_KEY, type Lorebook, type LorebookEntry } from "@marinara-engine/shared";
+import {
+  BACKGROUND_CHOICE_NOTE_KEY,
+  LOCATION_BACKGROUND_PIN_SHOWN_KEY,
+  backgroundTimeOfDay,
+  type Lorebook,
+  type LorebookEntry,
+} from "@marinara-engine/shared";
+import {
+  illustratorTimeVersionsEnabled,
+  illustratorWeatherVersionsEnabled,
+} from "../../services/generation/illustrator-background-generation.js";
+import {
+  loadGalleryBackgroundPins,
+  locationBackgroundPinsApply,
+  pinnedSceneBackground,
+} from "../../services/generation/location-background-pins.js";
 import type { GameStateForScanning } from "../../services/lorebook/keyword-scanner.js";
 import { filterRelevantLorebooks } from "../../services/lorebook/index.js";
 import { storedContentForTextlessScanEntries } from "../../services/lorebook/lorebook-scan-compaction.js";
@@ -320,11 +350,13 @@ import {
   parseIllustratorBackgroundPlan,
   previewIllustratorSceneBackground,
   resolveIllustratorImageConnectionId,
+  illustratorAttachesCardAppearance,
+  illustratorCaptionMemory,
   resolveIllustratorCharacterPromptInstruction,
   resolveIllustratorPromptStyle,
 } from "../../services/generation/illustrator-background-generation.js";
 import {
-  buildManualIllustratorCharacterPromptInstruction,
+  runManualIllustratorRequest,
   writeManualIllustratorPromptPlan,
 } from "../../services/generation/illustrator-manual-prompt-generation.js";
 import {
@@ -350,6 +382,9 @@ import {
 import type { GameNpc } from "@marinara-engine/shared";
 import {
   applyAgentResultEffect,
+  type BackgroundEffectTarget,
+  type LorebookEffectTarget,
+  type SpriteEffectTarget,
   type TrackerEffectTarget,
 } from "../../services/generation/agent-result-effects/index.js";
 import {
@@ -362,6 +397,12 @@ import {
   readSpotifyTrackUris,
   type SpotifyRuntimeAgent,
 } from "../../services/generation/spotify-agent-runtime.js";
+import { readPersonaFields } from "@marinara-engine/shared";
+import { pickFromRandomPool } from "../../services/connections/random-pool.js";
+
+/** A persona card row read as its fields (null when missing). */
+const personaFieldsOrNull = <T extends Parameters<typeof readPersonaFields>[0]>(row: T | null) =>
+  row ? readPersonaFields(row) : null;
 
 type PersonaContext = {
   // Persona-store ID only. A character-backed user identity keeps this null so
@@ -379,9 +420,20 @@ type PersonaContext = {
     backstory?: string;
     appearance?: string;
     publicFace?: string;
+    outfit?: string;
   };
   /** Image-prompt appearance override (#7053); empty when the user has none. */
   imageAppearanceOverride: string;
+  /** Negative image tags (#10009); empty when the user has none. */
+  imageNegativeTags: string;
+  /** The worn outfit's segment inside the image tags, labelled for the prompt writer only (#10061). */
+  wardrobeOutfitTags?: { name: string; tags: string } | null;
+  /** The sprite folder the worn Form or Outfit links (#10076); the Expression Engine picks from it first, only from it for a Form. */
+  wardrobeSpriteLink?: WardrobeSpriteLink | null;
+  /** Every sprite folder the wardrobe links, worn or not (#10095): unworn ones stay out of a plain roll. */
+  wardrobeSpriteFolderIds?: string[];
+  /** Other names (`nameAliases`) of the user identity. */
+  nameAliases?: string[];
   personaAvatarPath?: string | null;
   personaStats: any;
   rpgStats: any;
@@ -397,6 +449,43 @@ type ResolvedRetryAgent = {
 type RetryLorebookEffectStatus = "applied" | "pending_approval" | "failed";
 
 const isBuiltInAgentType = (agentType: string) => BUILT_IN_AGENTS.some((agent) => agent.id === agentType);
+
+/** The chat's memory-recall embedding source, the way the retry context resolves it; unavailable on any failure. */
+async function resolveRetryLorebookEmbedding(
+  db: Parameters<typeof resolveMemoryRecallEmbeddingSource>[0],
+  chat: { connectionId?: unknown },
+  chatMeta: Record<string, unknown>,
+): Promise<{ available: boolean; source: Awaited<ReturnType<typeof resolveMemoryRecallEmbeddingSource>> | null }> {
+  try {
+    const connectionId = typeof chat.connectionId === "string" ? chat.connectionId : null;
+    const source = await resolveMemoryRecallEmbeddingSource(db, { chatMetadata: chatMeta, connectionId });
+    const available =
+      source !== null || (await isMemoryRecallVectorizerAvailable(db, { chatMetadata: chatMeta, connectionId }));
+    return { available, source };
+  } catch (err) {
+    logger.warn(err, "[retry-agents] Could not resolve the embedding source for updated lorebook entries");
+    return { available: false, source: null };
+  }
+}
+
+/**
+ * Embeds an updated lorebook entry again (storage clears its embedding with its old content), so semantic recall keeps
+ * finding it. The embedding source is resolved on the first updated entry only: most retries update none.
+ */
+function createRetryLorebookReembedder(
+  db: Parameters<typeof resolveMemoryRecallEmbeddingSource>[0],
+  chat: { connectionId?: unknown },
+  chatMeta: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+): (entry: LorebookEntry) => Promise<void> {
+  let embedding: ReturnType<typeof resolveRetryLorebookEmbedding> | null = null;
+  return async (entry) => {
+    embedding ??= resolveRetryLorebookEmbedding(db, chat, chatMeta);
+    const resolved = await embedding;
+    if (!resolved.available) return;
+    await warmLorebookEntryEmbeddings(db, [entry], { embeddingSource: resolved.source, signal });
+  };
+}
 
 function findRetryResultAgent(result: AgentResult, agents: ResolvedRetryAgent[]): ResolvedAgent | null {
   return (
@@ -692,23 +781,9 @@ async function executeManualIllustratorPromptRequest(args: {
     );
     let imageConnection = imageConnectionId ? await args.conns.getById(imageConnectionId).catch(() => null) : null;
     imageConnection ??= await args.conns.getDefaultForImageGeneration().catch(() => null);
-    const { instruction: characterPromptInstruction } = await resolveIllustratorCharacterPromptInstruction({
-      connections: args.conns,
-      illustratorAgent: args.illustratorEntry.resolved,
-      chatMode: args.chat.mode,
-      chatMetadata: args.chatMeta,
-    });
-    const manualAttachCardAppearance =
-      typeof args.chatMeta.illustratorIncludeCharacterAppearance === "boolean"
-        ? args.chatMeta.illustratorIncludeCharacterAppearance
-        : args.illustratorEntry.resolved.settings.includeCharacterAppearance === true;
-    const manualCharacterPromptInstruction = buildManualIllustratorCharacterPromptInstruction(
-      args.agentContext,
-      characterPromptInstruction,
-      manualAttachCardAppearance,
-    );
     const writerReferences = await args.writerReferences(args.illustratorEntry, imageConnection);
-    const generated = await writeManualIllustratorPromptPlan({
+    // Caption rules and appearance reference come from the retry setup's memory, as in the generate route.
+    return await runManualIllustratorRequest({
       illustratorAgent: args.illustratorEntry.resolved,
       context: writerReferences
         ? {
@@ -717,7 +792,6 @@ async function executeManualIllustratorPromptRequest(args: {
           }
         : args.agentContext,
       styleInstruction,
-      characterPromptInstruction: manualCharacterPromptInstruction,
       imagePromptInstructions: normalizeImagePromptInstructions(imageConnection?.imagePromptInstructions) ?? undefined,
       request: args.request,
       // Pictures and clips / Clips only: the planner may ask for a clip, as the Illustrator agent can.
@@ -729,22 +803,9 @@ async function executeManualIllustratorPromptRequest(args: {
           : null,
       signal: args.agentContext.signal,
       debugLog: (message, ...values) => logDebugOverride(args.debugMode || isDebugAgentsEnabled(), message, ...values),
+      // The writer already followed the style profile, so the image step doesn't append its text again.
+      data: { _styleProfileInstructionApplied: true },
     });
-    return {
-      agentId: args.illustratorEntry.resolved.id,
-      agentType: "illustrator",
-      type: "image_prompt",
-      data: {
-        ...generated.plan,
-        // The host owns this decision because the user already pressed Illustration.
-        shouldGenerate: true,
-        _styleProfileInstructionApplied: true,
-      },
-      tokensUsed: generated.tokensUsed,
-      durationMs: Date.now() - startedAt,
-      success: true,
-      error: null,
-    };
   } catch (error) {
     return {
       agentId: args.illustratorEntry.resolved.id,
@@ -770,6 +831,21 @@ type RetryWriterReferences = (
 ) => Promise<WriterReferencePayload | null>;
 
 /** The Illustrator writer's reference pictures for a retry or a Gallery illustration, routed like a chat run. */
+/** The retried turn's activated entries that carry pictures, re-read from storage (the scan stores ids only). */
+async function retryLorebookImageEntries(
+  agentContext: AgentContext,
+  lorebooksStore: ReturnType<typeof createLorebooksStorage>,
+) {
+  return (
+    await Promise.all(
+      (agentContext.activatedLorebookEntries ?? []).map((entry) => lorebooksStore.getEntry(entry.id).catch(() => null)),
+    )
+  ).flatMap((row) => {
+    const entry = row as unknown as LorebookEntry | null;
+    return entry?.images?.length ? [{ ...entry, images: entry.images }] : [];
+  });
+}
+
 function retryWriterReferences(args: {
   app: FastifyInstance;
   chat: any;
@@ -793,6 +869,7 @@ function retryWriterReferences(args: {
         imageInput: (writerConnection as { imageInput?: string | null } | null)?.imageInput,
       },
       namedCards: readWriterReferenceNames(args.agentContext.memory),
+      lorebookImageEntries: () => retryLorebookImageEntries(args.agentContext, createLorebooksStorage(args.app.db)),
       cast: await retryIllustratorClipCast(args.agentContext, args.chars, args.chatId),
       references: {
         charactersStore: args.chars,
@@ -804,6 +881,8 @@ function retryWriterReferences(args: {
                 getById: args.chars.getById,
               }
             : undefined,
+        // Conversation chats have no chatScope: the chat's own rows, so the writer sees the wardrobe this chat wears.
+        chatProjection: { chatId: args.chatId, getById: args.chars.getById },
         characterGallery: createCharacterGalleryStorage(args.app.db),
         personaGallery: createPersonaGalleryStorage(args.app.db),
       },
@@ -845,12 +924,13 @@ async function retryIllustratorClipCast(
     });
   }
   const personaRow = identitySource === "persona" && identityId ? await chars.getPersona(identityId, chatId) : null;
+  const personaFields = personaFieldsOrNull(personaRow);
   const persona: IllustratorPersonaReference | null =
     identitySource === "persona" && identityId && agentContext.persona
       ? {
           id: identityId,
           name: agentContext.persona.name,
-          avatarPath: typeof personaRow?.avatarPath === "string" ? personaRow.avatarPath : avatarPath,
+          avatarPath: typeof personaFields?.avatarPath === "string" ? personaFields.avatarPath : avatarPath,
           appearance: agentContext.persona.appearance,
           appearanceOverride:
             typeof agentContext.memory._personaImageAppearanceOverride === "string" &&
@@ -858,8 +938,10 @@ async function retryIllustratorClipCast(
               ? agentContext.memory._personaImageAppearanceOverride.trim()
               : null,
           characterSheetImageId:
-            typeof personaRow?.characterSheetImageId === "string" ? personaRow.characterSheetImageId : null,
-          useCharacterSheetAsReference: personaRow?.useCharacterSheetAsReference === "true",
+            typeof personaFields?.characterSheetImageId === "string" ? personaFields.characterSheetImageId : null,
+          useCharacterSheetAsReference: personaFields?.useCharacterSheetAsReference === true,
+          nameAliases: agentContext.persona.nameAliases ?? [],
+          wardrobeImages: personaRow ? activeWardrobeReferenceImages(personaRow.data) : [],
         }
       : null;
   return { chatCharacters, persona };
@@ -878,6 +960,7 @@ async function resolvePersonaContext(
   let personaStats: any = null;
   let rpgStats: any = null;
   let imageAppearanceOverride = "";
+  let imageNegativeTags = "";
 
   const chatMode = ((chat as { mode?: ChatMode }).mode ?? "conversation") as ChatMode;
   const persona = await resolveChatUserIdentity(chars, {
@@ -898,6 +981,7 @@ async function resolvePersonaContext(
       personaStats,
       rpgStats,
       imageAppearanceOverride,
+      imageNegativeTags,
     };
   }
 
@@ -908,6 +992,7 @@ async function resolvePersonaContext(
   personaDescription = cardPromptText(persona.description);
   const personaAvatarPath = typeof persona.avatarPath === "string" ? persona.avatarPath : null;
   imageAppearanceOverride = persona.imageAppearanceOverride ?? "";
+  imageNegativeTags = persona.imageNegativeTags ?? "";
   personaFields = {
     example: cardPromptText(persona.mesExample),
     personality: cardPromptText(persona.personality),
@@ -915,6 +1000,7 @@ async function resolvePersonaContext(
     backstory: cardPromptText(persona.backstory),
     appearance: cardPromptText(persona.appearance),
     publicFace: cardPromptText(persona.publicFace),
+    outfit: persona.outfit,
   };
 
   if (persona.personaStats) {
@@ -938,6 +1024,11 @@ async function resolvePersonaContext(
     personaStats,
     rpgStats,
     imageAppearanceOverride,
+    imageNegativeTags,
+    wardrobeOutfitTags: persona.wardrobeOutfitTags,
+    wardrobeSpriteLink: persona.wardrobeSpriteLink,
+    wardrobeSpriteFolderIds: persona.wardrobeSpriteFolderIds,
+    nameAliases: persona.nameAliases ?? [],
   };
 }
 
@@ -1068,7 +1159,6 @@ async function buildRetryAgentContext(args: {
   streaming: boolean;
   wrapFormat: WrapFormat;
   forceIllustratorBackgroundGeneration: boolean;
-  forceIllustratorImageGeneration: boolean;
   /** Snapshot button (#4682): tell retried custom image agents the user explicitly requested an image. */
   forceCustomImageGeneration: boolean;
   /** Draw a picture only: no clip is offered or made (the caller animates the picture itself). */
@@ -1098,7 +1188,6 @@ async function buildRetryAgentContext(args: {
     streaming,
     wrapFormat,
     forceIllustratorBackgroundGeneration,
-    forceIllustratorImageGeneration,
     forceCustomImageGeneration,
     historicalGameStateAnchor,
     useLatestGameStateFallback = true,
@@ -1128,6 +1217,7 @@ async function buildRetryAgentContext(args: {
       charData.extensions && typeof charData.extensions === "object" && !Array.isArray(charData.extensions)
         ? (charData.extensions as Record<string, unknown>)
         : {};
+    const outfitChoices = wardrobeOutfitChoices(charData, TRACKER_WARDROBE_DESCRIPTION_MAX);
     charInfo.push({
       id: cid,
       name: (charData.name as string | undefined) ?? "Unknown",
@@ -1139,6 +1229,15 @@ async function buildRetryAgentContext(args: {
       systemPrompt: cardPromptText(charData.system_prompt) || undefined,
       backstory: cardPromptText(extensions.backstory ?? charData.backstory) || undefined,
       appearance: cardPromptText(extensions.appearance ?? charData.appearance) || undefined,
+      outfit: activeWardrobeOutfitText(charData) || undefined,
+      wardrobeOutfitTags: activeWardrobeOutfitTags(charData),
+      wardrobeSpriteLink: activeWardrobeSpriteLink(charData),
+      wardrobeSpriteFolderIds: wardrobeLinkedSpriteFolderIds(charData),
+      wardrobeOutfits: outfitChoices.outfits,
+      wardrobeOutfitId: outfitChoices.wornOutfitId,
+      wardrobeOutfitIsDefault: outfitChoices.wornOutfitIsDefault,
+      wardrobeForms: outfitChoices.forms,
+      wardrobeFormId: outfitChoices.wornFormId,
       publicFace: cardPromptText(extensions.publicFace) || undefined,
       mesExample: cardPromptText(charData.mes_example) || undefined,
       firstMes: cardPromptText(charData.first_mes) || undefined,
@@ -1210,6 +1309,8 @@ async function buildRetryAgentContext(args: {
     character.systemPrompt = resolveCharacterPromptText(character.systemPrompt);
     character.backstory = resolveCharacterPromptText(character.backstory);
     character.appearance = resolveCharacterPromptText(character.appearance);
+    // Resolved like Appearance, which ends with it, so the writer can still split the outfit off.
+    character.outfit = resolveCharacterPromptText(character.outfit);
     character.mesExample = resolveCharacterPromptText(character.mesExample);
     character.firstMes = resolveCharacterPromptText(character.firstMes);
     character.postHistoryInstructions = resolveCharacterPromptText(character.postHistoryInstructions);
@@ -1275,10 +1376,12 @@ async function buildRetryAgentContext(args: {
     !Array.isArray(lastAssistantExtra.lorebookScan)
       ? (lastAssistantExtra.lorebookScan as Record<string, unknown>)
       : {};
-  // Scans compacted by the opt-in LOREBOOK_COMPACT_STORED_SCANS keep no entry text; use the stored entry text.
-  const storedLoreContentById = await storedContentForTextlessScanEntries(rawLorebookScan, (id) =>
-    lorebooksStore.getEntry(id),
-  );
+  // Scans compacted by the opt-in LOREBOOK_COMPACT_STORED_SCANS keep no entry text; use the stored entry text, as the
+  // active swipes read it (#9999), as the scan did.
+  const storedLoreContentById = await storedContentForTextlessScanEntries(rawLorebookScan, async (id) => {
+    const entry = await lorebooksStore.getEntry(id);
+    return entry ? ((await lorebooksStore.withActiveSwipes([entry]))[0] ?? null) : null;
+  });
   // Stored scan text was resolved when it was generated; the stored entry text still holds its macros.
   const scanEntryContent = (row: Record<string, unknown>): string | undefined => {
     if (typeof row.content === "string") return row.content;
@@ -1438,6 +1541,8 @@ async function buildRetryAgentContext(args: {
         ...personaContext.personaFields,
         personaStats: personaContext.personaStats,
         rpgStats: personaContext.rpgStats,
+        wardrobeOutfitTags: personaContext.wardrobeOutfitTags ?? null,
+        nameAliases: personaContext.nameAliases ?? [],
       },
       resolvePersonaPromptText,
     ),
@@ -1448,6 +1553,7 @@ async function buildRetryAgentContext(args: {
         resolveMacros(raw, promptMacroContext, { trimResult: false }),
       ),
     ),
+    authorNotesDepth: normalizeAuthorNotesDepth(chatMeta.authorNotesDepth),
     activatedLorebookEntries,
     ...(customAgentVectorAccessEnabled
       ? {
@@ -1506,6 +1612,7 @@ async function buildRetryAgentContext(args: {
     // this key as authoritative, so leaving it unset when the override is empty
     // would let a stale value survive on a reused memory object.
     agentContext.memory._personaImageAppearanceOverride = personaContext.imageAppearanceOverride ?? "";
+    agentContext.memory._personaImageNegativeTags = personaContext.imageNegativeTags ?? "";
   }
   if (personaContext.identityId) {
     agentContext.memory._userIdentityId = personaContext.identityId;
@@ -1648,7 +1755,10 @@ async function buildRetryAgentContext(args: {
       }> = [];
       for (const char of agentContext.characters) {
         if (restrictToSelectedSprites && !selectedSpriteIds.has(char.id)) continue;
-        const sprites = listCharacterSprites(char.id);
+        const sprites = listCharacterSprites(char.id, {
+          link: char.wardrobeSpriteLink,
+          linkedFolderIds: char.wardrobeSpriteFolderIds,
+        });
         if (!sprites) continue;
         const spriteCharacter = buildAvailableSpriteCharacter(char.id, char.name, sprites, spriteDisplayModes);
         if (spriteCharacter) perChar.push(spriteCharacter);
@@ -1665,7 +1775,10 @@ async function buildRetryAgentContext(args: {
         includePersonaSprite &&
         !perChar.some((entry) => entry.characterId === personaContext.identityId)
       ) {
-        const sprites = listCharacterSprites(personaContext.identityId);
+        const sprites = listCharacterSprites(personaContext.identityId, {
+          link: personaContext.wardrobeSpriteLink,
+          linkedFolderIds: personaContext.wardrobeSpriteFolderIds,
+        });
         if (sprites) {
           const spritePersona = buildAvailableSpriteCharacter(
             personaContext.identityId,
@@ -1797,10 +1910,6 @@ async function buildRetryAgentContext(args: {
     agentContext.memory._illustratorCurrentBackground = currentBackground;
   }
 
-  if (resolvedAgentTypes.has("illustrator") && forceIllustratorImageGeneration) {
-    agentContext.memory._forceIllustratorImageGeneration = true;
-  }
-
   // Scoped to single-agent retries: memory is shared across the batch, and the
   // snapshot button (#4682) only ever targets one agent — enforce that here so
   // a multi-agent force request can't leak the directive to unrelated agents.
@@ -1888,7 +1997,9 @@ async function buildRetryAgentContext(args: {
         source === "chat_active" ? ids.filter((id) => scopedLorebookIds.has(id)) : ids,
       gameState: agentContext.gameState as GameStateForScanning | null,
       generationTriggers: args.lorebookGenerationTriggers,
-      listEntriesByLorebookIds: async (ids) => (await lorebooksStore.listEntriesByLorebooks(ids)) as LorebookEntry[],
+      // #9999: agents read lore as the active swipes do, not what a swiped-away reply wrote.
+      listEntriesByLorebookIds: async (ids) =>
+        (await lorebooksStore.withActiveSwipes(await lorebooksStore.listEntriesByLorebooks(ids))) as LorebookEntry[],
       listLorebooks: async () => (await lorebooksStore.list()) as unknown as Lorebook[],
       resolveContent: (value) => resolveMacros(value, promptMacroContext, { trimResult: false }),
       tokenBudget: resolveLorebookTokenBudget(chatMeta),
@@ -2156,7 +2267,7 @@ export async function resolveRetryAgents(args: {
           unavailableReason: "no connections are marked for the random pool",
         };
       }
-      const picked = pool[Math.floor(Math.random() * pool.length)];
+      const picked = pickFromRandomPool(pool);
       connId = picked.id;
     }
 
@@ -3144,6 +3255,8 @@ async function executeLorebookKeeperRetries(args: {
   chatId: string;
   chatName: string | null | undefined;
   requireApproval: boolean;
+  /** Embeds an updated entry again, as generate does. */
+  revectorizeEntry: (entry: LorebookEntry) => Promise<void>;
   buildHistoricalContext: (
     base: AgentContext,
     messages: any[],
@@ -3162,6 +3275,7 @@ async function executeLorebookKeeperRetries(args: {
     chatId,
     chatName,
     requireApproval,
+    revectorizeEntry,
     buildHistoricalContext,
   } = args;
 
@@ -3237,6 +3351,7 @@ async function executeLorebookKeeperRetries(args: {
             sourceAgentId: "lorebook-keeper",
             sourceMessageRefs: [{ id: target.id, swipeIndex: target.activeSwipeIndex ?? 0 }],
             updates,
+            revectorizeEntry,
           });
           if (baseContext.signal?.aborted) return results;
         }
@@ -3462,6 +3577,11 @@ async function applyRetryResultEffects(args: {
       history: (agentContext.characterTrackerHistory ?? []) as unknown as Array<Record<string, unknown>>,
       gameNpcs: Array.isArray(chatMeta.gameNpcs) ? (chatMeta.gameNpcs as GameNpc[]) : [],
       settings: characterTrackerSettings,
+      agentSettings: (trackerResult) =>
+        resolvedAgents.find(
+          (entry) => entry.resolved.id === trackerResult.agentId || entry.resolved.type === trackerResult.agentType,
+        )?.resolved.settings ?? null,
+      emitWardrobeChanged: (changes) => sendSseEvent(reply, { type: "wardrobe_changed", data: { changes } }),
       loadBaseline: loadRetryTargetGameStateSnapshot,
       save: (presentCharacters, movedKeys) => updateRetryTargetGameStateSnapshot({ presentCharacters, ...movedKeys }),
       // The portraits finish after this route has answered and its signal has fired, so these skip the abort checks.
@@ -3503,6 +3623,159 @@ async function applyRetryResultEffects(args: {
       mapOwnedBySpatial: retryCompatibilityLocation !== null,
       emitGameMapUpdate: (map) => sendSseEvent(reply, { type: "game_map_update", data: map }),
     },
+  };
+  // Pinned places and weather/time versions read the retried reply's tracker state, like generate reads this turn's.
+  const retryTrackedState = async () => {
+    const row = retryMessageId
+      ? await gameStateStore.getByChatAndMessage(chatId, retryMessageId, retrySwipeIndex)
+      : await gameStateStore.getLatest(chatId);
+    return row ? parseGameStateRow(row as Record<string, unknown>) : agentContext.gameState;
+  };
+  const retryUserIdentity =
+    typeof agentContext.memory._userIdentityId === "string" &&
+    (agentContext.memory._userIdentitySource === "persona" || agentContext.memory._userIdentitySource === "character")
+      ? {
+          id: agentContext.memory._userIdentityId,
+          source: agentContext.memory._userIdentitySource,
+          name: agentContext.persona?.name ?? "User",
+        }
+      : null;
+  // A pinned place applied this turn keeps its picture: retry's Illustrator background tail reads no pins itself.
+  let retryPinAppliedThisTurn = false;
+  let retryGalleryPins: ReturnType<typeof loadGalleryBackgroundPins> | null = null;
+  const retryGalleryPinsForChat = () =>
+    (retryGalleryPins ??=
+      chat?.mode === "roleplay"
+        ? loadGalleryBackgroundPins({
+            // A character-backed user identity's places are in its character gallery, a persona's in the persona's.
+            characters: [
+              ...agentContext.characters.map((character) => ({ id: character.id, name: character.name })),
+              ...(retryUserIdentity?.source === "character" &&
+              !agentContext.characters.some((character) => character.id === retryUserIdentity.id)
+                ? [{ id: retryUserIdentity.id, name: retryUserIdentity.name }]
+                : []),
+            ],
+            persona:
+              retryUserIdentity?.source === "persona"
+                ? { id: retryUserIdentity.id, name: retryUserIdentity.name }
+                : null,
+            characterGallery: createCharacterGalleryStorage(app.db),
+            personaGallery: createPersonaGalleryStorage(app.db),
+          }).catch((err: unknown) => {
+            logger.warn(err, "[location-backgrounds] Could not load gallery background pins");
+            return [];
+          })
+        : Promise.resolve([]));
+  const retryBackgroundEffects: BackgroundEffectTarget = {
+    canChangeBackground: (backgroundResult) => customAgentCanEmitRetryResult(backgroundResult, resolvedAgents),
+    versionState: async () => {
+      const weatherOn = illustratorWeatherVersionsEnabled(chat?.mode, chatMeta);
+      const timeOn = illustratorTimeVersionsEnabled(chat?.mode, chatMeta);
+      if (!weatherOn && !timeOn) return { weather: "", time: "" };
+      const state = await retryTrackedState().catch(() => agentContext.gameState);
+      const weather = weatherOn
+        ? state?.weather?.trim() ||
+          (chatMeta.illustratorDecisionWeatherCheck === true && typeof chatMeta.illustratorDecisionWeather === "string"
+            ? chatMeta.illustratorDecisionWeather
+            : "")
+        : "";
+      const time = timeOn
+        ? (backgroundTimeOfDay(state?.time) ? (state?.time ?? "") : "") ||
+          (chatMeta.illustratorDecisionTimeCheck === true && typeof chatMeta.illustratorDecisionTime === "string"
+            ? chatMeta.illustratorDecisionTime
+            : "")
+        : "";
+      return { weather, time };
+    },
+    pinsApply: async () => locationBackgroundPinsApply(chat?.mode, chatMeta, await retryGalleryPinsForChat()),
+    pinnedBackground: async () => {
+      const state = await retryTrackedState();
+      const retried = retryMessageId ? await chats.getMessage(retryMessageId) : null;
+      const speakerName =
+        retried?.role === "user"
+          ? (agentContext.persona?.name ?? "User")
+          : (agentContext.characters.find((character) => character.id === retried?.characterId)?.name ?? null);
+      const pinned = await pinnedSceneBackground({
+        chatMode: chat?.mode,
+        chatMetadata: chatMeta,
+        location: state?.location ?? null,
+        projection: retryOwnerSpatialProjection,
+        userName: agentContext.persona?.name ?? "User",
+        characterNames: agentContext.characters.map((character) => character.name),
+        speakerName,
+        weather: state?.weather ?? null,
+        weatherVersions: illustratorWeatherVersionsEnabled(chat?.mode, chatMeta),
+        time: state?.time ?? null,
+        timeVersions: illustratorTimeVersionsEnabled(chat?.mode, chatMeta),
+        galleryPins: await retryGalleryPinsForChat(),
+      });
+      // A pinned place owns the background this turn, shown now or already on arrival.
+      if (pinned) retryPinAppliedThisTurn = true;
+      return pinned;
+    },
+    shownBeforePick: () =>
+      typeof chatMeta.background === "string" && chatMeta.background.trim() ? chatMeta.background.trim() : null,
+    readMetadata: async () => parseExtra((await chats.getById(chatId))?.metadata) as Record<string, unknown>,
+    writeMetadata: async (patch) => {
+      // chatMeta stays as the agents saw it: the Illustrator background tail compares the stored picture to it and
+      // skips when this effect changed the background.
+      // The keys are written out (not the patch itself) so capability-gm-verbs can read what this commits.
+      if (LOCATION_BACKGROUND_PIN_SHOWN_KEY in patch) {
+        await chats.patchMetadata(chatId, {
+          background: patch.background,
+          [BACKGROUND_CHOICE_NOTE_KEY]: patch[BACKGROUND_CHOICE_NOTE_KEY],
+          [LOCATION_BACKGROUND_PIN_SHOWN_KEY]: patch[LOCATION_BACKGROUND_PIN_SHOWN_KEY],
+        });
+      } else {
+        await chats.patchMetadata(chatId, {
+          background: patch.background,
+          [BACKGROUND_CHOICE_NOTE_KEY]: patch[BACKGROUND_CHOICE_NOTE_KEY],
+        });
+      }
+      sendSseEvent(reply, { type: "metadata_patch", data: patch });
+    },
+    // Only generate's Illustrator background tail reads what showed this turn.
+    markShown: () => {},
+    emitFinalPick: (backgroundResult, chosen) =>
+      sendSseEvent(reply, {
+        type: "agent_result",
+        data: {
+          agentType: backgroundResult.agentType,
+          agentName:
+            resolvedAgents.find((entry) => entry.resolved.type === backgroundResult.agentType)?.cfg?.name ??
+            backgroundResult.agentType,
+          resultType: "background_change",
+          data: { chosen },
+          success: true,
+          error: null,
+          chatId,
+          messageId: retryMessageId || null,
+          swipeIndex: retryMessageId ? retrySwipeIndex : null,
+          generationId,
+        },
+      }),
+  };
+  // Retry runs for one message, so there are no earlier Individual replies to give their own expression (#7712).
+  const retrySpriteEffects: SpriteEffectTarget = {
+    userIdentityId:
+      typeof agentContext.memory._userIdentityId === "string" ? agentContext.memory._userIdentityId : null,
+    characterIds: agentContext.characters.map((character) => character.id),
+    findPersonaMessageId: async () =>
+      retryMessageId ? await findLastUserMessageIdBefore(chats, chatId, retryMessageId) : null,
+    individualReplyTargets: new Map(),
+  };
+  const retryLorebookEffects: LorebookEffectTarget = {
+    lorebooksStore,
+    findAgent: (result) => findRetryResultAgent(result, resolvedAgents),
+    agentContext,
+    chatName: (chat as any).name,
+    // Anchor retried lore to the regenerated turn (or the read-behind message) so message deletion can cascade it.
+    sourceMessageRefs: (result) =>
+      args.lorebookSourceMessageRefsByAgent?.get(result.agentId) ??
+      (retryMessageId ? [{ id: retryMessageId, swipeIndex: retrySwipeIndex ?? 0 }] : undefined),
+    revectorizeEntry: createRetryLorebookReembedder(app.db, chat, chatMeta, signal),
+    signal,
+    onStatus: onLorebookEffectStatus,
   };
   // A game reply's scenes shown as written (worldgen W10), which no rewrite may change.
   const engineScenes =
@@ -3633,80 +3906,9 @@ async function applyRetryResultEffects(args: {
       }
     }
 
-    if (result.success && result.type === "lorebook_update" && result.data && typeof result.data === "object") {
-      try {
-        if (isAgentWriteApprovalEnvelope(result.data)) {
-          onLorebookEffectStatus?.(result.agentId, "pending_approval");
-          continue;
-        }
-        const resultAgent = findRetryResultAgent(result, resolvedAgents);
-        const isBuiltInLorebookAgent = isBuiltInAgentType(result.agentType);
-        const customCanEditLorebooks =
-          isBuiltInLorebookAgent ||
-          (resultAgent ? customAgentHasCapability(resultAgent.settings, "edit_lorebooks") : false);
-        const customCanCreateLorebooks =
-          isBuiltInLorebookAgent ||
-          (resultAgent ? customAgentHasCapability(resultAgent.settings, "create_lorebooks") : false);
-        if (!customCanEditLorebooks && !customCanCreateLorebooks) {
-          onLorebookEffectStatus?.(result.agentId, "failed");
-          continue;
-        }
-
-        const lkData = result.data as Record<string, unknown>;
-        const retryUpdates = (lkData.updates as any[]) ?? [];
-        if (retryUpdates.length > 0) {
-          const customWritableLorebookIds =
-            !isBuiltInLorebookAgent && resultAgent
-              ? resolveCustomWritableLorebookIds(resultAgent.settings)
-              : agentContext.writableLorebookIds;
-          const writableLorebookIds = customCanEditLorebooks ? customWritableLorebookIds : null;
-          const preferredTargetLorebookId =
-            !isBuiltInLorebookAgent && resultAgent
-              ? (writableLorebookIds?.[0] ?? null)
-              : typeof agentContext.memory._lorebookKeeperTargetLorebookId === "string"
-                ? (agentContext.memory._lorebookKeeperTargetLorebookId as string)
-                : null;
-          if (!customCanCreateLorebooks && !preferredTargetLorebookId && !writableLorebookIds?.length) {
-            onLorebookEffectStatus?.(result.agentId, "failed");
-            continue;
-          }
-          assertRetryActive();
-          await persistLorebookKeeperUpdates({
-            lorebooksStore,
-            chatId,
-            chatName: (chat as any).name,
-            preferredTargetLorebookId,
-            writableLorebookIds,
-            allowTargetRouting: !isBuiltInLorebookAgent || agentContext.memory._lorebookKeeperTargetIsExplicit !== true,
-            writableLorebooks: Array.isArray(agentContext.memory._writableLorebooks)
-              ? (agentContext.memory._writableLorebooks as Array<{ id: string; name: string }>)
-              : undefined,
-            writerOrder:
-              resultAgent?.isCustomAgent === true
-                ? parseLorebookWriterOrder(resultAgent.settings.newLorebookEntryOrder)
-                : undefined,
-            lorebookNamingScheme: getLorebookNamingScheme(resultAgent?.settings),
-            worldName: agentContext.characters[0]?.world ?? (chat as any).name,
-            // Anchor retried lore to the regenerated turn so message deletion
-            // can cascade it.
-            sourceAgentId: isBuiltInLorebookAgent || !resultAgent?.id ? "lorebook-keeper" : resultAgent.id,
-            sourceMessageRefs:
-              args.lorebookSourceMessageRefsByAgent?.get(result.agentId) ??
-              (retryMessageId ? [{ id: retryMessageId, swipeIndex: retrySwipeIndex ?? 0 }] : undefined),
-            updates: retryUpdates,
-            signal,
-          });
-          assertRetryActive();
-        }
-        onLorebookEffectStatus?.(result.agentId, "applied");
-      } catch (err) {
-        assertRetryActive();
-        onLorebookEffectStatus?.(result.agentId, "failed");
-        logger.error(err, "[retry-agents] Failed to apply lorebook update");
-      }
-    }
-
-    // Effects shared with normal generation (CYOA choices and the trackers so far, #9508)
+    // Effects shared with normal generation (CYOA choices, World State, the trackers, the sprite expressions, the
+    // Background agent and lorebook updates so far, #9508). Sprite expressions were validated before the SSE send;
+    // this saves them.
     await applyAgentResultEffect(result, {
       origin: "retry",
       chatId,
@@ -3714,6 +3916,9 @@ async function applyRetryResultEffects(args: {
       swipeIndex: retrySwipeIndex,
       chats,
       trackers: retryTrackerEffects,
+      sprites: retrySpriteEffects,
+      background: retryBackgroundEffects,
+      lorebook: retryLorebookEffects,
       signal,
     });
 
@@ -3732,6 +3937,7 @@ async function applyRetryResultEffects(args: {
       const usesChatIllustratorSettings =
         resultAgent?.resolved.type === "illustrator" || (!resultAgent && result.agentType === "illustrator");
       const illustratorFailureName = imagePromptAgent?.cfg.name ?? "Illustrator";
+      const galleryImages = createPendingGalleryImages(chatId);
       try {
         const illData = result.data as Record<string, unknown>;
         // Snapshot button (#4682): force generation for custom image agents only —
@@ -3863,7 +4069,6 @@ async function applyRetryResultEffects(args: {
               });
             }
           } else if (imgConnFull) {
-            const { generateImage, saveImageToDisk } = await import("../../services/image/image-generation.js");
             assertRetryActive();
             const { createGalleryStorage } = await import("../../services/storage/gallery.storage.js");
             assertRetryActive();
@@ -3988,6 +4193,8 @@ async function applyRetryResultEffects(args: {
             const referenceResolution = await resolveIllustratorCharacterReferences({
               charactersStore: chars,
               chatScope,
+              // Conversation chats have no chatScope: project the chat's own rows so a worn Form is the chat's.
+              chatProjection: { chatId, getById: chars.getById },
               characterGallery: createCharacterGalleryStorage(app.db),
               personaGallery: createPersonaGalleryStorage(app.db),
               // The same cast its clips use: the chat's characters, a character used as the user, and the persona.
@@ -4003,41 +4210,50 @@ async function applyRetryResultEffects(args: {
               fallbackToChatCharacters: false,
               includeReferenceImages: useAvatarRefs,
               includePersonaWhenMentionedInPrompt: false,
+              includeWardrobeExtras: imageConnectionTakesEntryPictures(imgConnFull),
               maxReferences: spatialLocationReferenceImage ? 5 : 6,
             });
             assertRetryActive();
             if (includeCharacterAppearance) {
-              const appearanceBlock =
-                illustratorCharacterPrompts.length > 0
-                  ? buildUncaptionedCharacterAppearanceBlock(
-                      [
-                        ...agentContext.characters.map((character) => ({
-                          name: character.name,
+              const appearanceBlock = buildIllustratorAppearanceAppendix({
+                sources: [
+                  ...agentContext.characters.map((character) => ({
+                    name: character.name,
+                    appearance:
+                      readIllustratorImageAppearanceOverride(agentContext.memory, character.id) ??
+                      character.appearance ??
+                      "",
+                  })),
+                  ...(agentContext.persona
+                    ? [
+                        {
+                          name: agentContext.persona.name,
                           appearance:
-                            readIllustratorImageAppearanceOverride(agentContext.memory, character.id) ??
-                            character.appearance ??
+                            readIllustratorImageAppearanceOverride(
+                              agentContext.memory,
+                              personaEntityId(agentContext.memory),
+                            ) ??
+                            agentContext.persona.appearance ??
                             "",
-                        })),
-                        ...(agentContext.persona
-                          ? [
-                              {
-                                name: agentContext.persona.name,
-                                appearance:
-                                  readIllustratorImageAppearanceOverride(
-                                    agentContext.memory,
-                                    personaEntityId(agentContext.memory),
-                                  ) ??
-                                  agentContext.persona.appearance ??
-                                  "",
-                              },
-                            ]
-                          : []),
-                        ...referenceResolution.appearanceSources,
-                      ],
-                      illCharacters.filter((name): name is string => typeof name === "string"),
-                      illustratorCharacterPrompts,
-                    )
-                  : referenceResolution.appearanceBlock;
+                        },
+                      ]
+                    : []),
+                  ...referenceResolution.appearanceSources,
+                ],
+                // No `characters` list at all: the writer didn't say who is visible, so the resolver's cast stands.
+                pictured: Array.isArray(illData.characters)
+                  ? illCharacters.filter((name): name is string => typeof name === "string")
+                  : null,
+                characterPrompts: illustratorCharacterPrompts,
+                wroteCaptions: Array.isArray(illData.characterPrompts) && illData.characterPrompts.length > 0,
+                resolution: referenceResolution,
+                prompt: fullPrompt,
+                // Same rule as `agentAttachesCardAppearance`: who was handed the card appearance reference.
+                writerHadAppearance:
+                  imagePromptAgent?.resolved.type === "illustrator"
+                    ? agentContext.memory._illustratorCaptionAppearanceReference === true
+                    : imagePromptAgent?.resolved.settings?.includeCharacterAppearance === true,
+              });
               if (appearanceBlock) {
                 fullPrompt += `\n\n${appearanceBlock}`;
                 logger.debug("[retry-agents] Illustrator Added appearance for characters without native captions");
@@ -4072,16 +4288,7 @@ async function applyRetryResultEffects(args: {
               (!avatarReferencesOn || imageModelGetsReferences) &&
               imageConnectionTakesEntryPictures(imgConnFull)
                 ? await readLorebookReferenceImages(
-                    (
-                      await Promise.all(
-                        (agentContext.activatedLorebookEntries ?? []).map((entry) =>
-                          lorebooksStore.getEntry(entry.id).catch(() => null),
-                        ),
-                      )
-                    ).flatMap((row) => {
-                      const entry = row as unknown as LorebookEntry | null;
-                      return entry?.images?.length ? [{ ...entry, images: entry.images }] : [];
-                    }),
+                    await retryLorebookImageEntries(agentContext, lorebooksStore),
                     6 - mergedReferenceImages.length,
                   )
                 : null;
@@ -4245,9 +4452,10 @@ async function applyRetryResultEffects(args: {
                     backend: pictureCheckBackend,
                     lines: pictureCheckLines,
                     label: "Illustrator",
-                    toDataUrl: (result) => pictureDataUrl(result.base64, result.ext),
+                    toDataUrl: generatedGalleryPictureDataUrl,
+                    discard: galleryImages.discard,
                     generate: () =>
-                      generateImage(imgModel, imgBaseUrl, imgApiKey, imgServiceHint, {
+                      galleryImages.generate(imgModel, imgBaseUrl, imgApiKey, imgServiceHint, {
                         prompt: promptSubmission.prompt,
                         negativePrompt: promptSubmission.negativePrompt || undefined,
                         model: imgModel,
@@ -4282,7 +4490,7 @@ async function applyRetryResultEffects(args: {
               assertRetryActive();
               const renderedPrompt = imageResult.effectivePrompt ?? promptSubmission.prompt;
               assertRetryActive();
-              const filePath = saveImageToDisk(chatId, imageResult.base64, imageResult.ext, { shared: true });
+              const { filePath } = imageResult;
               // A fallback connection may have rendered this variant; record
               // the connection that actually produced it.
               const effectiveImageProvider =
@@ -4294,8 +4502,8 @@ async function applyRetryResultEffects(args: {
                 prompt: renderedPrompt,
                 provider: effectiveImageProvider,
                 model: effectiveImageModel,
-                width: imgWidth,
-                height: imgHeight,
+                width: imageResult.width,
+                height: imageResult.height,
                 generation: buildChatImageGenerationRecord({
                   prompt: promptSubmission.prompt,
                   connectionId: imageResult.effectiveConnection?.connectionId ?? imgConnFull.id,
@@ -4305,9 +4513,14 @@ async function applyRetryResultEffects(args: {
                   referencePersonaId: useAvatarRefs ? referenceResolution.personaId : null,
                   locationImageId: spatialLocationReferenceImage ? retryOwnerSpatialProjection?.referenceImageId : null,
                   lorebookImagePaths: lorebookReferences?.paths,
+                  wardrobeImagePaths: useAvatarRefs ? referenceResolution.wardrobeImagePaths : [],
+                  wardrobeReplacedIds: useAvatarRefs ? referenceResolution.wardrobeReplacedIds : [],
                   seed: imageResult.seed,
+                  requestSize: { width: imgWidth, height: imgHeight },
                 }),
               });
+              if (!galleryEntry) throw new Error("Illustration gallery entry could not be saved");
+              galleryImages.keep(imageResult);
               assertRetryActive();
               await persistGeneratedImageToEntityGalleries({
                 enabled: imageSettings.autoSaveToGalleries,
@@ -4321,13 +4534,13 @@ async function applyRetryResultEffects(args: {
                 prompt: renderedPrompt,
                 provider: effectiveImageProvider,
                 model: effectiveImageModel,
-                width: imgWidth,
-                height: imgHeight,
+                width: imageResult.width,
+                height: imageResult.height,
                 signal,
               });
               assertRetryActive();
 
-              firstGalleryImageId ??= (galleryEntry as { id?: string } | null)?.id ?? null;
+              firstGalleryImageId ??= galleryEntry.id;
               const filename = filePath.split("/").pop()!;
               const imageUrl = `/api/gallery/file/${chatId}/${encodeURIComponent(filename)}`;
               const showPicture = async () => {
@@ -4498,6 +4711,8 @@ async function applyRetryResultEffects(args: {
             error: illErr instanceof Error ? illErr.message : "Image generation failed",
           },
         });
+      } finally {
+        galleryImages.cleanup();
       }
     } else if (needsForcedSnapshotFallback(forceImageGeneration === true, result)) {
       // Snapshot button (#4682): the forced agent SUCCEEDED without a usable
@@ -4517,59 +4732,6 @@ async function applyRetryResultEffects(args: {
               "The agent completed without producing an image prompt. Check that its result type is set to Image Prompt and that its template returns a prompt when an image is requested.",
           },
         });
-      }
-    }
-
-    // ── EXPRESSION ENGINE: persist validated sprite expressions ──
-    // Validation already happened before SSE send; here we just persist to DB.
-    if (
-      retryMessageId &&
-      result.success &&
-      result.type === "sprite_change" &&
-      result.data &&
-      typeof result.data === "object"
-    ) {
-      const spriteData = result.data as { expressions?: Array<{ characterId: string; expression: string }> };
-      const exprMap: Record<string, string> = {};
-      const personaExprMap: Record<string, string> = {};
-      const userIdentityId =
-        typeof agentContext.memory._userIdentityId === "string" ? agentContext.memory._userIdentityId : null;
-      if (Array.isArray(spriteData.expressions)) {
-        for (const e of spriteData.expressions) {
-          if (
-            userIdentityId &&
-            e.characterId === userIdentityId &&
-            !agentContext.characters.some((character) => character.id === e.characterId)
-          ) {
-            personaExprMap[e.characterId] = e.expression;
-          } else {
-            exprMap[e.characterId] = e.expression;
-          }
-        }
-      }
-      try {
-        const chatsDb = createChatsStorage(app.db);
-        if (Array.isArray(spriteData.expressions)) {
-          assertRetryActive();
-          // An empty result hides sprites via the owner list without resetting their retained appearances.
-          await chatsDb.updateMessageExtraForSwipe(retryMessageId, retrySwipeIndex, {
-            ...(Object.keys(exprMap).length > 0 ? { spriteExpressions: exprMap } : {}),
-            expressionSpriteIds: spriteData.expressions.map((entry) => entry.characterId),
-          });
-          assertRetryActive();
-        }
-        if (Object.keys(personaExprMap).length > 0) {
-          const personaMessageId = await findLastUserMessageIdBefore(chatsDb, chatId, retryMessageId);
-          assertRetryActive();
-          if (personaMessageId) {
-            assertRetryActive();
-            await chatsDb.updateMessageExtra(personaMessageId, { spriteExpressions: personaExprMap });
-            assertRetryActive();
-          }
-        }
-      } catch (err) {
-        assertRetryActive();
-        logger.warn(err, "[retry-agents] Failed to persist validated sprite expressions");
       }
     }
   }
@@ -4611,6 +4773,11 @@ async function applyRetryResultEffects(args: {
         logger.info(
           "[retry-agents/illustrator-background] Skipping automatic background because the active background changed after the Illustrator decision",
         );
+        return;
+      }
+      // The pinned picture may already have been the stored one, so the check above can't see the pin.
+      if (retryPinAppliedThisTurn) {
+        logger.info("[retry-agents/illustrator-background] Skipping automatic background: a pinned place shows here");
         return;
       }
 
@@ -4764,6 +4931,8 @@ export type ActiveAgentRun = {
   backendUrl: string | null;
   messageId: string | null;
   swipeIndex: number | null;
+  /** #9999: a retry that has read the chat but not yet named its message and swipe; a swipe delete waits for it. */
+  targetPending?: boolean;
 };
 
 export async function runRetrySetupPhase<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
@@ -4930,6 +5099,7 @@ export async function registerRetryAgentsRoute(
       backendUrl: null,
       messageId: null,
       swipeIndex: null,
+      targetPending: true,
     };
     const runs = activeAgentRuns.get(chatId) ?? new Set<ActiveAgentRun>();
     runs.add(activeAgentRun);
@@ -5034,6 +5204,8 @@ export async function registerRetryAgentsRoute(
       let retrySwipeIndex = (rangeTarget ?? lastAssistant)?.activeSwipeIndex ?? 0;
       activeAgentRun.messageId = retryMessageId || null;
       activeAgentRun.swipeIndex = retryMessageId ? retrySwipeIndex : null;
+      // A backfill names its own, earlier target from this same read below; until then a swipe delete waits.
+      if (!customLorebookBackfill) activeAgentRun.targetPending = false;
 
       const activeMusicPlayerSource =
         musicPlayerEnabled === false
@@ -5112,6 +5284,7 @@ export async function registerRetryAgentsRoute(
         retrySwipeIndex = chunk.target.activeSwipeIndex ?? 0;
         activeAgentRun.messageId = retryMessageId;
         activeAgentRun.swipeIndex = retrySwipeIndex;
+        activeAgentRun.targetPending = false;
         historicalGameStateAnchor = resolveLorebookKeeperRetryAnchor(chunk.target);
         entry.resolved.settings = {
           ...entry.resolved.settings,
@@ -5179,7 +5352,6 @@ export async function registerRetryAgentsRoute(
         streaming,
         wrapFormat: retryWrapFormat,
         forceIllustratorBackgroundGeneration: isManualIllustratorBackgroundRequest,
-        forceIllustratorImageGeneration: isManualIllustratorImageRequest,
         forceCustomImageGeneration: forceImageGeneration === true,
         illustratorStillOnly,
         historicalGameStateAnchor,
@@ -5257,7 +5429,6 @@ export async function registerRetryAgentsRoute(
                 streaming,
                 wrapFormat: retryWrapFormat,
                 forceIllustratorBackgroundGeneration: isManualIllustratorBackgroundRequest,
-                forceIllustratorImageGeneration: isManualIllustratorImageRequest,
                 forceCustomImageGeneration: forceImageGeneration === true,
                 illustratorStillOnly,
                 historicalGameStateAnchor: preGenerationGameStateAnchor,
@@ -5480,8 +5651,11 @@ export async function registerRetryAgentsRoute(
       // overrides. Also outside the `characterPromptInstruction` branch, because
       // an empty instruction must not silently drop them.
       let imageAppearanceOverrides: Record<string, string> | null = null;
+      // #10009: negative image tags ride along in the same reads; only the prompt writer uses them.
+      let imageNegativeTags: Record<string, string> | null = null;
       try {
         const retryImageAppearanceOverrides: Record<string, string> = {};
+        const retryImageNegativeTags: Record<string, string> = {};
         // Fetch concurrently: this runs inside the request path and each lookup
         // touches storage, so a sequential await per character adds up on a large
         // cast. A miss or failure is a no-op (no override). Read chat-scoped, so a
@@ -5497,13 +5671,14 @@ export async function registerRetryAgentsRoute(
           // card row degrades to "no override" instead of throwing out of
           // override-building, which is a no-op for this feature.
           const charData = parseSettingsRecord(charRow.data) as Record<string, unknown>;
-          const override = readImageAppearanceOverride(
+          const charExtensions =
             charData.extensions && typeof charData.extensions === "object"
               ? (charData.extensions as Record<string, unknown>)
-              : {},
-            null,
-          );
+              : {};
+          const override = readImageAppearanceOverride(charExtensions, null);
           if (override) retryImageAppearanceOverrides[character.id] = override;
+          const negativeTags = readImageNegativeTags(charExtensions);
+          if (negativeTags) retryImageNegativeTags[character.id] = negativeTags;
         });
         // Personas are keyed by their own id so both halves stay symmetric.
         const retryPersonaIdForOverride = personaEntityId(agentContext.memory);
@@ -5516,6 +5691,15 @@ export async function registerRetryAgentsRoute(
         ) {
           retryImageAppearanceOverrides[retryPersonaIdForOverride] = retryPersonaOverride;
         }
+        const retryPersonaNegativeTags = agentContext.memory._personaImageNegativeTags;
+        if (
+          retryPersonaIdForOverride &&
+          agentContext.persona &&
+          typeof retryPersonaNegativeTags === "string" &&
+          retryPersonaNegativeTags
+        ) {
+          retryImageNegativeTags[retryPersonaIdForOverride] = retryPersonaNegativeTags;
+        }
         // #7053: a character-backed user identity keys its override by
         // `_userIdentityId`, not `_personaId`. The loop above only covers ids
         // present in `agentContext.characters`; load the row when the identity is
@@ -5524,21 +5708,24 @@ export async function registerRetryAgentsRoute(
           typeof agentContext.memory._userIdentityId === "string" ? agentContext.memory._userIdentityId : null;
         if (
           retryIdentityIdForOverride &&
-          !retryImageAppearanceOverrides[retryIdentityIdForOverride] &&
+          (!retryImageAppearanceOverrides[retryIdentityIdForOverride] ||
+            !retryImageNegativeTags[retryIdentityIdForOverride]) &&
           agentContext.memory._userIdentitySource === "character"
         ) {
           const identityRow = await chars.getById(retryIdentityIdForOverride, chatId).catch(() => null);
           const identityData = identityRow ? (parseSettingsRecord(identityRow.data) as Record<string, unknown>) : {};
-          const identityOverride = readImageAppearanceOverride(
+          const identityExtensions =
             identityData.extensions && typeof identityData.extensions === "object"
               ? (identityData.extensions as Record<string, unknown>)
-              : {},
-            null,
-          );
-          if (identityOverride) retryImageAppearanceOverrides[retryIdentityIdForOverride] = identityOverride;
+              : {};
+          const identityOverride = readImageAppearanceOverride(identityExtensions, null);
+          if (identityOverride) retryImageAppearanceOverrides[retryIdentityIdForOverride] ??= identityOverride;
+          const identityNegativeTags = readImageNegativeTags(identityExtensions);
+          if (identityNegativeTags) retryImageNegativeTags[retryIdentityIdForOverride] ??= identityNegativeTags;
         }
         imageAppearanceOverrides =
           Object.keys(retryImageAppearanceOverrides).length > 0 ? retryImageAppearanceOverrides : null;
+        imageNegativeTags = Object.keys(retryImageNegativeTags).length > 0 ? retryImageNegativeTags : null;
       } catch (error) {
         if (abortController.signal.aborted) throw error;
         logger.warn(error, "[retry-agents] Failed to resolve image appearance overrides");
@@ -5547,6 +5734,12 @@ export async function registerRetryAgentsRoute(
         agentContext.memory[IMAGE_APPEARANCE_OVERRIDES_MEMORY_KEY] = imageAppearanceOverrides;
         if (preGenerationAgentContext) {
           preGenerationAgentContext.memory[IMAGE_APPEARANCE_OVERRIDES_MEMORY_KEY] = imageAppearanceOverrides;
+        }
+      }
+      if (imageNegativeTags) {
+        agentContext.memory[IMAGE_NEGATIVE_TAGS_MEMORY_KEY] = imageNegativeTags;
+        if (preGenerationAgentContext) {
+          preGenerationAgentContext.memory[IMAGE_NEGATIVE_TAGS_MEMORY_KEY] = imageNegativeTags;
         }
       }
 
@@ -5582,18 +5775,17 @@ export async function registerRetryAgentsRoute(
               chatMetadata: chatMeta,
             }),
           );
-          if (characterPromptInstruction) {
-            const attachCardAppearance =
-              typeof chatMeta.illustratorIncludeCharacterAppearance === "boolean"
-                ? chatMeta.illustratorIncludeCharacterAppearance
-                : retryIllustratorPromptAgent.resolved.settings.includeCharacterAppearance === true;
-            agentContext.memory._illustratorCharacterPromptInstruction = characterPromptInstruction;
-            if (attachCardAppearance) agentContext.memory._illustratorCaptionAppearanceReference = true;
-            if (preGenerationAgentContext) {
-              preGenerationAgentContext.memory._illustratorCharacterPromptInstruction = characterPromptInstruction;
-              if (attachCardAppearance) preGenerationAgentContext.memory._illustratorCaptionAppearanceReference = true;
-            }
-          }
+          // The same entries as the generate route; the Illustration button's manual writer reads them too.
+          const captionMemory = illustratorCaptionMemory({
+            characterPromptInstruction,
+            attachCardAppearance: illustratorAttachesCardAppearance(
+              chatMeta,
+              retryIllustratorPromptAgent.resolved.settings,
+            ),
+            hasNegativeTags: !!imageNegativeTags,
+          });
+          Object.assign(agentContext.memory, captionMemory);
+          if (preGenerationAgentContext) Object.assign(preGenerationAgentContext.memory, captionMemory);
         } catch (error) {
           if (abortController.signal.aborted) throw error;
           logger.warn(error, "[retry-agents] Failed to resolve character prompt instruction for the prompt writer");
@@ -5832,6 +6024,7 @@ export async function registerRetryAgentsRoute(
             chatId,
             chatName: (chat as any).name,
             requireApproval: requireAgentWriteApproval,
+            revectorizeEntry: createRetryLorebookReembedder(app.db, chat, chatMeta, abortController.signal),
           });
         } catch (err) {
           if (abortController.signal.aborted) return;
@@ -5922,6 +6115,7 @@ export async function registerRetryAgentsRoute(
       }
 
       // The Background agent answers with a handle: send what the chat stores (file name or gallery URL), or nothing.
+      // The shared effect shows and saves it after the results go out, like generate (#9508).
       for (const result of results) {
         if (!result.success || result.type !== "background_change") continue;
         // A custom agent without the background permission never changes the background.
@@ -5946,23 +6140,6 @@ export async function registerRetryAgentsRoute(
         if (!bgData.chosen) {
           logger.warn('[retry-agents] Background agent chose "%s", which is not listed; ignored', handle);
           continue;
-        }
-        // Stop or disconnect: no more background writes for this retry.
-        if (abortController.signal.aborted) return;
-        const reason =
-          typeof bgData.reason === "string" ? bgData.reason.replace(/\s+/gu, " ").trim().slice(0, 200) : "";
-        try {
-          await chats.patchMetadata(chatId, {
-            background: bgData.chosen,
-            [BACKGROUND_CHOICE_NOTE_KEY]: {
-              background: bgData.chosen,
-              by: "background-agent",
-              reason,
-              at: new Date().toISOString(),
-            },
-          });
-        } catch {
-          /* the client still shows and saves the pick */
         }
       }
 

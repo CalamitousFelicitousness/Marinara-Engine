@@ -212,6 +212,13 @@ const ttsConfigBaseSchema = z.object({
   voiceAssignments: z.array(ttsVoiceAssignmentSchema).default([]),
   narratorVoiceEnabled: z.boolean().default(false),
   narratorVoice: z.string().default(""),
+  /**
+   * The narrator's own audio connection while the separate narrator voice is on (#9970). Empty, or a connection that
+   * is gone, reads narration with the speaking connection.
+   */
+  narratorSource: z.string().default(""),
+  /** The narrator's voice on `narratorSource`. Empty uses that connection's own voice. */
+  narratorSourceVoice: z.string().default(""),
   npcDefaultVoicesEnabled: z.boolean().default(false),
   npcDefaultMaleVoices: z.array(z.string()).default([]),
   npcDefaultFemaleVoices: z.array(z.string()).default([]),
@@ -289,6 +296,8 @@ export const ttsSourceProfileSchema = ttsConfigBaseSchema.pick({
   voiceAssignments: true,
   narratorVoiceEnabled: true,
   narratorVoice: true,
+  narratorSource: true,
+  narratorSourceVoice: true,
   npcDefaultVoicesEnabled: true,
   npcDefaultMaleVoices: true,
   npcDefaultFemaleVoices: true,
@@ -345,6 +354,9 @@ export type TTSConfigResponse = TTSConfig & {
   /** PocketTTS, or a source at a loopback, private-network or LAN address: listed On this device (#8921). */
   local: boolean;
 };
+
+/** The narrator connection's adapter, address, model and own voice, which narration clips are keyed by. */
+export type TTSNarratorSourceIdentity = Pick<TTSConfig, "source" | "baseUrl" | "model" | "voice">;
 
 /**
  * Projects a config onto the per-source profile fields.
@@ -498,8 +510,11 @@ export type TTSResolutionOrigin = "explicit" | "default" | "fallback" | "legacy"
 
 /** Returned by GET /api/tts/effective-config */
 export interface TTSEffectiveConfigResponse {
-  /** App-level settings merged with the resolved connection, masked for transport. */
-  config: TTSConfig;
+  /**
+   * App-level settings merged with the resolved connection, masked for transport. narratorSourceIdentity is the
+   * narrator connection while narration can be read there, and null while it reads with this connection.
+   */
+  config: TTSConfig & { narratorSourceIdentity?: TTSNarratorSourceIdentity | null };
   resolvedConnectionId: string | null;
   resolvedConnectionName: string | null;
   resolvedSource: TTSSource;

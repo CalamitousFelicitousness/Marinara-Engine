@@ -34,7 +34,8 @@ export interface ChatMessage {
   providerMetadata?: Record<string, unknown>;
   /**
    * Cache the prompt up to and including this message (Capability API 1.814). Anthropic puts a cache breakpoint
-   * here whether or not `enableCaching` is on, keeping the last four, and then adds none of its own.
+   * here whether or not `enableCaching` is on, keeping the last four, and then adds none of its own. A package call
+   * through `api.runtime.languageModels` drops it when its connection's caching is off (1.840).
    */
   cacheBreakpoint?: boolean;
 }
@@ -96,6 +97,11 @@ export interface ChatOptions {
   enableCaching?: boolean;
   /** Anthropic, Claude Subscription and Claude on OpenRouter: request a 1-hour prompt-cache TTL. */
   anthropicExtendedCacheTtl?: boolean;
+  /**
+   * Claude Subscription: the cache time a capability package call asked for (1.815). `anthropicExtendedCacheTtl`
+   * wins; with neither, Claude's default for the account applies.
+   */
+  promptCacheTtl?: "5m" | "1h";
   /** Anthropic (and Claude or Qwen on OpenRouter) cache breakpoint depth from the newest message. 0 = newest message. */
   cachingAtDepth?: number;
   /** Callback for streaming thinking/reasoning content */
@@ -250,6 +256,15 @@ export type GenerationFallbackNotice = {
     /** The HTTP status the failure came with, when it had one. */
     status?: number;
   };
+  /** The agents whose request failed over, every one of them for a batched request (#10017). */
+  agents?: GenerationFallbackAgent[];
+};
+
+export type GenerationFallbackAgent = {
+  id: string;
+  type: string;
+  name: string;
+  custom: boolean;
 };
 
 export type GenerationFallbackNotifier = (notice: GenerationFallbackNotice) => void | Promise<void>;
@@ -380,10 +395,12 @@ export interface ImageGenResult {
   ext: string;
   /** Provider seed used for this generation when known (e.g. native NovelAI). */
   seed?: number;
-  /** Actual pixel width sent/produced by the provider when adjusted (e.g. NovelAI edit canvas). */
+  /** Pixel width measured from the returned image, when readable. */
   width?: number;
-  /** Actual pixel height sent/produced by the provider when adjusted (e.g. NovelAI edit canvas). */
+  /** Pixel height measured from the returned image, when readable. */
   height?: number;
+  /** Resolved canvas sent by adapters that record their chosen request size. */
+  requestSize?: { width: number; height: number };
   /** The provider-specific prompt used when a fallback connection rendered the image. */
   effectivePrompt?: string;
   effectiveNegativePrompt?: string;

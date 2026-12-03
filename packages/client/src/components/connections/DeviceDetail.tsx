@@ -39,6 +39,7 @@ import { BuiltinTtsDetail, useBuiltinTtsState } from "./BuiltinTtsDetail";
 import { ToggleSetting } from "../panels/settings/SettingControls";
 import { ProviderIcon } from "./ProviderIcon";
 import { closeIfClean, DictationSettings, VoiceJobSettings } from "./ConnectionDefaults";
+export { preloadConnectionEditor } from "./ConnectionDefaults";
 import { Modal } from "../ui/Modal";
 import { Select } from "../ui/Select";
 import { Spinner } from "../ui/Spinner";

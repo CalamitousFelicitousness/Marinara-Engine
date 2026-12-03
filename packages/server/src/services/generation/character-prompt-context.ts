@@ -1,9 +1,18 @@
 import {
+  activeWardrobeOutfitTags,
+  activeWardrobeSpriteLink,
+  wardrobeLinkedSpriteFolderIds,
+  wardrobeOutfitChoices,
+  TRACKER_WARDROBE_DESCRIPTION_MAX,
+  type WardrobeOutfitChoice,
+  type WardrobeSpriteLink,
+  activeWardrobeOutfitText,
   formatRpgStatsForPrompt,
   nameToXmlTag,
   normalizeNameAliases,
   normalizeRpgStatPools,
   readImageAppearanceOverride,
+  readImageNegativeTags,
   resolveMacros,
   templateReferencesAnyMacro,
   type CharacterMacroProfile,
@@ -26,6 +35,7 @@ export type CharacterPromptInfo = {
   systemPrompt: string;
   backstory: string;
   appearance: string;
+  outfit?: string;
   /** For the {{publicFace}} macro only; never part of the character's own card. */
   publicFace: string;
   /**
@@ -35,6 +45,20 @@ export type CharacterPromptInfo = {
    * macros and the card-evolution-auditor keep reading the normal appearance.
    */
   imageAppearanceOverride?: string;
+  /** The worn outfit's tag segment inside the override, so the prompt writer can label it (#10061). */
+  wardrobeOutfitTags?: { name: string; tags: string } | null;
+  /** The sprite folder the worn Form or Outfit links (#10076); the Expression Engine picks from it first, only from it for a Form. */
+  wardrobeSpriteLink?: WardrobeSpriteLink | null;
+  /** Every sprite folder the wardrobe links, worn or not (#10095): unworn ones stay out of a plain roll. */
+  wardrobeSpriteFolderIds?: string[];
+  /** The card's Outfits and Forms and the worn ones' ids, for a tracker that changes them (#10134, #10153). */
+  wardrobeOutfits?: WardrobeOutfitChoice[];
+  wardrobeOutfitId?: string | null;
+  wardrobeOutfitIsDefault?: boolean;
+  wardrobeForms?: WardrobeOutfitChoice[];
+  wardrobeFormId?: string | null;
+  /** Negative image tags (#10009), under the same checkmark as the override. Image path only. */
+  imageNegativeTags?: string;
   mesExample: string;
   firstMes: string;
   postHistoryInstructions: string;
@@ -153,6 +177,7 @@ export async function loadCharacterPromptInfo({
     }
     scenario = cardPromptText(scenario);
     const description = cardPromptText(charData.description);
+    const outfitChoices = wardrobeOutfitChoices(charData, TRACKER_WARDROBE_DESCRIPTION_MAX);
     charInfo.push({
       id: cid,
       name: charData.name ?? "Unknown",
@@ -164,8 +189,18 @@ export async function loadCharacterPromptInfo({
       systemPrompt: cardPromptText(charData.system_prompt),
       backstory: cardPromptText(charData.extensions?.backstory),
       appearance: cardPromptText(charData.extensions?.appearance),
+      outfit: activeWardrobeOutfitText(charData),
       publicFace: cardPromptText(charData.extensions?.publicFace),
       imageAppearanceOverride: readImageAppearanceOverride(charData.extensions, null) ?? undefined,
+      wardrobeOutfitTags: activeWardrobeOutfitTags(charData),
+      wardrobeSpriteLink: activeWardrobeSpriteLink(charData),
+      wardrobeSpriteFolderIds: wardrobeLinkedSpriteFolderIds(charData),
+      wardrobeOutfits: outfitChoices.outfits,
+      wardrobeOutfitId: outfitChoices.wornOutfitId,
+      wardrobeOutfitIsDefault: outfitChoices.wornOutfitIsDefault,
+      wardrobeForms: outfitChoices.forms,
+      wardrobeFormId: outfitChoices.wornFormId,
+      imageNegativeTags: readImageNegativeTags(charData.extensions) ?? undefined,
       mesExample: cardPromptText(charData.mes_example),
       firstMes: cardPromptText(charData.first_mes),
       postHistoryInstructions: cardPromptText(charData.post_history_instructions),
@@ -192,6 +227,7 @@ export function buildCharacterMacroProfilesById(charInfo: CharacterPromptInfo[])
         personality: character.personality,
         backstory: character.backstory,
         appearance: character.appearance,
+        outfit: character.outfit,
         publicFace: character.publicFace,
         scenario: character.scenario,
         example: character.mesExample,
@@ -317,6 +353,7 @@ export function injectIdentityFallbackMessages(args: {
         scenario: character.scenario,
         backstory: character.backstory,
         appearance: character.appearance,
+        outfit: character.outfit,
         publicFace: character.publicFace,
         example: character.mesExample,
         systemPrompt: character.systemPrompt,

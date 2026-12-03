@@ -26,6 +26,8 @@ import {
   LOCATION_BACKGROUND_PIN_SHOWN_KEY,
   type LocationBackgroundPin,
   backgroundTimeOfDay,
+  AUDIO_MIME_MAP,
+  getRoleplaySoundSource,
 } from "@marinara-engine/shared";
 import {
   GAME_STARTING_GEAR_TAKEN_KEY,
@@ -143,6 +145,7 @@ import {
   type AdvancedMemorySnapshot,
 } from "../services/generation/advanced-memory-context.js";
 import { measureContextBudget } from "../services/llm/base-provider.js";
+import { localAbortAddress, sendLocalAbort } from "../services/llm/local-context-limit.js";
 import {
   resolveAdvancedMemoryPrompt,
   createAdvancedMemoryPlacement,
@@ -194,7 +197,6 @@ import {
   isAgentAvailableInChatMode,
   isAgentConfigDeleted,
   isExternallyImportedAgent,
-  normalizeAgentPhaseValue,
   normalizeAgentPromptTemplateSelectionMap,
   normalizeManualTrackerAgentTypes,
   applyTrackerFieldLocksToGameStatePatch,
@@ -222,7 +224,6 @@ import {
   normalizeTextForMatch,
   formatSpeakerTag,
   SPEAKER_CLOSE_TAG,
-  parseGroupedSpeakerSegments,
   stripLeadingMessageTimestamps,
   parseManagedGenerationParameterDefinitions,
   estimateTextTokens,
@@ -285,8 +286,8 @@ import {
 } from "../services/spatial-context/state-resolution.js";
 import { createConnectionsStorage } from "../services/storage/connections.storage.js";
 import {
-  buildManualIllustratorCharacterPromptInstruction,
-  writeManualIllustratorPromptPlan,
+  runManualIllustratorRequest,
+  withCommandSourceReply,
 } from "../services/generation/illustrator-manual-prompt-generation.js";
 import {
   isRoleplayCommandEnabled,
@@ -485,11 +486,14 @@ import {
   newestPictureAlreadyShows,
   normalizePictureCheckMode,
   parsePictureCheckLines,
-  pictureDataUrl,
   resolvePictureDecisionBackend,
   type PictureCheckLine,
 } from "../services/decision/picture-decisions.js";
 import { resolveGalleryImagePath } from "../services/image/gallery-image-path.js";
+import {
+  createPendingGalleryImages,
+  generatedGalleryPictureDataUrl,
+} from "../services/image/gallery-image-generation.js";
 import { reuseLibraryBackgroundByLooking } from "../services/generation/background-reuse-by-looking.js";
 import { isSentSelfieAttachment } from "../services/generation/prompt-attachments.js";
 import { createAppSettingsStorage } from "../services/storage/app-settings.storage.js";
@@ -544,8 +548,10 @@ import { persistGeneratedImageToEntityGalleries } from "../services/image/genera
 import { resolveImageConnectionFallback } from "../services/generation/media-connection-fallback.js";
 import {
   buildIllustratorImageAppearanceOverrides,
-  buildUncaptionedCharacterAppearanceBlock,
+  buildIllustratorImageNegativeTags,
+  buildIllustratorAppearanceAppendix,
   IMAGE_APPEARANCE_OVERRIDES_MEMORY_KEY,
+  IMAGE_NEGATIVE_TAGS_MEMORY_KEY,
   personaEntityId,
   readCharacterPrompts,
   readIllustratorImageAppearanceOverride,
@@ -593,6 +599,7 @@ import {
   effectiveAgentPromptTemplate,
   executeAgent,
   normalizeAgentContextSize,
+  normalizeAuthorNotesDepth,
   renderAgentPromptTemplate,
   resolveAgentResultType,
   type AgentExecConfig,
@@ -608,6 +615,8 @@ import {
   illustratorRequestedBackground,
   illustratorTrackerLocationChanged,
   resolveIllustratorImageConnectionId,
+  illustratorAttachesCardAppearance,
+  illustratorCaptionMemory,
   resolveIllustratorCharacterPromptInstruction,
   resolveIllustratorPromptStyle,
 } from "../services/generation/illustrator-background-generation.js";
@@ -631,7 +640,6 @@ import {
 import {
   loadGalleryBackgroundPins,
   locationBackgroundPinsApply,
-  pinnedBackgroundMetadataPatch,
   pinnedSceneBackground,
 } from "../services/generation/location-background-pins.js";
 import {
@@ -643,7 +651,12 @@ import {
   resolveBackgroundAgentChoice,
   type BackgroundAgentCandidate,
 } from "../services/generation/background-agent-candidates.js";
-import { parseDirectMessageCommands, type CharacterCommand } from "../services/conversation/character-commands.js";
+import {
+  parseCharacterCommands,
+  parseDirectMessageCommands,
+  parseMergedSpeakerSegments,
+  type CharacterCommand,
+} from "../services/conversation/character-commands.js";
 import {
   buildIllustratorPromptSources,
   suppressesReferencePromptLine,
@@ -828,7 +841,6 @@ import {
   getLorebookKeeperAutomaticTarget,
   getLorebookKeeperSettings,
   loadLorebookKeeperExistingEntries,
-  persistLorebookKeeperUpdates,
   resolveLorebookKeeperTarget,
   tryClaimCustomLorebookReadBehindRun,
 } from "./generate/lorebook-keeper-utils.js";
@@ -905,7 +917,11 @@ import {
   shouldRunDirectorSecretPlotMaintenance,
 } from "../services/generation/director-secret-plot-runtime.js";
 import { applyPromptPatchOperations } from "../services/generation/prompt-patch-runtime.js";
-import { applyAgentResultEffect, type TrackerEffectTarget } from "../services/generation/agent-result-effects/index.js";
+import {
+  applyAgentResultEffect,
+  type BackgroundEffectTarget,
+  type TrackerEffectTarget,
+} from "../services/generation/agent-result-effects/index.js";
 import {
   defaultGenerationParameterValues,
   presetGenerationParameterValues,
@@ -1093,7 +1109,11 @@ import {
   promptPreviewForAgents,
   resolveCustomWritableLorebookIds,
 } from "../services/generation/agent-prompt-runtime.js";
-import { resolveAgentPipelineAgents, resolveEffectiveAgentSettings } from "../services/generation/agent-resolution.js";
+import {
+  isCharacterActivityAgent,
+  resolveAgentPipelineAgents,
+  resolveEffectiveAgentSettings,
+} from "../services/generation/agent-resolution.js";
 import { createReplyFallbackNotifier } from "./generate/fallback-notification.js";
 import {
   applyChatModelOverride,
@@ -1170,6 +1190,7 @@ import {
   isAgentWriteApprovalEnvelope,
   stampLorebookWriteApprovalSource,
 } from "./generate/agent-write-approval.js";
+import { pickFromRandomPool } from "../services/connections/random-pool.js";
 
 const PROFESSOR_MARI_INTERNAL_CHAT_MARKER = "professor-mari";
 const INDIVIDUAL_CONVERSATION_LOREBOOK_TOKEN = "__MARINARA_INDIVIDUAL_CONVERSATION_LOREBOOK__";
@@ -1379,7 +1400,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
   const activeGenerations =
     (app as unknown as { activeGenerations?: Map<string, ActiveGeneration> }).activeGenerations ??
     new Map<string, ActiveGeneration>();
-  const activeAgentRuns = new Map<string, Set<ActiveGeneration>>();
+  // Shared with sibling routes like activeGenerations: deleting a swipe cancels agents still working for it (#9999).
+  const activeAgentRuns =
+    (app as unknown as { activeAgentRuns?: Map<string, Set<ActiveGeneration>> }).activeAgentRuns ??
+    new Map<string, Set<ActiveGeneration>>();
   const activeCustomLorebookReadBehindRuns = new Set<string>();
 
   /**
@@ -1821,7 +1845,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         releaseActiveGeneration();
         return rejectGenerationOutput(reply, 400, { error: "No connections are marked for the random pool" });
       }
-      const picked = pool[Math.floor(Math.random() * pool.length)];
+      const picked = pickFromRandomPool(pool);
       connId = picked.id;
     }
 
@@ -1847,7 +1871,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           releaseActiveGeneration();
           return rejectGenerationOutput(reply, 400, { error: "No connections are marked for the random pool" });
         }
-        const picked = pool[Math.floor(Math.random() * pool.length)];
+        const picked = pickFromRandomPool(pool);
         connId = picked.id;
       }
       conn = connId ? await resolveGenerationConnection(connId) : null;
@@ -1963,7 +1987,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       abortController.abort();
       return rejectGenerationOutput(reply, 409, { error: "Generation ownership changed during setup" });
     }
-    activeGeneration.backendUrl = baseUrl;
+    // Stop also asks a self-hosted server to end the reply; no other service gets that request.
+    activeGeneration.backendUrl = localAbortAddress({ ...conn, baseUrl });
 
     // Set up SSE headers
     startSseReply(reply, { "X-Accel-Buffering": "no" });
@@ -2264,6 +2289,13 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         chatMessages = chatMessages.filter((m: any) => m.id !== input.regenerateMessageId);
         lorebookKeeperMessages = lorebookKeeperMessages.filter((m: any) => m.id !== input.regenerateMessageId);
       }
+      // #9999: until its new swipe is saved, the reply being regenerated still sits on the swipe it replaces, so every
+      // lore read in this request treats it as having none: lore that reply's agents wrote must not steer its
+      // replacement, reach an agent as known, or be written back under the new swipe. Once the new swipe is saved it
+      // is the one that holds (set where the reply is saved), even if the user swipes back while agents still run.
+      const loreSwipeOverride = input.regenerateMessageId
+        ? new Map<string, number>([[input.regenerateMessageId, -1]])
+        : undefined;
 
       const regenerateContextCutoff =
         input.regenerateMessageId && typeof regenMsg?.createdAt === "string" ? regenMsg.createdAt : null;
@@ -2680,12 +2712,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           chatCharacterIds: parseJsonField<string[]>(chat.characterIds, []),
         });
         effectiveAgentSettingsById.set(agent.id, settings);
-        const isCharacterActivityAgent =
-          !BUILT_IN_AGENTS.some((builtIn) => builtIn.id === agent.type) &&
-          normalizeAgentPhaseValue(agent.phase) === "pre_generation" &&
-          settings.resultType === "character_activity_update" &&
-          customAgentHasCapability(settings, "manage_chat_characters");
-        (isCharacterActivityAgent ? characterActivityAgentConfigs : pipelineConfiguredPromptAgents).push(agent);
+        (isCharacterActivityAgent(agent.type, agent.phase, settings)
+          ? characterActivityAgentConfigs
+          : pipelineConfiguredPromptAgents
+        ).push(agent);
       }
       const activeAgentOrder = new Map(chatActiveAgentIds.map((agentId, index) => [agentId, index]));
       characterActivityAgentConfigs.sort(
@@ -2856,6 +2886,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         backstory?: string;
         appearance?: string;
         publicFace?: string;
+        outfit?: string;
+        currentWardrobe?: string;
+        wardrobeTriggers?: string;
       } = {};
       let persona: Awaited<ReturnType<typeof resolveChatUserIdentity>> = null;
       // ── Game mode: apply segment edit overlays to message content ──
@@ -2912,6 +2945,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           backstory: cardPromptText(identity.backstory),
           appearance: cardPromptText(identity.appearance),
           publicFace: cardPromptText(identity.publicFace),
+          outfit: identity.outfit,
+          currentWardrobe: identity.currentWardrobe.join("\n"),
+          wardrobeTriggers: JSON.stringify(identity.wardrobeTriggers),
         };
       }
       const userIdentityId = identity?.id ?? null;
@@ -3135,6 +3171,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                     personality: personaFields.personality,
                     backstory: personaFields.backstory,
                     appearance: personaFields.appearance,
+                    outfit: personaFields.outfit,
+                    wardrobeOutfitTags: persona?.wardrobeOutfitTags ?? null,
                     scenario: personaFields.scenario,
                     publicFace: personaFields.publicFace,
                   }
@@ -3144,10 +3182,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               app.db,
               input.chatId,
               characterActivityAgents.flatMap((agent) => [agent.promptTemplate, JSON.stringify(agent.settings)]),
+              loreSwipeOverride,
             ),
             writableLorebookIds: null,
             chatSummary: null,
             authorNotes: typeof chatMeta.authorNotes === "string" ? chatMeta.authorNotes : null,
+            authorNotesDepth: normalizeAuthorNotesDepth(chatMeta.authorNotesDepth),
             streaming: input.streaming,
             agentProgress: (event) => sendSseEvent(reply, { type: "agent_progress", data: event }),
             agentTrace: (trace) => {
@@ -3750,6 +3790,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             resolvedPreset ? JSON.stringify(resolvedPreset) : "",
           ],
           nameCharacterReferences: !(presetId && resolvedPreset && chatMode !== "conversation" && chatMode !== "game"),
+          swipeOverride: loreSwipeOverride,
         });
         const referencedCharacterIds = new Set(Object.keys(promptMacroContext.characterReferences ?? {}));
         const conversationMacroFieldsByCharacterId = new Map<string, NonNullable<MacroContext["convoFields"]>>();
@@ -4100,6 +4141,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             activeLorebookIds: chatActiveLorebookIds,
             excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
             excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+            swipeOverride: loreSwipeOverride,
             tokenBudget: resolveLorebookTokenBudget(chatMeta),
             chatEmbedding: chatContextEmbedding,
             semanticEmbeddingsByLorebookId: lorebookSemanticEmbeddingsById,
@@ -4150,6 +4192,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             rememberCharacterPostHistory,
             impersonatePublicFaces,
             promptCardTexts,
+            resolveCharacterAdvancedPromptIds(characterIds, chatMode, chatMeta),
+            toLorebookScanMessages(),
           );
           if (entries.length > 0) {
             finalMessages = injectAtDepth(finalMessages, entries);
@@ -4319,6 +4363,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             forcedLorebookEntryIds: ownerSpatialProjection?.lorebookEntryIds ?? [],
             excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
             excludedLorebookSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+            swipeOverride: loreSwipeOverride,
             lorebookTokenBudget: resolveLorebookTokenBudget(chatMeta),
             chatEmbedding: chatContextEmbedding,
             semanticEmbeddingsByLorebookId: lorebookSemanticEmbeddingsById,
@@ -4921,6 +4966,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               ownerSpatialProjection?.ownerMode === "roleplay" ? ownerSpatialProjection.lorebookEntryIds : [],
             excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
             excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+            swipeOverride: loreSwipeOverride,
             tokenBudget: resolveLorebookTokenBudget(chatMeta),
             chatEmbedding: chatContextEmbedding,
             semanticEmbeddingsByLorebookId: lorebookSemanticEmbeddingsById,
@@ -5193,6 +5239,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           activeMusicPlayerSource,
           chatMetadata: chatMeta,
           chatCharacterIds: allCharacterIds,
+          chatConnectionName: conn.name,
           onFallback,
           resolveBaseUrl,
         });
@@ -5283,6 +5330,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   characterSheetImageId:
                     typeof persona.characterSheetImageId === "string" ? persona.characterSheetImageId : null,
                   useCharacterSheetAsReference: persona.useCharacterSheetAsReference,
+                  nameAliases: persona.nameAliases ?? [],
+                  wardrobeImages: persona.wardrobeReferenceImages,
                 }
               : null,
         });
@@ -5354,6 +5403,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           character.systemPrompt = resolveCharacterPromptText(character.systemPrompt);
           character.backstory = resolveCharacterPromptText(character.backstory);
           character.appearance = resolveCharacterPromptText(character.appearance);
+          // Resolved like Appearance, which ends with it, so the writer can still split the outfit off.
+          if (character.outfit) character.outfit = resolveCharacterPromptText(character.outfit);
           character.mesExample = resolveCharacterPromptText(character.mesExample);
           character.firstMes = resolveCharacterPromptText(character.firstMes);
         }
@@ -5680,6 +5731,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   ownerSpatialProjection?.ownerMode === "game" ? ownerSpatialProjection.lorebookEntryIds : [],
                 excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
                 excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+                swipeOverride: loreSwipeOverride,
                 tokenBudget: resolveLorebookTokenBudget(chatMeta),
                 chatEmbedding: chatContextEmbedding,
                 semanticEmbeddingsByLorebookId: lorebookSemanticEmbeddingsById,
@@ -6121,6 +6173,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             characterSprites: gmCtx.characterSprites,
             language: gmCtx.language,
             rating: gmCtx.rating,
+            ratingGuidelines: gmCtx.ratingGuidelines,
             storyStyle: gmCtx.storyStyle,
             contentBoundaries: gmCtx.contentBoundaries,
             enableQuickTimeEvents: gmCtx.enableQuickTimeEvents,
@@ -6540,13 +6593,16 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         // Auto-enable speaker colors for conversation mode groups (system prompt already requests tags)
         const groupSpeakerColors = chatMeta.groupSpeakerColors === true || (chatMode === "conversation" && isGroupChat);
         const groupTurnPromptEnabled = chatMeta.groupTurnPromptEnabled !== false;
-        const restrictMergedResponders =
+        // A new merged Conversation group reply goes through the responder filter even when everyone was available,
+        // as a character can be put into a Scene while the provider call runs (#10131). The model is told who may
+        // respond only when someone was already unavailable before the call.
+        const filtersMergedResponders =
           chatMode === "conversation" &&
           isGroupChat &&
           groupChatMode === "merged" &&
           !input.impersonate &&
-          !input.regenerateMessageId &&
-          availableGroupCharacters.length < charInfo.length;
+          !input.regenerateMessageId;
+        const restrictMergedResponders = filtersMergedResponders && availableGroupCharacters.length < charInfo.length;
 
         if (isGroupChat && chatMode !== "conversation") {
           // Keep one concrete tagged assistant example while trimming redundant
@@ -6743,8 +6799,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           filterSourceLorebookIds: filterChatActiveLorebookSourceIdsForPrompt,
           gameState: gameState as GameStateForScanning | null,
           generationTriggers: lorebookGenerationTriggers,
+          // #9999: agents read lore as the active swipes do, not what a swiped-away reply wrote.
           listEntriesByLorebookIds: async (sourceIds) =>
-            (await lorebooksStore.listEntriesByLorebooks(sourceIds)) as LorebookEntry[],
+            (await lorebooksStore.withActiveSwipes(
+              await lorebooksStore.listEntriesByLorebooks(sourceIds),
+              loreSwipeOverride,
+            )) as LorebookEntry[],
           listLorebooks: async () => (await lorebooksStore.list()) as unknown as Lorebook[],
           resolveContent: (value) => resolvePromptMacrosForLorebook(value).content,
           signal: generationSignal,
@@ -6785,10 +6845,13 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             personaName !== "User"
               ? {
                   name: personaName,
+                  ...(persona?.nameAliases?.length ? { nameAliases: persona.nameAliases } : {}),
                   description: resolvePersonaPromptText(personaDescription) ?? "",
                   personality: resolvePersonaPromptText(personaFields.personality) || undefined,
                   backstory: resolvePersonaPromptText(personaFields.backstory) || undefined,
                   appearance: resolvePersonaPromptText(personaFields.appearance) || undefined,
+                  outfit: resolvePersonaPromptText(personaFields.outfit) || undefined,
+                  wardrobeOutfitTags: persona?.wardrobeOutfitTags ?? null,
                   scenario: resolvePersonaPromptText(personaFields.scenario) || undefined,
                   publicFace: resolvePersonaPromptText(personaFields.publicFace) || undefined,
                   ...(persona?.personaStats
@@ -6833,6 +6896,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           writableLorebookIds: null,
           chatSummary: shouldAttachSummariesToAgents(chatMode, chatMeta) ? activeChatSummary : null,
           authorNotes: authorNotes || null,
+          authorNotesDepth: normalizeAuthorNotesDepth(chatMeta.authorNotesDepth),
           activatedLorebookEntries: lorebookScanSnapshot.activatedEntries.map((entry) => ({
             id: entry.id,
             name: entry.name,
@@ -7002,6 +7066,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // leaving it unset when the override is cleared would let a stale
           // value survive on a reused memory object.
           agentContext.memory._personaImageAppearanceOverride = identity?.imageAppearanceOverride ?? "";
+          agentContext.memory._personaImageNegativeTags = identity?.imageNegativeTags ?? "";
         }
         if (userIdentityId) {
           agentContext.memory._userIdentityId = userIdentityId;
@@ -7102,6 +7167,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         if (imageAppearanceOverrides) {
           agentContext.memory[IMAGE_APPEARANCE_OVERRIDES_MEMORY_KEY] = imageAppearanceOverrides;
         }
+        // #10009: only the prompt writer reads these, beside the appearance reference.
+        const imageNegativeTags = buildIllustratorImageNegativeTags(charInfo, {
+          id: userIdentityId,
+          imageNegativeTags: identity?.imageNegativeTags || undefined,
+        });
+        if (imageNegativeTags) agentContext.memory[IMAGE_NEGATIVE_TAGS_MEMORY_KEY] = imageNegativeTags;
 
         const illustratorPromptAgent = resolvedAgents.find((agent) => agent.type === "illustrator");
         if (illustratorPromptAgent) {
@@ -7124,14 +7195,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               chatMode: requestChatMode,
               chatMetadata: chatMeta,
             });
-            if (characterPromptInstruction) {
-              agentContext.memory._illustratorCharacterPromptInstruction = characterPromptInstruction;
-              const attachCardAppearance =
-                typeof chatMeta.illustratorIncludeCharacterAppearance === "boolean"
-                  ? chatMeta.illustratorIncludeCharacterAppearance
-                  : illustratorPromptAgent.settings.includeCharacterAppearance === true;
-              if (attachCardAppearance) agentContext.memory._illustratorCaptionAppearanceReference = true;
-            }
+            Object.assign(
+              agentContext.memory,
+              illustratorCaptionMemory({
+                characterPromptInstruction,
+                attachCardAppearance: illustratorAttachesCardAppearance(chatMeta, illustratorPromptAgent.settings),
+                hasNegativeTags: !!imageNegativeTags,
+              }),
+            );
           } catch (error) {
             logger.warn(error, "[illustrator] Failed to resolve character prompt instruction for the prompt writer");
           }
@@ -7187,7 +7258,11 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // ── Feed existing target-lorebook entries to the agent for deduplication ──
           if (resolvedAgents.some((a) => a.type === "lorebook-keeper")) {
             try {
-              const existingEntries = await loadLorebookKeeperExistingEntries(lorebooksStore, targetLorebookId);
+              const existingEntries = await loadLorebookKeeperExistingEntries(
+                lorebooksStore,
+                targetLorebookId,
+                loreSwipeOverride,
+              );
               if (existingEntries.length > 0) {
                 agentContext.memory._existingLorebookEntries = existingEntries;
               }
@@ -7215,7 +7290,11 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }> = [];
             for (const char of agentContext.characters) {
               if (restrictToSelectedSprites && !selectedSpriteIds.has(char.id)) continue;
-              const sprites = listCharacterSprites(char.id);
+              // #10076: the worn Form's or Outfit's sprite folder comes first.
+              const sprites = listCharacterSprites(char.id, {
+                link: char.wardrobeSpriteLink,
+                linkedFolderIds: char.wardrobeSpriteFolderIds,
+              });
               if (!sprites) continue;
               const spriteCharacter = buildAvailableSpriteCharacter(char.id, char.name, sprites, spriteDisplayModes);
               if (spriteCharacter) perChar.push(spriteCharacter);
@@ -7231,7 +7310,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               includePersonaSprite &&
               !perChar.some((entry) => entry.characterId === userIdentityId)
             ) {
-              const sprites = listCharacterSprites(userIdentityId);
+              const sprites = listCharacterSprites(userIdentityId, {
+                link: persona?.wardrobeSpriteLink,
+                linkedFolderIds: persona?.wardrobeSpriteFolderIds,
+              });
               if (sprites) {
                 const spritePersona = buildAvailableSpriteCharacter(
                   userIdentityId,
@@ -7429,7 +7511,11 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             });
             const sourceIds = await filterChatActiveLorebookSourceIdsForPrompt(rawSourceIds, source);
             if (sourceIds.length > 0) {
-              const entries = await lorebooksStore.listEntriesByLorebooks(sourceIds);
+              // #9999: as the active swipes read it, like the prompt.
+              const entries = await lorebooksStore.withActiveSwipes(
+                await lorebooksStore.listEntriesByLorebooks(sourceIds),
+                loreSwipeOverride,
+              );
               const activeEntries = entries.filter((e: any) => e.enabled !== false);
               if (activeEntries.length > 0) {
                 const formatted = activeEntries
@@ -7495,7 +7581,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             });
             const sourceIds = await filterChatActiveLorebookSourceIdsForPrompt(rawSourceIds, source);
             if (sourceIds.length > 0) {
-              const entries = (await lorebooksStore.listEntriesByLorebooks(sourceIds)) as LorebookEntry[];
+              // #9999: as the active swipes read it, like the prompt: an entry a swiped-away reply wrote is not a
+              // candidate, and one it rewrote reads as its earlier version.
+              const entries = (await lorebooksStore.withActiveSwipes(
+                await lorebooksStore.listEntriesByLorebooks(sourceIds),
+                loreSwipeOverride,
+              )) as LorebookEntry[];
               // Honor per-chat entry state overrides — a user can disable an entry for
               // this chat without touching the global lorebook, and ephemeral entries
               // carry per-chat countdown state. Mirrors the projection the standard
@@ -7622,11 +7713,17 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           if (historical) return [{ id: historical.messageId, swipeIndex: historical.swipeIndex }];
           if (agent.type === "lorebook-keeper" && lorebookKeeperProcessedMessageRef)
             return [lorebookKeeperProcessedMessageRef];
+          // #9999: a regenerated reply's new swipe counts from when it is saved (the override switches to it there).
+          const regeneratedSwipe = input.regenerateMessageId
+            ? (loreSwipeOverride?.get(input.regenerateMessageId) ?? -1)
+            : -1;
           return [
             ...(currentTurnUserMessageId ? [{ id: currentTurnUserMessageId, swipeIndex: null }] : []),
             ...(currentIterationSavedMsg?.id
               ? [{ id: currentIterationSavedMsg.id, swipeIndex: lastSavedSwipeIndex ?? 0 }]
-              : []),
+              : regeneratedSwipe >= 0
+                ? [{ id: input.regenerateMessageId!, swipeIndex: regeneratedSwipe }]
+                : []),
           ];
         };
         const markLorebookResultForApproval = (result: AgentResult): AgentResult => {
@@ -7847,6 +7944,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           baseToolExecutionContext,
           updateChatMetadataForTools,
           finalizeLorebookWrites,
+          applyHeldLorebookWrites,
         } = await resolveGenerationTools({
           requestBody: input as Record<string, unknown>,
           // A message-box draft runs no tools, so nothing changes before it is sent.
@@ -7872,6 +7970,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           agentContext,
           responderInput: responderToolInput,
           getLorebookSourceMessageRefs,
+          swipeOverride: loreSwipeOverride,
           emitMetadataPatch: (patch) => sendSseEvent(reply, { type: "metadata_patch", data: patch }),
           // Game Mode rolls its dice for real. This does not turn the chat's tool toggle on —
           // only roll_dice is attached, and everything keyed on enableChatTools stays quiet.
@@ -7882,6 +7981,25 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // `gameDiceToolAutoAttached` above, which the format reminder reads from too.
           autoAttachToolNames: gameDiceToolAutoAttached ? GAME_MODE_AUTO_ATTACH_TOOL_NAMES : [],
         });
+        // #9999: the regenerate saved `savedMsg`'s new swipe. Lore reads take it from here on, agents still working for
+        // the swipe it replaced stop (they would write that swipe's lore after this request's agents wrote the new
+        // one's), and the lore writes held for it are written under it. A regenerate that stops, fails or is refused
+        // before this point cancels nothing and writes none of them.
+        const regeneratedSwipeSaved = async (savedMsg: { id?: unknown } | null | undefined, swipeIndex: unknown) => {
+          const messageId = input.regenerateMessageId;
+          if (!loreSwipeOverride || !messageId || savedMsg?.id !== messageId || typeof swipeIndex !== "number") return;
+          loreSwipeOverride.set(messageId, swipeIndex);
+          for (const run of activeAgentRuns.get(input.chatId) ?? []) {
+            if (run.messageId !== messageId) continue;
+            logger.info(
+              "[agents] Cancelling work for %s:%d, replaced by its regenerate",
+              messageId,
+              run.swipeIndex ?? 0,
+            );
+            run.abortController.abort();
+          }
+          await applyHeldLorebookWrites();
+        };
         const eligiblePipelineAgents: typeof pipelineAgents = [];
         for (const agent of pipelineAgents) {
           const readBehindMessages = getCustomLorebookReadBehindMessages(agent.settings);
@@ -7970,6 +8088,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             },
             namedCards: readWriterReferenceNames(memory),
             cast: illustratorCast(),
+            lorebookImageEntries: async () => lorebookPromptScanResult?.imageEntries,
             references: {
               charactersStore: chars,
               chatScope:
@@ -10478,6 +10597,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 activity.error = HTML_ARTIFACT_LIMIT_ERROR;
               if (
                 command.type === "html" ||
+                // A sound's place lets text to speech play it at that point of the reading (#10011).
+                command.type === "sound" ||
                 (command.type === "illustrate" && chatMeta.roleplayIllustrateInline === true)
               ) {
                 // Saved like a whisper's place, so edits keep the result next to the same text.
@@ -10561,53 +10682,111 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               contentReplaced = true;
             }
           }
-          if (restrictMergedResponders) {
-            const speakerNames = (character: { id: string; name: string }) =>
-              [character.name, groupResponderName(character.id)].map(normalizeTextForMatch).filter(Boolean);
+          // The names a merged reply may write each character under: every card name, then every Conversation display
+          // name. The responder filter and command attribution both read this list. A card name comes first, so a
+          // display name that equals another character's card name does not take it over (#10131).
+          const mergedSpeakerNames = [
+            ...charInfo.map(({ id, name }) => ({ id, name })),
+            ...charInfo.map(({ id }) => ({ id, name: groupResponderName(id) })),
+          ];
+          // The command parse below runs only then, so the filter takes commands out of kept text only then.
+          const parsesReplyCommands = conversationCommandsEnabled && !input.impersonate;
+          // When the filter keeps text an unavailable speaker owns, the implicit-selfie recovery reads only the rest.
+          let selfieRecoveryText: string | undefined;
+          if (filtersMergedResponders) {
+            // Who may reply was decided before the provider call. A character put into a Scene while it ran is
+            // unavailable too, so the roster is read again here, once, for the cut and for its notices (#10131).
+            const sceneBusyIds = new Set(
+              await resolveSceneBusyCharacterIds(chats, input.chatId, undefined, {
+                userReply: input.autonomous !== true,
+              }),
+            );
+            const namesOf = (matches: (characterId: string) => boolean) =>
+              new Set(
+                mergedSpeakerNames
+                  .filter(({ id }) => matches(id))
+                  .map(({ name }) => normalizeTextForMatch(name))
+                  .filter(Boolean),
+              );
             // A shared display name stays unavailable if any matching character is busy.
-            const unavailableNames = new Set(
-              charInfo.filter((character) => !isAvailableGroupResponder(character.id)).flatMap(speakerNames),
-            );
-            const segments = parseGroupedSpeakerSegments(
+            const unavailableNames = namesOf((id) => !isAvailableGroupResponder(id) || sceneBusyIds.has(id));
+            // Tags and the `Name:` lines outside them, split as command attribution splits them.
+            const { source: spanSource, segments } = parseMergedSpeakerSegments(
               stripLeadingMessageTimestamps(fullResponse),
-              new Set(charInfo.flatMap(speakerNames)),
+              namesOf(() => true),
             );
-            const blockedSpeakers = (segments ?? []).flatMap(({ speaker }) =>
-              speaker && unavailableNames.has(normalizeTextForMatch(speaker)) ? [speaker] : [],
-            );
-            if (blockedSpeakers.length) {
-              fullResponse = "";
-              if (!holdForTextRewrite) sendSseEvent(reply, { type: "content_replace", data: "" });
-              const sceneBusyIds = new Set(
-                await resolveSceneBusyCharacterIds(chats, input.chatId, undefined, {
-                  userReply: input.autonomous !== true,
-                }),
+            const isUnavailableName = (name: string | null) =>
+              !!name && unavailableNames.has(normalizeTextForMatch(name));
+            // Text no named part owns is the turn's own character's: it is saved as theirs and its commands run as
+            // theirs. So a reply that names nobody is cut whole when that character is Scene-busy by now (#10131).
+            const turnCharacterBusy = !!targetCharId && sceneBusyIds.has(targetCharId);
+            const isBlocked = ({ speaker, owner }: { speaker: string | null; owner: string | null }) =>
+              isUnavailableName(speaker) || (!owner && turnCharacterBusy);
+            const blockedSegments = segments.filter(isBlocked);
+            if (blockedSegments.length) {
+              // Only the unavailable speakers' parts are cut; the rest of the reply stays (#10125). Text outside a
+              // named part stays as well, but when its commands would be credited to an unavailable speaker it loses
+              // them here, before the command parse below can credit them to someone else (#10131).
+              let kept = "";
+              // What is kept, less the text an unavailable speaker owns: the implicit-selfie recovery's text, so their
+              // prose cannot become the turn's character's selfie (#10131).
+              let eligible = "";
+              let keptForeign = false;
+              let cursor = 0;
+              let keepsText = false;
+              for (const segment of segments) {
+                const { owner, text, start, end } = segment;
+                const foreign = isUnavailableName(owner);
+                // The same parser the command parse uses, so nothing it would find is left in that text.
+                const left = (part: string) =>
+                  isBlocked(segment)
+                    ? ""
+                    : parsesReplyCommands && foreign
+                      ? part.replace(part.trim(), () => parseCharacterCommands(part).cleanContent)
+                      : part;
+                // Whether the reply keeps text is judged on what is left: a cut command alone is an empty reply.
+                const keeps = !!left(text).trim();
+                keepsText ||= keeps;
+                keptForeign ||= keeps && foreign;
+                const gap = spanSource.slice(cursor, start);
+                kept += gap + left(spanSource.slice(start, end));
+                eligible += gap + (foreign ? "" : left(spanSource.slice(start, end)));
+                cursor = end;
+              }
+              kept = (kept + spanSource.slice(cursor)).replace(/\n\s*\n/g, "\n\n").trim();
+              if (keptForeign) selfieRecoveryText = (eligible + spanSource.slice(cursor)).trim();
+              fullResponse = keepsText ? kept : "";
+              if (!holdForTextRewrite) sendSseEvent(reply, { type: "content_replace", data: fullResponse });
+              const sceneBusyNames = namesOf((id) => sceneBusyIds.has(id));
+              // Only a character who is really offline gets the offline notice, not one this turn left out.
+              const offlineSpeakerNames = namesOf(
+                (id) =>
+                  !isAvailableGroupResponder(id) &&
+                  !sceneBusyIds.has(id) &&
+                  conversationCharacterPresenceById.get(id)?.status === "offline",
               );
-              const sceneBusyNames = new Set(
-                charInfo.filter((character) => sceneBusyIds.has(character.id)).flatMap(speakerNames),
-              );
-              const offlineSpeakerNames = new Set(
-                charInfo
-                  .filter((character) => !isAvailableGroupResponder(character.id) && !sceneBusyIds.has(character.id))
-                  .flatMap(speakerNames),
-              );
-              const names = [...new Set(blockedSpeakers)];
+              const names = [
+                ...new Set(blockedSegments.map(({ speaker }) => speaker ?? groupResponderName(targetCharId!))),
+              ];
               const sceneNames = names.filter((name) => sceneBusyNames.has(normalizeTextForMatch(name)));
               const offlineNames = names.filter((name) => offlineSpeakerNames.has(normalizeTextForMatch(name)));
               if (sceneNames.length) {
                 sendSseEvent(reply, { type: "offline", reason: "scene_busy", characters: sceneNames });
               }
               if (offlineNames.length) sendSseEvent(reply, { type: "offline", characters: offlineNames });
-              return null;
+              if (!keepsText) return null;
+              contentReplaced = true;
             }
           }
-          if (conversationCommandsEnabled && !input.impersonate) {
+          if (parsesReplyCommands) {
             const parsed = parseConversationReplyCommands(fullResponse, {
               chatId: input.chatId,
               chatMeta,
               charInfo,
               targetCharId,
               speakerAttribution: isGroupChat && groupChatMode === "merged" && chatMode === "conversation",
+              speakerNames: mergedSpeakerNames,
+              implicitSelfieText: selfieRecoveryText,
               latestUserMessage: input.userMessage,
             });
             parsedRawCommandCount += parsed.rawCount;
@@ -11565,6 +11744,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 conversationCommandContent,
                 encryptedReasoningItems,
               });
+              // #9999: as for a saved reply, the anchor's new swipe is the regenerated reply's from here on.
+              await regeneratedSwipeSaved(anchoredMsg, anchoredMsg?.activeSwipeIndex);
               if (sceneRequest && anchoredMsg?.id) {
                 sendSseEvent(reply, { type: "message_saved", data: anchoredMsg });
               }
@@ -11680,6 +11861,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // covers only a reply it never received.
           let clientGoneAtDelivery = clientDisconnected;
           const savedSwipeIndex = savedReply.savedSwipeIndex;
+          await regeneratedSwipeSaved(savedMsg, savedSwipeIndex);
           const replyParts = savedReply.replyParts;
           fullResponse = savedReply.fullResponse;
           if (savedReply.continuedSource !== null) continuedMessageRewriteSource = savedReply.continuedSource;
@@ -12554,9 +12736,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
 
             clientGoneAtDelivery = clientDisconnected;
+            // The turn goes on with the row as now saved, so the ready reply carries these extras, such as where its
+            // sound cues are, without reading the row again (#10011).
+            savedMsg = refreshedMsg ?? savedMsg;
             sendSseEvent(reply, {
               type: "message_saved",
-              data: heldForRewrite(refreshedMsg ?? savedMsg),
+              data: heldForRewrite(savedMsg),
             });
 
             if (chatMode === "game" && !input.impersonate) {
@@ -14485,18 +14670,24 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               pendingRoleplayMedia.push(
                 (async () => {
                   try {
-                    const { generateRoleplaySoundEffect } = await import("./tts.routes.js");
-                    const audio = await generateRoleplaySoundEffect(
-                      app.db,
-                      command.description,
-                      typeof chatMeta.roleplaySoundConnectionId === "string"
-                        ? chatMeta.roleplaySoundConnectionId
-                        : null,
-                      requestDebug || isDebugAgentsEnabled(),
-                      agentSignal,
-                    );
+                    const { resolveRoleplaySoundCue } = await import("./tts.routes.js");
+                    const audio = await resolveRoleplaySoundCue(app.db, command.description, {
+                      source: getRoleplaySoundSource(chatMeta),
+                      connectionId:
+                        typeof chatMeta.roleplaySoundConnectionId === "string"
+                          ? chatMeta.roleplaySoundConnectionId
+                          : null,
+                      debugMode: requestDebug || isDebugAgentsEnabled(),
+                      signal: agentSignal,
+                    });
+                    if (!audio) {
+                      logger.info(
+                        "[roleplay/commands] No Game Assets sound effect fits a sound cue; generation is off",
+                      );
+                      return;
+                    }
                     const attachment = {
-                      type: "audio/mpeg",
+                      type: AUDIO_MIME_MAP[extname(audio.path).toLowerCase()] ?? "audio/mpeg",
                       roleplaySound: true,
                       name: command.description,
                       url: `/api/game-assets/file/${audio.path.split("/").map(encodeURIComponent).join("/")}`,
@@ -14516,9 +14707,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   } catch (error) {
                     if (agentSignal.aborted) return;
                     logger.error(error, "[roleplay/commands] Sound cue failed");
+                    // The message and name let a reading waiting for this sound go on without it (#10011).
                     sendSseEvent(reply, {
                       type: "roleplay_command_error",
-                      data: { error: error instanceof Error ? error.message : "Sound generation failed" },
+                      data: {
+                        error: error instanceof Error ? error.message : "Sound generation failed",
+                        messageId: request.messageId,
+                        name: command.description,
+                      },
                     });
                   }
                 })(),
@@ -14635,17 +14831,42 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 continue;
               }
             }
-            const sourceMessage = await chats.getMessage(request.messageId);
+            // The swipe that issued the command, not whichever swipe is active by now.
+            const sourceRow = await chats.getMessage(request.messageId);
+            const sourceSwipe = sourceRow
+              ? (await chats.getSwipes(request.messageId)).find((swipe) => swipe.index === request.swipeIndex)
+              : undefined;
+            const sourceMessage =
+              sourceRow && sourceSwipe
+                ? { ...sourceRow, content: sourceSwipe.content, extra: sourceSwipe.extra }
+                : sourceRow;
             const sourceName = sourceMessage?.characterId
               ? (await getGroupHistoryCharacterNamesById()).get(sourceMessage.characterId)
               : undefined;
+            const sourceText = sourceMessage
+              ? roleplayAgentText(sourceMessage.content, sourceMessage, agentWhisperNames)
+              : agentCompletedResponse;
+            const sourceSpeaker =
+              agentHistoryCharacterNamesById && sourceMessage?.characterId
+                ? agentHistoryCharacterNamesById.get(sourceMessage.characterId)
+                : undefined;
+            const commandContext = pictureCommand
+              ? // The writer sees the reply the command was written in, as the newest history message.
+                withCommandSourceReply(postAgentContext, {
+                  id: request.messageId,
+                  role: "assistant",
+                  content: sourceText,
+                  ...(sourceMessage?.characterId ? { characterId: sourceMessage.characterId } : {}),
+                  ...(sourceSpeaker ? { speakerName: sourceSpeaker } : {}),
+                })
+              : postAgentContext;
             const context = await resolveAgentContext(agent, {
-              ...postAgentContext,
+              ...commandContext,
               // [illustrate: characters="…"]: the writer gets exactly these cards' reference pictures.
               memory: pictureCommand
                 ? { ...postAgentContext.memory, [WRITER_REFERENCE_NAMES_MEMORY_KEY]: command.characters ?? [] }
                 : postAgentContext.memory,
-              mainResponse: `${sourceName ? `${sourceName}: ` : ""}${sourceMessage ? roleplayAgentText(sourceMessage.content, sourceMessage, agentWhisperNames) : agentCompletedResponse}\n\nExplicit scene request: ${pictureCommand ? `${command.subject}${command.characters?.length ? `\nInvolved characters: ${command.characters.join(", ")}. Depict these participants.` : ""}` : command.type === "combat" ? "Combat starts now. Establish and track the encounter from the current scene." : command.mood}`,
+              mainResponse: `${sourceName ? `${sourceName}: ` : ""}${sourceText}\n\nExplicit scene request: ${pictureCommand ? `${command.subject}${command.characters?.length ? `\nInvolved characters: ${command.characters.join(", ")}. Depict only these participants.` : ""}` : command.type === "combat" ? "Combat starts now. Establish and track the encounter from the current scene." : command.mood}`,
             });
             try {
               let result: AgentResult;
@@ -14653,14 +14874,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 // Generated Videos offered this turn: Illustrator may turn a requested picture into a clip.
                 const offeredVideo = context.memory._generatedVideos as
                   { instructions?: unknown; clipsOnly?: unknown } | undefined;
-                const plan = await writeManualIllustratorPromptPlan({
+                result = await runManualIllustratorRequest({
                   illustratorAgent: agent,
                   context,
                   videoOffer:
                     command.type === "illustrate" && offeredVideo && offeredVideo.clipsOnly !== true
                       ? offeredVideo
                       : null,
-                  request: `${command.subject}${command.characters?.length ? `\nInvolved characters: ${command.characters.join(", ")}` : ""}`,
+                  request: `${command.subject}${command.characters?.length ? `\nInvolved characters: ${command.characters.join(", ")}. Depict only these participants.` : ""}`,
                   imagePromptInstructions:
                     typeof context.memory._imagePromptInstructions === "string"
                       ? context.memory._imagePromptInstructions
@@ -14671,34 +14892,16 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                     typeof agentContext.memory._illustratorImageStyleInstruction === "string"
                       ? agentContext.memory._illustratorImageStyleInstruction
                       : undefined,
-                  // Same NovelAI caption rules and appearance reference as the Illustration button.
-                  characterPromptInstruction: buildManualIllustratorCharacterPromptInstruction(
-                    context,
-                    typeof agentContext.memory._illustratorCharacterPromptInstruction === "string"
-                      ? agentContext.memory._illustratorCharacterPromptInstruction
-                      : undefined,
-                    agentContext.memory._illustratorCaptionAppearanceReference === true,
-                  ),
-                });
-                result = {
-                  agentId: agent.id,
-                  agentType: agent.type,
-                  type: "image_prompt",
+                  // The command's cast is the picture's cast.
                   data: {
-                    ...plan.plan,
                     ...(command.characters?.length ? { characters: command.characters } : {}),
-                    shouldGenerate: true,
                     generateBackground: false,
                     // [video]: the picture is the clip's first frame, animated with the storyteller's motion.
                     ...(command.type === "video"
                       ? { generateVideo: true, videoRequested: true, videoPrompt: command.motion || command.subject }
                       : {}),
                   },
-                  success: true,
-                  error: null,
-                  tokensUsed: plan.tokensUsed,
-                  durationMs: 0,
-                };
+                });
               } else {
                 const selected = await executeAgent(agent, context, agent.provider, agent.model, agent.toolContext);
                 [result] = (
@@ -14797,6 +15000,55 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // How the shared tracker effects (#9508) reach this generation's snapshot for one message and swipe.
           const characterTrackerSettings =
             resolvedAgents.find((agent) => agent.type === "character-tracker")?.settings ?? null;
+          const generateBackgroundEffects = (messageId: string, targetSwipeIndex: number): BackgroundEffectTarget => ({
+            canChangeBackground: (backgroundResult) =>
+              customAgentCanEmitResult(backgroundResult, resolvedAgents, builtInAgentTypes),
+            // Read from the tracker state saved for this reply (World State runs first), else the turn's start.
+            // Without a World State weather or time, the Decision model's last pick (when its check is on).
+            versionState: async () => {
+              const weatherOn = illustratorWeatherVersionsEnabled(chatMode, chatMeta);
+              const timeOn = illustratorTimeVersionsEnabled(chatMode, chatMeta);
+              if (!weatherOn && !timeOn) return { weather: "", time: "" };
+              const pickState = await trackedStateForTurn(messageId, targetSwipeIndex).catch(() => gameState);
+              const weather = weatherOn
+                ? pickState?.weather?.trim() ||
+                  (chatMeta.illustratorDecisionWeatherCheck === true &&
+                  typeof chatMeta.illustratorDecisionWeather === "string"
+                    ? chatMeta.illustratorDecisionWeather
+                    : "")
+                : "";
+              const time = timeOn
+                ? (backgroundTimeOfDay(pickState?.time) ? (pickState?.time ?? "") : "") ||
+                  (chatMeta.illustratorDecisionTimeCheck === true &&
+                  typeof chatMeta.illustratorDecisionTime === "string"
+                    ? chatMeta.illustratorDecisionTime
+                    : "")
+                : "";
+              return { weather, time };
+            },
+            pinsApply: () => pinsApplyToChat(chatMeta),
+            pinnedBackground: () => pinnedSceneBackgroundForTurn(messageId, targetSwipeIndex),
+            shownBeforePick: () =>
+              typeof chatMeta.background === "string" && chatMeta.background.trim() ? chatMeta.background.trim() : null,
+            readMetadata: async () =>
+              parseExtra((await chats.getById(input.chatId))?.metadata) as Record<string, unknown>,
+            writeMetadata: (patch) => updateChatMetadataForTools(patch),
+            markShown: (background) => {
+              backgroundsShownThisTurn.add(background);
+            },
+            emitFinalPick: (backgroundResult, chosen) =>
+              sendSseEvent(reply, {
+                type: "agent_result",
+                data: {
+                  agentType: backgroundResult.agentType,
+                  agentName: agentNameByType.get(backgroundResult.agentType) ?? backgroundResult.agentType,
+                  resultType: "background_change",
+                  data: { chosen },
+                  success: true,
+                  error: null,
+                },
+              }),
+          });
           const generateTrackerEffects = (messageId: string, targetSwipeIndex: number): TrackerEffectTarget => {
             const readTargetRow = () => gameStateStore.getByChatAndMessage(input.chatId, messageId, targetSwipeIndex);
             const saveCharacters = (
@@ -14836,6 +15088,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 history: characterTrackerHistory,
                 gameNpcs: Array.isArray(chatMeta.gameNpcs) ? (chatMeta.gameNpcs as GameNpc[]) : [],
                 settings: characterTrackerSettings,
+                agentSettings: (trackerResult) => findResultAgent(trackerResult, resolvedAgents)?.settings ?? null,
+                emitWardrobeChanged: (changes) => sendSseEvent(reply, { type: "wardrobe_changed", data: { changes } }),
                 loadBaseline: async () =>
                   (await readTargetRow()) ??
                   trackerBaseGameStateSnapshot ??
@@ -14984,117 +15238,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 }
               }
 
-              // Show the pick in the story's weather and time of day when that version already exists (never made here).
-              // Read from the tracker state saved for this reply (World State runs first), else the turn's start.
-              // Without a World State weather or time, the Decision model's last pick (when its check is on).
-              const agentPick = bgData.chosen;
-              const versionsOn =
-                !!agentPick &&
-                (illustratorWeatherVersionsEnabled(chatMode, chatMeta) ||
-                  illustratorTimeVersionsEnabled(chatMode, chatMeta));
-              const pickState = versionsOn
-                ? await trackedStateForTurn(messageId, targetSwipeIndex).catch(() => gameState)
-                : gameState;
-              const pickWeather = illustratorWeatherVersionsEnabled(chatMode, chatMeta)
-                ? pickState?.weather?.trim() ||
-                  (chatMeta.illustratorDecisionWeatherCheck === true &&
-                  typeof chatMeta.illustratorDecisionWeather === "string"
-                    ? chatMeta.illustratorDecisionWeather
-                    : "")
-                : "";
-              const pickTime = illustratorTimeVersionsEnabled(chatMode, chatMeta)
-                ? (backgroundTimeOfDay(pickState?.time) ? (pickState?.time ?? "") : "") ||
-                  (chatMeta.illustratorDecisionTimeCheck === true &&
-                  typeof chatMeta.illustratorDecisionTime === "string"
-                    ? chatMeta.illustratorDecisionTime
-                    : "")
-                : "";
-              if (bgData.chosen && (pickWeather || pickTime)) {
-                const versionPlan = planChatBackgroundVersion(bgData.chosen, {
-                  weather: pickWeather || null,
-                  time: pickTime || null,
-                });
-                if (versionPlan.kind === "switch") bgData.chosen = versionPlan.filename;
-              }
-
-              // A pinned place owns its picture: the agent can't swap it for another one there.
-              let pinnedPatch: Record<string, unknown> | null = null;
-              if (bgData.chosen && (await pinsApplyToChat(chatMeta))) {
-                try {
-                  const pinned = await pinnedSceneBackgroundForTurn(messageId, targetSwipeIndex);
-                  if (pinned) {
-                    const freshMeta = parseExtra((await chats.getById(input.chatId))?.metadata) as Record<
-                      string,
-                      unknown
-                    >;
-                    const current =
-                      typeof freshMeta.background === "string" && freshMeta.background.trim()
-                        ? freshMeta.background.trim()
-                        : null;
-                    logger.info(
-                      '[location-backgrounds] "%s" is pinned to "%s"; Background agent pick "%s" not used',
-                      pinned.match.matched,
-                      pinned.filename,
-                      bgData.chosen,
-                    );
-                    (bgData as Record<string, unknown>).pinnedPlace = pinned.match.matched;
-                    if (freshMeta[LOCATION_BACKGROUND_PIN_SHOWN_KEY] === pinned.match.pin.id) {
-                      // Already shown on arrival: whatever shows now (maybe the user's own pick) stays.
-                      bgData.chosen = null;
-                    } else {
-                      bgData.chosen = pinned.filename === current ? null : pinned.filename;
-                      pinnedPatch = pinnedBackgroundMetadataPatch(pinned);
-                    }
-                  }
-                } catch (pinError) {
-                  logger.warn(pinError, "[location-backgrounds] Could not check pinned places");
-                }
-              }
-              if (pinnedPatch) {
-                if (typeof pinnedPatch.background === "string") backgroundsShownThisTurn.add(pinnedPatch.background);
-                try {
-                  await updateChatMetadataForTools(pinnedPatch);
-                } catch {
-                  /* non-critical */
-                }
-              }
-
-              // Persist the validated background to chat metadata so it restores on reload
-              if (bgData.chosen && !pinnedPatch) {
-                backgroundsShownThisTurn.add(bgData.chosen);
-                const reason =
-                  typeof (bgData as { reason?: unknown }).reason === "string"
-                    ? ((bgData as { reason: string }).reason.replace(/\s+/gu, " ").trim().slice(0, 200) ?? "")
-                    : "";
-                logger.info('[background-agent] Showing "%s"%s', bgData.chosen, reason ? ` (${reason})` : "");
-                try {
-                  await updateChatMetadataForTools({
-                    background: bgData.chosen,
-                    [BACKGROUND_CHOICE_NOTE_KEY]: {
-                      background: bgData.chosen,
-                      by: "background-agent",
-                      reason,
-                      at: new Date().toISOString(),
-                    },
-                  });
-                } catch {
-                  /* non-critical */
-                }
-                // The client already got the agent's plain pick; tell it the weather or time version shows.
-                if (bgData.chosen !== agentPick) {
-                  sendSseEvent(reply, {
-                    type: "agent_result",
-                    data: {
-                      agentType: result.agentType,
-                      agentName: agentNameByType.get(result.agentType) ?? result.agentType,
-                      resultType: "background_change",
-                      data: { chosen: bgData.chosen },
-                      success: true,
-                      error: null,
-                    },
-                  });
-                }
-              }
+              // The shared effect below shows the checked pick: its weather version, a pinned place, the save (#9508).
             }
 
             const runCheckpoint = {
@@ -15165,57 +15309,11 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 }
                 spriteData.expressions = validatedExpressions;
               }
-              // Persist validated expressions onto the message/swipe extra so they survive page refresh
-              // and swipe switching. Keep sparse appearances on empty results; the completed owner list controls visibility.
-              const persistedExpressions =
-                spriteData.expressions?.filter(
-                  (entry): entry is { characterId: string; expression: string } =>
-                    typeof entry.characterId === "string" && typeof entry.expression === "string",
-                ) ?? [];
-              if (Array.isArray(spriteData.expressions)) {
-                const exprMap: Record<string, string> = {};
-                const personaExprMap: Record<string, string> = {};
-                for (const e of persistedExpressions) {
-                  if (userIdentityId && e.characterId === userIdentityId && !characterIds.includes(e.characterId)) {
-                    personaExprMap[e.characterId] = e.expression;
-                  } else {
-                    exprMap[e.characterId] = e.expression;
-                  }
-                }
-                try {
-                  await chats.updateMessageExtraForSwipe(messageId, targetSwipeIndex, {
-                    ...(Object.keys(exprMap).length > 0 ? { spriteExpressions: exprMap } : {}),
-                    expressionSpriteIds: persistedExpressions.map((entry) => entry.characterId),
-                  });
-                  // The last reply keeps the whole turn's map, which marks the turn's sprites active (#6024).
-                  // Earlier Individual replies also get their own character's expression (#7712), marked as part
-                  // of a turn so the client never reads one as a whole finished turn.
-                  for (const [characterId, target] of individualReplyTargets) {
-                    const expression = exprMap[characterId];
-                    if (!expression || target.messageId === messageId) continue;
-                    try {
-                      await chats.updateMessageExtraForSwipe(target.messageId, target.swipeIndex, {
-                        spriteExpressions: { [characterId]: expression },
-                        expressionTurnPart: true,
-                      });
-                    } catch (err) {
-                      logger.warn(err, "[generate] Could not save the expression on reply %s", target.messageId);
-                    }
-                  }
-                  if (Object.keys(personaExprMap).length > 0) {
-                    const personaMessageId =
-                      currentTurnUserMessageId ?? (await findLastUserMessageIdBefore(chats, input.chatId, messageId));
-                    if (personaMessageId) {
-                      await chats.updateMessageExtra(personaMessageId, { spriteExpressions: personaExprMap });
-                    }
-                  }
-                } catch {
-                  /* non-critical */
-                }
-              }
+              // The shared effect below saves the validated list (#9508).
             }
 
-            // Effects shared with the retry-agents route (CYOA choices, World State and the trackers so far, #9508)
+            // Effects shared with the retry-agents route (CYOA choices, World State, the trackers, the sprite
+            // expressions, the Background agent and lorebook updates so far, #9508)
             await applyAgentResultEffect(result, {
               origin: "generate",
               chatId: input.chatId,
@@ -15223,79 +15321,32 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               swipeIndex: targetSwipeIndex,
               chats,
               trackers: generateTrackerEffects(messageId, targetSwipeIndex),
+              background: generateBackgroundEffects(messageId, targetSwipeIndex),
+              sprites: {
+                userIdentityId,
+                characterIds,
+                findPersonaMessageId: async () =>
+                  currentTurnUserMessageId ?? (await findLastUserMessageIdBefore(chats, input.chatId, messageId)),
+                individualReplyTargets,
+              },
+              lorebook: {
+                lorebooksStore,
+                findAgent: (lorebookResult) => findResultAgent(lorebookResult, resolvedAgents),
+                agentContext,
+                chatName: chat.name,
+                sourceMessageRefs: (lorebookResult) =>
+                  getLorebookSourceMessageRefs({ id: lorebookResult.agentId, type: lorebookResult.agentType }),
+                revectorizeEntry: memoryRecallVectorizerAvailable
+                  ? async (entry) => {
+                      await warmLorebookEntryEmbeddings(app.db, [entry], {
+                        embeddingSource: memoryRecallEmbeddingSource,
+                        signal: agentSignal,
+                      });
+                    }
+                  : undefined,
+                signal: agentSignal,
+              },
             });
-
-            // Lorebook Keeper agent → persist new/updated entries to the database
-            if (result.success && result.type === "lorebook_update" && result.data && typeof result.data === "object") {
-              try {
-                if (isAgentWriteApprovalEnvelope(result.data)) continue;
-                const resultAgent = findResultAgent(result, resolvedAgents);
-                const isBuiltInLorebookAgent = builtInAgentTypes.has(result.agentType);
-                const customCanEditLorebooks =
-                  isBuiltInLorebookAgent ||
-                  (resultAgent ? customAgentHasCapability(resultAgent.settings, "edit_lorebooks") : false);
-                const customCanCreateLorebooks =
-                  isBuiltInLorebookAgent ||
-                  (resultAgent ? customAgentHasCapability(resultAgent.settings, "create_lorebooks") : false);
-                if (!customCanEditLorebooks && !customCanCreateLorebooks) continue;
-
-                const lkData = result.data as Record<string, unknown>;
-                const updates = (lkData.updates as any[]) ?? [];
-                if (updates.length > 0) {
-                  const customWritableLorebookIds =
-                    !isBuiltInLorebookAgent && resultAgent
-                      ? resolveCustomWritableLorebookIds(resultAgent.settings)
-                      : agentContext.writableLorebookIds;
-                  const writableLorebookIds = customCanEditLorebooks ? customWritableLorebookIds : null;
-                  const preferredTargetLorebookId =
-                    !isBuiltInLorebookAgent && resultAgent
-                      ? (writableLorebookIds?.[0] ?? null)
-                      : typeof agentContext.memory._lorebookKeeperTargetLorebookId === "string"
-                        ? (agentContext.memory._lorebookKeeperTargetLorebookId as string)
-                        : null;
-                  if (!customCanCreateLorebooks && !preferredTargetLorebookId && !writableLorebookIds?.length) {
-                    continue;
-                  }
-                  await persistLorebookKeeperUpdates({
-                    lorebooksStore,
-                    chatId: input.chatId,
-                    chatName: chat.name,
-                    preferredTargetLorebookId,
-                    writableLorebookIds,
-                    allowTargetRouting:
-                      !isBuiltInLorebookAgent || agentContext.memory._lorebookKeeperTargetIsExplicit !== true,
-                    writableLorebooks: Array.isArray(agentContext.memory._writableLorebooks)
-                      ? (agentContext.memory._writableLorebooks as Array<{ id: string; name: string }>)
-                      : undefined,
-                    writerOrder:
-                      resultAgent?.isCustomAgent === true
-                        ? parseLorebookWriterOrder(resultAgent.settings.newLorebookEntryOrder)
-                        : undefined,
-                    lorebookNamingScheme: getLorebookNamingScheme(resultAgent?.settings),
-                    worldName: agentContext.characters[0]?.world ?? chat.name,
-                    // Anchor keeper lore to the turn it was extracted from so
-                    // message deletion can cascade it (see
-                    // cascadeAgentLorebookEntriesForMessages).
-                    sourceAgentId:
-                      isBuiltInLorebookAgent || !resultAgent?.id
-                        ? "lorebook-keeper"
-                        : (resultAgent as { id: string }).id,
-                    sourceMessageRefs: getLorebookSourceMessageRefs({ id: result.agentId, type: result.agentType }),
-                    updates,
-                    revectorizeEntry: memoryRecallVectorizerAvailable
-                      ? async (entry) => {
-                          await warmLorebookEntryEmbeddings(app.db, [entry], {
-                            embeddingSource: memoryRecallEmbeddingSource,
-                            signal: agentSignal,
-                          });
-                        }
-                      : undefined,
-                  });
-                }
-              } catch {
-                // Non-critical
-              }
-            }
 
             // Combat agent → persist encounterActive flag to chatMeta so we can
             // skip the combat agent on subsequent generations when no encounter is running.
@@ -15655,9 +15706,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   pendingIllustration = (async () => {
                     // Clips only holds back saved pictures for the clip; a later failure still shows them.
                     const pictureShows: Array<() => Promise<void>> = [];
+                    const galleryImages = createPendingGalleryImages(input.chatId);
                     try {
                       const imgConnFull = resolvedImageConnection;
-                      const { generateImage, saveImageToDisk } = await import("../services/image/image-generation.js");
                       const galleryStore = createGalleryStorage(app.db);
 
                       const imgModel = imgConnFull.model || "";
@@ -15782,42 +15833,51 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                         fallbackToChatCharacters: false,
                         includeReferenceImages: useAvatarRefs,
                         includePersonaWhenMentionedInPrompt: false,
+                        includeWardrobeExtras: imageConnectionTakesEntryPictures(imgConnFull),
                         maxReferences: spatialLocationReferenceImage ? 5 : 6,
                       });
                       if (includeCharacterAppearance) {
-                        const appearanceBlock =
-                          illustratorCharacterPrompts.length > 0
-                            ? buildUncaptionedCharacterAppearanceBlock(
-                                [
-                                  ...agentContext.characters.map((character) => ({
-                                    name: character.name,
-                                    // #7053: image-only override; the shared
-                                    // `appearance` stays untouched for lore.
+                        const appearanceBlock = buildIllustratorAppearanceAppendix({
+                          sources: [
+                            ...agentContext.characters.map((character) => ({
+                              name: character.name,
+                              // #7053: image-only override; the shared
+                              // `appearance` stays untouched for lore.
+                              appearance:
+                                readIllustratorImageAppearanceOverride(agentContext.memory, character.id) ??
+                                character.appearance ??
+                                "",
+                            })),
+                            ...(agentContext.persona
+                              ? [
+                                  {
+                                    name: agentContext.persona.name,
                                     appearance:
-                                      readIllustratorImageAppearanceOverride(agentContext.memory, character.id) ??
-                                      character.appearance ??
+                                      readIllustratorImageAppearanceOverride(
+                                        agentContext.memory,
+                                        personaEntityId(agentContext.memory),
+                                      ) ??
+                                      agentContext.persona.appearance ??
                                       "",
-                                  })),
-                                  ...(agentContext.persona
-                                    ? [
-                                        {
-                                          name: agentContext.persona.name,
-                                          appearance:
-                                            readIllustratorImageAppearanceOverride(
-                                              agentContext.memory,
-                                              personaEntityId(agentContext.memory),
-                                            ) ??
-                                            agentContext.persona.appearance ??
-                                            "",
-                                        },
-                                      ]
-                                    : []),
-                                  ...referenceResolution.appearanceSources,
-                                ],
-                                illCharacters.filter((name): name is string => typeof name === "string"),
-                                illustratorCharacterPrompts,
-                              )
-                            : referenceResolution.appearanceBlock;
+                                  },
+                                ]
+                              : []),
+                            ...referenceResolution.appearanceSources,
+                          ],
+                          // No `characters` list at all: the writer didn't say who is visible, so the resolver's cast stands.
+                          pictured: Array.isArray(illData.characters)
+                            ? illCharacters.filter((name): name is string => typeof name === "string")
+                            : null,
+                          characterPrompts: illustratorCharacterPrompts,
+                          wroteCaptions: Array.isArray(illData.characterPrompts) && illData.characterPrompts.length > 0,
+                          resolution: referenceResolution,
+                          prompt: fullPrompt,
+                          // Same rule as `agentAttachesCardAppearance`: who was handed the card appearance reference.
+                          writerHadAppearance:
+                            imagePromptAgent?.type === "illustrator"
+                              ? agentContext.memory._illustratorCaptionAppearanceReference === true
+                              : imagePromptAgent?.settings?.includeCharacterAppearance === true,
+                        });
                         if (appearanceBlock) {
                           fullPrompt += `\n\n${appearanceBlock}`;
                           logger.debug("[illustrator] Added appearance for characters without native captions");
@@ -15943,9 +16003,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                               backend: pictureCheckBackend,
                               lines: pictureCheckLines,
                               label: "Illustrator",
-                              toDataUrl: (result) => pictureDataUrl(result.base64, result.ext),
+                              toDataUrl: generatedGalleryPictureDataUrl,
+                              discard: galleryImages.discard,
                               generate: () =>
-                                generateImage(imgModel, imgBaseUrl, imgApiKey, imgServiceHint, {
+                                galleryImages.generate(imgModel, imgBaseUrl, imgApiKey, imgServiceHint, {
                                   prompt: compiledPrompt.prompt,
                                   negativePrompt: finalNegativePrompt || undefined,
                                   model: imgModel,
@@ -15976,10 +16037,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                       let firstGalleryImageId: string | null = null;
                       for (const [variantIndex, imageResult] of imageResults.entries()) {
                         const renderedPrompt = imageResult.effectivePrompt ?? fullPrompt;
-                        // Save to disk
-                        const filePath = saveImageToDisk(input.chatId, imageResult.base64, imageResult.ext, {
-                          shared: true,
-                        });
+                        const { filePath } = imageResult;
 
                         // A fallback connection may have rendered this variant;
                         // record the connection that actually produced it.
@@ -15998,8 +16056,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                           prompt: renderedPrompt,
                           provider: effectiveImageProvider,
                           model: effectiveImageModel,
-                          width: imgWidth,
-                          height: imgHeight,
+                          width: imageResult.width,
+                          height: imageResult.height,
                           generation: buildChatImageGenerationRecord({
                             prompt: renderedByFallback ? providerAwareImageFallback.prompt : compiledPrompt.prompt,
                             connectionId: imageResult.effectiveConnection?.connectionId ?? imgConnFull.id,
@@ -16013,10 +16071,15 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                               ? postReplySpatialProjection?.referenceImageId
                               : null,
                             lorebookImagePaths: lorebookReferences?.paths,
+                            wardrobeImagePaths: useAvatarRefs ? referenceResolution.wardrobeImagePaths : [],
+                            wardrobeReplacedIds: useAvatarRefs ? referenceResolution.wardrobeReplacedIds : [],
                             seed: imageResult.seed,
+                            requestSize: { width: imgWidth, height: imgHeight },
                           }),
                         });
-                        firstGalleryImageId ??= (galleryEntry as { id?: string } | null)?.id ?? null;
+                        if (!galleryEntry) throw new Error("Illustration gallery entry could not be saved");
+                        galleryImages.keep(imageResult);
+                        firstGalleryImageId ??= galleryEntry.id;
                         await persistGeneratedImageToEntityGalleries({
                           enabled: imageSettings.autoSaveToGalleries,
                           sourceFilePath: filePath,
@@ -16029,8 +16092,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                           prompt: renderedPrompt,
                           provider: effectiveImageProvider,
                           model: effectiveImageModel,
-                          width: imgWidth,
-                          height: imgHeight,
+                          width: imageResult.width,
+                          height: imageResult.height,
                         });
 
                         // Attach to the assistant message + its specific swipe row
@@ -16206,6 +16269,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                           error: `Image generation failed: ${illErr instanceof Error ? illErr.message : String(illErr)}`,
                         },
                       });
+                    } finally {
+                      galleryImages.cleanup();
                     }
                   })();
                   if (agentContext.sequentialExecution) await pendingIllustration;
@@ -17097,6 +17162,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
   // Expose the active generation registry for status/abort routes and other
   // external consumers that read the decorated Fastify property.
   if (!app.hasDecorator("activeGenerations")) app.decorate("activeGenerations", activeGenerations);
+  if (!app.hasDecorator("activeAgentRuns")) app.decorate("activeAgentRuns", activeAgentRuns);
 
   /**
    * GET /api/generate/status/:chatId
@@ -17140,11 +17206,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
     // An agent tail may overlap a newer reply on the same backend. Its scoped
     // AbortSignal is safe; a backend-wide abort endpoint is not.
     if (body.agentsOnly !== true && activeGeneration?.backendUrl) {
-      const backendRoot = activeGeneration.backendUrl.replace(/\/v1\/?$/, "");
-      const abortUrl = backendRoot + "/api/extra/abort";
+      const abortUrl = activeGeneration.backendUrl;
       logger.info("[abort] Sending abort to backend: %s", abortUrl);
       try {
-        await fetch(abortUrl, { method: "POST", signal: AbortSignal.timeout(5000) });
+        await sendLocalAbort(abortUrl);
         logger.info("[abort] Backend abort sent successfully");
       } catch (err) {
         logger.warn(err, "[abort] Backend abort failed");

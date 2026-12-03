@@ -14,6 +14,7 @@ import Fastify from "../../../packages/server/node_modules/fastify/fastify.js";
 import { mergeTrackerNamedEntries } from "../../../packages/shared/dist/index.js";
 import { createFileNativeDB } from "../../../packages/server/src/db/file-backed-store.js";
 import { trackerPresetsRoutes } from "../../../packages/server/src/routes/tracker-presets.routes.js";
+import { personaWriteFromEncoded } from "../../../packages/server/src/services/personas/persona-card-storage.js";
 import { createChatsStorage } from "../../../packages/server/src/services/storage/chats.storage.js";
 import { createCharactersStorage } from "../../../packages/server/src/services/storage/characters.storage.js";
 import { createGameStateStorage } from "../../../packages/server/src/services/storage/game-state.storage.js";
@@ -329,13 +330,17 @@ try {
   // The card's own rows ride inside the personaStats JSON blob; every normalizer
   // and Zod boundary on that column passes unknown keys through, which is why no
   // personas column was added.
-  const persona = await characters.createPersona("Traveller", "", undefined, {
-    personaStats: JSON.stringify({
-      enabled: true,
-      bars: [{ name: "Energy", value: 55, max: 100, color: "#22c55e" }],
-      fields: [{ name: "Mood", value: "wary" }],
+  const persona = await characters.createPersona(
+    personaWriteFromEncoded({
+      name: "Traveller",
+      description: "",
+      personaStats: JSON.stringify({
+        enabled: true,
+        bars: [{ name: "Energy", value: 55, max: 100, color: "#22c55e" }],
+        fields: [{ name: "Mood", value: "wary" }],
+      }),
     }),
-  });
+  );
   assert.ok(persona);
 
   const personaChat = await chats.create({

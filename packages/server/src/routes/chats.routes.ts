@@ -7,6 +7,7 @@ import { z } from "zod";
 import { parseLorebookWriterOrder, partialInput } from "@marinara-engine/shared";
 import { chatResourceRequestOptions } from "./chat-request-validation.js";
 import { logger } from "../lib/logger.js";
+import { sleep } from "../utils/sleep.js";
 import { prepareJsonResponse } from "../middleware/compress-json.js";
 import { requirePrivilegedAccess } from "../middleware/privileged-gate.js";
 import { getMariDbService } from "../services/mari-db/mari-db.service.js";
@@ -180,7 +181,6 @@ import {
 } from "../services/spatial-context/projection.js";
 import { createSpatialContextStorage } from "../services/storage/spatial-context.storage.js";
 import { restoreBranchHudLists, trimJournalForBranch } from "../services/game/branch-state.js";
-import { removeGameInventoryTelling, switchGameInventoryTelling } from "../services/game/game-inventory.service.js";
 import { applyAllSegmentEdits, applyMessageSegmentEdits } from "../services/game/segment-edits.js";
 import { loadRulesetRegistry, resolveGameRuleset } from "../services/game/ruleset-registry.service.js";
 import { addGamePartyCards, syncGamePartyIds } from "../services/game/game-party-cards.js";
@@ -287,6 +287,8 @@ const MEMORY_RECALL_IMPORT_BATCH_SIZE = 500;
 const PROFESSOR_MARI_INTERNAL_CHAT_MARKER = "professor-mari";
 const SUMMARY_COMBINE_DEFAULT_CONTEXT_TOKENS = 32_768;
 const SUMMARY_COMBINE_MESSAGE_OVERHEAD_TOKENS = 64;
+/** How long a swipe delete waits for the agent runs it cancelled to unwind (as generate waits for a stopped run). */
+const CANCELLED_AGENT_RUN_WAIT_MS = 10_000;
 
 function createChatSummaryAbortTracker(reply: FastifyReply) {
   const controller = new AbortController();
@@ -829,9 +831,9 @@ async function buildNewChatCardVariableDefaults(
  * card declares (#7434).
  *
  * Card fields can hold `{{relationshipToUser}}`, which only resolves when that
- * name exists as a chat variable. The Roleplay setup wizard asks the questions
- * and writes the real answers, but a chat can also be created without it (Quick
- * Start, the conversation wizard, start-from-card). Seeding the defaults here
+ * name exists as a chat variable. The Roleplay and Conversation setup wizards ask
+ * the questions and write the real answers, but a chat can also be created
+ * without them (Quick Start, start-from-card). Seeding the defaults here
  * means such a chat shows something sensible instead of the literal tag.
  *
  * Seeding is skipped for any name the chat already has, and a free-text
@@ -4955,27 +4957,56 @@ export async function chatsRoutes(app: FastifyInstance) {
     },
   );
 
-  /** A deleted swipe leaves a game's record of that turn's tellings (#6774) counted as the message's
-   *  swipes are. The swipe is gone either way, so a failure here drops the record rather than leave
-   *  it pointing at the wrong tellings. */
-  const forgetInventoryTelling = async (
-    chatId: string,
-    messageId: string,
-    removed: number,
-    wasShown: boolean,
-    shown: number,
-  ) => {
-    try {
-      await removeGameInventoryTelling(app.db, chatId, messageId, removed, wasShown, shown);
-    } catch (err) {
-      logger.error(err, "[chats] Could not update the inventory for swipe %d of %s", removed, messageId);
-      // Without the record a later telling adds on top instead of starting the turn again, which
-      // is how every turn behaved before it; stale indexes could show the wrong telling's stacks.
-      await storage
-        .patchMetadata(chatId, { gameInventoryTurn: null })
-        .catch((clearErr) => logger.error(clearErr, "[chats] Could not drop the inventory record of %s", messageId));
+  /**
+   * #9999: deleting swipe `from` of a message renumbers the swipes after it, so agents still working for that swipe or
+   * a later one would write their lore under a number that is gone or now names another swipe. They are cancelled,
+   * and the delete waits (a bounded while) for them to unwind, so a write already on its way lands before the refs are
+   * renumbered and moves with them. A request still in activeGenerations is not one of them: a reply not saved yet has
+   * no swipe, and Conversation and Game requests run their agents there until they end. The delete is refused then
+   * (false), as generate refuses a second request, after the same wait for one already stopped. It is refused too
+   * while an agent retry has read the chat but not yet named its swipe (its numbers would be the ones before the
+   * delete), and when a cancelled run is still registered after the wait (its write could still land after the
+   * renumbering).
+   */
+  const cancelAgentRunsFromSwipe = async (chatId: string, messageId: string, from: number) => {
+    const { activeGenerations, activeAgentRuns } = app as unknown as {
+      activeGenerations?: Map<string, { abortController: AbortController }>;
+      activeAgentRuns?: Map<
+        string,
+        Set<{
+          abortController: AbortController;
+          messageId: string | null;
+          swipeIndex: number | null;
+          targetPending?: boolean;
+        }>
+      >;
+    };
+    const stopped = activeGenerations?.get(chatId);
+    let deadline = performance.now() + CANCELLED_AGENT_RUN_WAIT_MS;
+    while (
+      stopped?.abortController.signal.aborted &&
+      activeGenerations?.get(chatId) === stopped &&
+      performance.now() < deadline
+    ) {
+      await sleep(100);
     }
+    if (activeGenerations?.has(chatId)) return false;
+    if ([...(activeAgentRuns?.get(chatId) ?? [])].some((run) => run.targetPending)) return false;
+    const cancelled = [...(activeAgentRuns?.get(chatId) ?? [])].filter(
+      (run) => run.messageId === messageId && (run.swipeIndex ?? 0) >= from,
+    );
+    for (const run of cancelled) {
+      logger.info("[agents] Cancelling work for %s:%d before deleting swipe %d", messageId, run.swipeIndex ?? 0, from);
+      run.abortController.abort();
+    }
+    deadline = performance.now() + CANCELLED_AGENT_RUN_WAIT_MS;
+    while (cancelled.some((run) => activeAgentRuns?.get(chatId)?.has(run)) && performance.now() < deadline) {
+      await sleep(100);
+    }
+    return !cancelled.some((run) => activeAgentRuns?.get(chatId)?.has(run));
   };
+  const generationRunning = (reply: FastifyReply) =>
+    reply.status(409).send({ error: "Wait for the current generation or agents to finish before deleting a swipe." });
 
   // Delete a swipe without deleting the parent message
   app.delete<{ Params: { chatId: string; messageId: string; index: string } }>(
@@ -4988,6 +5019,11 @@ export async function chatsRoutes(app: FastifyInstance) {
 
       // One at a time with swipe switches, since both move which telling a game's inventory follows.
       return withChatSwipeSelectionQueue(req.params.chatId, async () => {
+        // The chat's queue, generation check and agent runs only cover the message when it is this chat's.
+        const previous = await storage.getMessage(req.params.messageId);
+        if (!previous || previous.chatId !== req.params.chatId) {
+          return notFound(reply, "Message not found");
+        }
         const swipes = await storage.getSwipes(req.params.messageId);
         if (swipes.length <= 1) {
           return reply.status(400).send({ error: "Cannot delete the last remaining swipe" });
@@ -4998,19 +5034,14 @@ export async function chatsRoutes(app: FastifyInstance) {
           return notFound(reply, "Swipe not found");
         }
 
-        const previous = await storage.getMessage(req.params.messageId);
+        if (!(await cancelAgentRunsFromSwipe(req.params.chatId, req.params.messageId, index))) {
+          return generationRunning(reply);
+        }
+        // Storage moves every per-swipe record with the swipes, the game's inventory tellings included.
         const updated = await storage.removeSwipe(req.params.messageId, index);
         if (!updated) {
           return notFound(reply, "Message not found");
         }
-
-        await forgetInventoryTelling(
-          req.params.chatId,
-          req.params.messageId,
-          index,
-          (previous?.activeSwipeIndex ?? 0) === index,
-          updated.activeSwipeIndex ?? 0,
-        );
         return updated;
       });
     },
@@ -5037,14 +5068,12 @@ export async function chatsRoutes(app: FastifyInstance) {
 
         // Descending indexes keep the selected swipe stable until lower rows are
         // removed, after which the existing removal path shifts it safely to 0.
-        let shown = message.activeSwipeIndex ?? 0;
+        if (!(await cancelAgentRunsFromSwipe(req.params.chatId, req.params.messageId, keepIndex === 0 ? 1 : 0))) {
+          return generationRunning(reply);
+        }
         for (const swipe of [...swipes].sort((a: any, b: any) => b.index - a.index)) {
           if (swipe.index === keepIndex) continue;
-          const updated = await storage.removeSwipe(req.params.messageId, swipe.index);
-          if (!updated) continue;
-          const wasShown = shown === swipe.index;
-          shown = updated.activeSwipeIndex ?? 0;
-          await forgetInventoryTelling(req.params.chatId, req.params.messageId, swipe.index, wasShown, shown);
+          await storage.removeSwipe(req.params.messageId, swipe.index);
         }
         return storage.getMessage(req.params.messageId);
       });
@@ -5054,46 +5083,16 @@ export async function chatsRoutes(app: FastifyInstance) {
   // Set active swipe
   app.put<{ Params: { chatId: string; messageId: string } }>(
     "/:chatId/messages/:messageId/active-swipe",
-    async (req) => {
+    async (req, reply) => {
       const { index } = req.body as { index: number };
       return withChatSwipeSelectionQueue(req.params.chatId, async () => {
-        const previous = await storage.getMessage(req.params.messageId);
-        const updated = await storage.setActiveSwipe(req.params.messageId, index);
-        // A Game Mode inventory follows the telling that is shown, as long as nothing changed it since
-        // the telling left it (#6774). Only a game that remembers a turn has anything to switch.
-        if (updated && previous && (previous.activeSwipeIndex ?? 0) !== index) {
-          try {
-            const chat = await storage.getById(req.params.chatId);
-            let meta: Record<string, unknown> = {};
-            try {
-              meta = typeof chat?.metadata === "string" ? JSON.parse(chat.metadata) : (chat?.metadata ?? {});
-            } catch {
-              meta = {};
-            }
-            // Null when the stacks changed since that telling: then they are left as the player has
-            // them, on purpose. Only a failure to read or save lands in the catch.
-            if (readGameInventoryTurn(meta.gameInventoryTurn)?.messageId === req.params.messageId) {
-              await switchGameInventoryTelling(
-                app.db,
-                req.params.chatId,
-                req.params.messageId,
-                previous.activeSwipeIndex ?? 0,
-                index,
-              );
-            }
-          } catch (err) {
-            // The inventory could not follow, so the telling is put back rather than shown without it,
-            // unless the player has picked another one since, which is theirs to keep.
-            logger.error(err, "[chats] Could not switch the inventory to swipe %d of %s", index, req.params.messageId);
-            const now = await storage.getMessage(req.params.messageId).catch(() => null);
-            if ((now?.activeSwipeIndex ?? 0) === index) {
-              await storage.setActiveSwipe(req.params.messageId, previous.activeSwipeIndex ?? 0).catch((restoreErr) => {
-                logger.error(restoreErr, "[chats] Could not put swipe %s back", req.params.messageId);
-              });
-            }
-            throw err;
-          }
+        // The chat's queue only covers the message when it is this chat's.
+        const message = await storage.getMessage(req.params.messageId);
+        if (!message || message.chatId !== req.params.chatId) {
+          return notFound(reply, "Message not found");
         }
+        // Storage switches what follows the shown swipe, the game's inventory included (#6774).
+        const updated = await storage.setActiveSwipe(req.params.messageId, index);
         return updated;
       });
     },

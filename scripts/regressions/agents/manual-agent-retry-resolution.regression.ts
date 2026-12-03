@@ -461,6 +461,8 @@ const runtime = await resolveAgentGenerationTools({
       return [{ name: "Archive", content: "Historical archive", tag: "history", keys: ["archive"] }];
     },
     getById: async () => ({ id: "book-write", name: "Writable" }),
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [],
     createEntry: async () => {
       writes += 1;
@@ -541,6 +543,8 @@ await resolveAgentGenerationTools({
   lorebooksStore: {
     listActiveEntries: async () => [],
     getById: async () => ({ id: "book-write", name: "Writable" }),
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => (storedWriterEntry ? [storedWriterEntry] : []),
     createEntry: async (entry) => {
       writerPersistenceCount += 1;
@@ -571,15 +575,37 @@ assert.equal((await callTool(idempotentWriter, "save_lorebook_entry", createWrit
 assert.equal(writerCreateCount, 1, "Retrying a create-mode lorebook write must not duplicate the entry");
 assert.equal(writerPersistenceCount, 1, "Retrying a create-mode lorebook write must persist only once");
 
+// Retry's lorebook save moved into the shared effect (#10140); its behaviour is also tested in agent-result-effects.
+const lorebookEffectSource = readFileSync(
+  new URL("../../../packages/server/src/services/generation/agent-result-effects/lorebook.ts", import.meta.url),
+  "utf8",
+);
 assert.match(
-  retryRouteSource,
-  /isAgentWriteApprovalEnvelope\(result\.data\)[\s\S]*onLorebookEffectStatus\?\.\(result\.agentId, "pending_approval"\)/u,
+  lorebookEffectSource,
+  /isAgentWriteApprovalEnvelope\(result\.data\)[\s\S]*report\("pending_approval"\)/u,
   "Approval-required lorebook backfill must remain pending without advancing its cursor",
 );
 assert.match(
-  retryRouteSource,
-  /catch \(err\) \{[\s\S]*onLorebookEffectStatus\?\.\(result\.agentId, "failed"\)[\s\S]*Failed to apply lorebook update/u,
+  lorebookEffectSource,
+  /catch \(err\) \{[\s\S]*report\("failed"\)[\s\S]*Could not save the lorebook entries/u,
   "Failed lorebook persistence must report failure without advancing its cursor",
+);
+// Retry must hand the shared effect the status callback that holds the backfill cursor.
+assert.match(
+  retryRouteSource,
+  /onStatus: onLorebookEffectStatus/u,
+  "Approval-required or failed lorebook backfill must report its status without advancing its cursor",
+);
+// The built-in keeper runs only in the range pass on retry (#10140), so its save must re-embed updated entries too.
+assert.match(
+  retryRouteSource,
+  /updates,\s*revectorizeEntry,\s*\}\);/u,
+  "The keeper's retry range pass must embed updated lorebook entries again",
+);
+assert.match(
+  retryRouteSource,
+  /requireApproval: requireAgentWriteApproval,\s*revectorizeEntry: createRetryLorebookReembedder\(/u,
+  "Retry must hand the keeper's range pass its re-embedder",
 );
 assert.match(
   retryRouteSource,
@@ -631,6 +657,8 @@ await resolveAgentGenerationTools({
   lorebooksStore: {
     listActiveEntries: async () => [],
     getById: async () => null,
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [],
     createEntry: async () => null,
     updateEntry: async () => null,
@@ -670,6 +698,8 @@ await resolveAgentGenerationTools({
   lorebooksStore: {
     listActiveEntries: async () => [],
     getById: async () => null,
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [],
     createEntry: async () => null,
     updateEntry: async () => null,
@@ -721,6 +751,8 @@ const youtubeToolFreeRuntime = await resolveAgentGenerationTools({
   lorebooksStore: {
     listActiveEntries: async () => [],
     getById: async () => null,
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [],
     createEntry: async () => null,
     updateEntry: async () => null,
@@ -780,6 +812,8 @@ await resolveAgentGenerationTools({
   lorebooksStore: {
     listActiveEntries: async () => [],
     getById: async () => null,
+    withActiveSwipes: async <T>(entries: T[]) => entries,
+    readAgentLoreSwipeStates: async () => new Map(),
     listEntries: async () => [],
     createEntry: async () => null,
     updateEntry: async () => null,
@@ -861,6 +895,8 @@ try {
     lorebooksStore: {
       listActiveEntries: async () => [],
       getById: async () => null,
+      withActiveSwipes: async <T>(entries: T[]) => entries,
+      readAgentLoreSwipeStates: async () => new Map(),
       listEntries: async () => [],
       createEntry: async () => null,
       updateEntry: async () => null,

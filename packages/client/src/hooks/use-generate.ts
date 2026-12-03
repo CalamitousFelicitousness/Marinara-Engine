@@ -39,6 +39,12 @@ import {
 } from "../lib/generation-stream-policy";
 import { requestChatScrollToBottom } from "../lib/chat-scroll-events";
 import {
+  failRoleplaySound,
+  openRoleplaySoundStream,
+  receiveRoleplaySound,
+  roleplaySoundPath,
+} from "../lib/roleplay-tts-sounds";
+import {
   notifyTTSUserMessageReady,
   TTS_AUTOPLAY_MESSAGE_READY_EVENT,
   type TTSAutoplayMessage,
@@ -50,6 +56,7 @@ import { advancedMemoryKeys, ADVANCED_MEMORY_SETTINGS_EVENT, notifyAdvancedMemor
 import type { AdvancedMemoryJob, AdvancedMemoryReceipt, AdvancedMemoryStatus } from "@marinara-engine/shared";
 import { discardPendingGameStatePatch } from "./use-game-state-patcher";
 import { spatialContextKeys } from "./use-spatial-context";
+import { getCachedEffectiveTTSConfig } from "./use-tts";
 import {
   shouldKeepPendingSpatialTransition,
   spatialOwnerTurnRecoveryPath,
@@ -130,6 +137,32 @@ function showError(msg: string, options?: Pick<ExternalToast, "action" | "id" | 
  * through `showError`/`showAgentFailuresError` too, but aren't "Generate
  * reply" failures and shouldn't overwrite that row with the wrong message.
  */
+/** The Character Tracker changed a Wardrobe outfit (#10134); the chat reloads after the reply anyway. */
+/** One toast per outfit or Form the Character Tracker changed (#10134, #10153). */
+function wardrobeChangeText(change: Record<string, unknown>): string | null {
+  const name = change.characterName;
+  if (typeof name !== "string") return null;
+  const item = typeof change.itemName === "string" ? change.itemName : null;
+  const previous = typeof change.previousName === "string" ? change.previousName : null;
+  if (change.slot === "form") {
+    return item
+      ? translate("generation.wardrobe.formChanged", { name, form: item })
+      : translate("generation.wardrobe.formCleared", { name });
+  }
+  if (item) return translate("generation.wardrobe.changed", { name, outfit: item });
+  return previous
+    ? translate("generation.wardrobe.outfitRemoved", { name, outfit: previous })
+    : translate("generation.wardrobe.outfitCleared", { name });
+}
+
+function showWardrobeChanges(data: unknown) {
+  const changes = (data as { changes?: unknown } | null)?.changes;
+  for (const change of Array.isArray(changes) ? changes : []) {
+    const text = change && typeof change === "object" ? wardrobeChangeText(change as Record<string, unknown>) : null;
+    if (text) toast.info(text);
+  }
+}
+
 function setGenerateReplyError(formattedMessage: string, chatId: string, qc: QueryClient) {
   const connectionId = qc.getQueryData<Chat>(chatKeys.detail(chatId))?.connectionId ?? null;
   useUIStore.getState().setLastAppError({
@@ -1630,6 +1663,17 @@ export function useGenerate() {
         (splitPartIdsBefore.get(id) ?? []).flatMap((partId) => persistedMessages.get(partId) ?? []);
       const isSplitPart = (id: string) =>
         pendingSplitPartIds.includes(id) || [...splitPartIdsBefore.values()].some((ids) => ids.includes(id));
+      // Roleplay sound cues (#10011). Auto-play holds the sounds of the reply it reads from when that reply is ready,
+      // so a sound that comes before this stream's ready reply (an agent still rewriting it) waits for that instead of
+      // playing first. Once a reply is ready, a sound for any other reply, such as an earlier group responder's, plays.
+      let replyReady = false;
+      const soundsBeforeReady: Array<() => void> = [];
+      const playRoleplaySound = (path: string) => {
+        if (isActiveChat()) audioManager.playSfx(path);
+      };
+      const receiveSoundsBeforeReady = () => {
+        for (const receive of soundsBeforeReady.splice(0)) receive();
+      };
       // A reply held for a rewrite is shown by the live stream and joins the message list only after its
       // agent results, so while this stream is live they check the held reply (#7592). Any other reply
       // the list does not show, such as one the user deleted, still turns its results away. Deletes are hidden
@@ -1999,6 +2043,8 @@ export function useGenerate() {
             stallCheckPending = false;
           });
       }, STREAM_STALL_POLL_MS);
+      // Sounds still being made for this stream's replies can come until it closes.
+      const roleplaySoundStream = openRoleplaySoundStream();
 
       try {
         const {
@@ -2652,6 +2698,13 @@ export function useGenerate() {
               break;
             }
 
+            case "wardrobe_changed": {
+              // The chat's Wardrobe pick moved: reload it (also when another chat is open) so the sprites follow.
+              void qc.invalidateQueries({ queryKey: chatKeys.detail(params.chatId) });
+              if (isActiveChat()) showWardrobeChanges(event.data);
+              break;
+            }
+
             case "chat_summary": {
               // Refresh the chat detail so the summary popover picks up the new value
               qc.invalidateQueries({ queryKey: chatKeys.detail(params.chatId) });
@@ -2871,6 +2924,7 @@ export function useGenerate() {
               }
               await qc.cancelQueries({ queryKey: chatKeys.messages(params.chatId), exact: true });
               persistedMessages.set(savedMessage.id, savedMessage);
+              roleplaySoundStream.saved(savedMessage.id);
               if (remainingContent !== null) {
                 // The part keeps the reasoning, so the live reply stops showing it. The cache update below
                 // lands in the same tick, so the part and the shortened live reply appear together.
@@ -2979,6 +3033,9 @@ export function useGenerate() {
                   setDelayedCharacterInfo(null);
                 }
               }
+              // Auto-play has now taken hold of this reply's sounds if it reads it.
+              replyReady = true;
+              receiveSoundsBeforeReady();
               break;
             }
 
@@ -3127,7 +3184,15 @@ export function useGenerate() {
             }
 
             case "roleplay_command_error": {
-              const data = event.data as { invalid?: boolean; rollLimit?: boolean; error?: string };
+              const data = event.data as {
+                invalid?: boolean;
+                rollLimit?: boolean;
+                error?: string;
+                messageId?: string;
+                name?: string;
+              };
+              // A reading waiting for a sound that failed goes on without it.
+              if (data.messageId && typeof data.name === "string") failRoleplaySound(data.messageId, data.name);
               toast.error(
                 data.rollLimit
                   ? translate("roleplay.commands.roll.limit")
@@ -3138,10 +3203,18 @@ export function useGenerate() {
               break;
             }
             case "roleplay_sound": {
-              const data = event.data as { url?: string };
+              const data = event.data as { url?: string; messageId?: string; name?: string };
               qc.invalidateQueries({ queryKey: chatKeys.messages(params.chatId) });
-              if (isActiveChat() && data.url?.startsWith("/api/game-assets/file/sfx/")) {
-                audioManager.playSfx(decodeURIComponent(data.url.slice("/api/game-assets/file/".length)));
+              const path = roleplaySoundPath(data.url);
+              if (isActiveChat() && path) {
+                const messageId = data.messageId ?? "";
+                // A reading of the reply plays the sound at its place; otherwise it plays now, as it comes.
+                const receive = () => receiveRoleplaySound(messageId, data.name ?? "", path, playRoleplaySound);
+                // The same gate ChatArea's Auto-play reads: the effective config, not the app-level settings.
+                const tts = getCachedEffectiveTTSConfig(qc);
+                if (chatModeForGeneration === "roleplay" && tts?.speechEnabled && tts.config.autoplayRP && !replyReady)
+                  soundsBeforeReady.push(receive);
+                else receive();
               }
               break;
             }
@@ -3642,6 +3715,8 @@ export function useGenerate() {
         return await confirmDurableSubmittedUserTurn();
       } finally {
         clearInterval(stallWatchdog);
+        receiveSoundsBeforeReady();
+        roleplaySoundStream.close();
         abortController.signal.removeEventListener("abort", forwardStreamAbort);
         // Stream has terminated (done, error, abort, or unexpected throw) —
         // guarantee the Mari indicator clears even if the end SSE never arrived.
@@ -4039,6 +4114,7 @@ export function useGenerate() {
 
         let agentResultCount = 0;
         let trackerPatchCount = 0;
+        let wardrobeChangeReceived = false;
         let spriteChangeReceived = false;
         let retryAgentEventGenerationId: string | null = null;
         const failedRetryFailures: Array<ReturnType<typeof toAgentFailure>> = [];
@@ -4230,7 +4306,7 @@ export function useGenerate() {
                   const bg = result.data as { chosen?: string | null; generated?: boolean };
                   if (bg.chosen) {
                     applyAgentBackgroundChoice(bg.chosen);
-                    // The retry route saved the pick and its "why" note without a metadata_patch event.
+                    // A pinned place saves its "why" note without a metadata_patch event.
                     void qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
                   }
                   if (bg.generated) {
@@ -4311,6 +4387,13 @@ export function useGenerate() {
               if (!isActiveChat()) break;
               discardPendingGameStatePatch(chatId);
               applyGameStatePatchToStore(chatId, patch);
+              break;
+            }
+            case "wardrobe_changed": {
+              // The chat's Wardrobe pick moved: reload the chat so the sprites follow the new outfit's folder.
+              void qc.invalidateQueries({ queryKey: chatKeys.detail(chatId) });
+              wardrobeChangeReceived = true;
+              if (isActiveChat()) showWardrobeChanges(event.data);
               break;
             }
             case "turn_game_state_patch": {
@@ -4470,7 +4553,7 @@ export function useGenerate() {
             toast.success(translate("ui.chat.customAgentBackfill.completed"));
           } else if (agentResultCount === 0) {
             toast.warning("No agents ran. Add tracker agents to this chat or check their connection settings.");
-          } else if (isTrackerRetry && trackerPatchCount === 0) {
+          } else if (isTrackerRetry && trackerPatchCount === 0 && !wardrobeChangeReceived) {
             toast.warning("Agent run finished, but no tracker changes were returned.");
           } else {
             toast.success("Agent retry completed");

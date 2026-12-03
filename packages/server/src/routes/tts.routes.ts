@@ -32,6 +32,7 @@ import {
   type TTSModelsResponse,
   type TTSVoicesResponse,
   BUILTIN_TTS_DEFAULT_VOICE,
+  type RoleplaySoundSource,
 } from "@marinara-engine/shared";
 import { createAppSettingsStorage } from "../services/storage/app-settings.storage.js";
 import { builtinTtsService } from "../services/sidecar/builtin-tts.service.js";
@@ -48,6 +49,7 @@ import { buildTTSRequestPreview, TTS_PREVIEW_TEXT } from "../services/tts/reques
 import { reserveOutboundSlot } from "../services/connections/outbound-request-pacer.js";
 import { AudioGenerationProviderError } from "../services/audio/generative-audio-providers.js";
 import { AudioGenerationConfigurationError, generateAudioAsset } from "../services/audio/generative-audio.service.js";
+import { findLibraryAsset } from "../services/game/asset-meaning-match.service.js";
 import {
   buildElevenLabsTextInput,
   buildOfficialPocketTtsForm,
@@ -78,6 +80,7 @@ import {
   parseStoredConfig,
   readStoredConfig,
   resolveAudioConfig,
+  resolveNarratorSource,
   withActiveSourceProfile,
 } from "../services/tts/audio-config-resolution.js";
 
@@ -185,6 +188,8 @@ const speakSchema = z.object({
   voice: z.string().max(TTS_VOICE_MAX_LENGTH).optional(),
   /** Optional audio-connection override (#5146); absent = default/legacy resolution. */
   audioConnectionId: z.string().optional(),
+  /** A line read by the separate narrator voice, which goes to the narrator's own source when one is set (#9970). */
+  narrator: z.boolean().optional(),
 });
 
 const ttsQuerySchema = z.object({
@@ -250,6 +255,35 @@ export async function generateRoleplaySoundEffect(
   signal?: AbortSignal,
 ) {
   return generateAudioAsset(db, { kind: "sfx", prompt, audioConnectionId: connectionId, debugMode, signal });
+}
+
+/**
+ * The clip for a Roleplay [sound] cue: a Game Assets sound effect found as Game Mode finds one (bundled, uploaded or
+ * generated earlier), else a generated clip when the chat allows generation. Null when the library has none and the
+ * chat uses the library only.
+ */
+export async function resolveRoleplaySoundCue(
+  db: DB,
+  description: string,
+  options: {
+    source: RoleplaySoundSource;
+    connectionId: string | null;
+    debugMode: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ path: string; library: boolean } | null> {
+  const library = await findLibraryAsset(db, description, "sfx", { signal: options.signal });
+  options.signal?.throwIfAborted();
+  if (library) return { path: library.path, library: true };
+  if (options.source === "library") return null;
+  const generated = await generateRoleplaySoundEffect(
+    db,
+    description,
+    options.connectionId,
+    options.debugMode,
+    options.signal,
+  );
+  return { path: generated.path, library: false };
 }
 
 // ── Helpers ─────────────────────────────────────
@@ -1202,8 +1236,18 @@ export async function ttsRoutes(app: FastifyInstance) {
   app.get("/effective-config", async (req) => {
     const { connectionId } = ttsQuerySchema.parse(req.query ?? {});
     const resolution = await resolveAudioConfig(storage, connections, connectionId);
+    // Readers key narration clips by the narrator connection's identity, and leave narration to this one without it.
+    const narrator = await resolveNarratorSource(storage, connections, resolution.cfg);
     return {
-      config: maskTTSConfigForResponse(resolution.cfg),
+      config: {
+        ...maskTTSConfigForResponse(resolution.cfg),
+        narratorSourceIdentity: narrator && {
+          source: narrator.cfg.source,
+          baseUrl: narrator.cfg.baseUrl,
+          model: narrator.cfg.model,
+          voice: narrator.cfg.voice,
+        },
+      },
       resolvedConnectionId: resolution.resolvedConnectionId,
       resolvedConnectionName: resolution.resolvedConnectionName,
       resolvedSource: resolution.resolvedSource,
@@ -1466,17 +1510,17 @@ export async function ttsRoutes(app: FastifyInstance) {
    * Proxies a TTS request to the configured provider and streams the audio back.
    */
   app.post("/speak", async (req, reply) => {
-    const { text, speaker, tone, voice, audioConnectionId } = speakSchema.parse(req.body);
+    const { text, speaker, tone, voice, audioConnectionId, narrator } = speakSchema.parse(req.body);
 
-    const { cfg, speechEnabled, resolvedConnectionId } = await resolveAudioConfig(
-      storage,
-      connections,
-      audioConnectionId,
-    );
+    const main = await resolveAudioConfig(storage, connections, audioConnectionId);
 
-    if (!speechEnabled) {
+    if (!main.speechEnabled) {
       return reply.status(400).send({ error: "TTS is not enabled" });
     }
+
+    // Narration goes to the narrator's own connection with its own voice; without one it reads as before.
+    const narratorSource = narrator ? await resolveNarratorSource(storage, connections, main.cfg) : null;
+    const { cfg, resolvedConnectionId } = narratorSource ?? main;
 
     if (cfg.source === "elevenlabs" && !cfg.apiKey) {
       return reply.status(400).send({ error: "ElevenLabs API key is not configured" });
@@ -1486,7 +1530,7 @@ export async function ttsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "xAI API key is not configured" });
     }
 
-    const requestVoice = resolveTTSRequestVoice(cfg.voice, voice);
+    const requestVoice = resolveTTSRequestVoice(cfg.voice, narratorSource ? main.cfg.narratorSourceVoice : voice);
 
     // The built-in voice model runs inside Marinara: no address, key or request to a server.
     if (cfg.source === "builtin") {

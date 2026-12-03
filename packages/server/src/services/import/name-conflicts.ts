@@ -12,20 +12,21 @@ import { eq } from "../../db/file-query.js";
 import {
   importConflictIsRecoverable,
   importConflictNameKey,
+  type CardLibrary,
   type ImportConflictCandidate,
   type ImportConflictKind,
   type ImportNameConflict,
 } from "@marinara-engine/shared";
 import type { DB } from "../../db/connection.js";
-import { characters, lorebooks, personas, promptPresets } from "../../db/schema/index.js";
+import { characters, lorebooks, promptPresets } from "../../db/schema/index.js";
 
 interface ExistingRow {
   id: string;
   name: string;
 }
 
-/** A character keeps its name inside the card JSON, so the row alone does not carry one. */
-function readCharacterName(data: string): string | null {
+/** A card keeps its name inside the card JSON, so the row alone does not carry one. */
+function readCardName(data: string): string | null {
   try {
     const parsed = JSON.parse(data) as { name?: unknown };
     return typeof parsed.name === "string" && parsed.name.trim() ? parsed.name : null;
@@ -36,22 +37,21 @@ function readCharacterName(data: string): string | null {
   }
 }
 
+/** Characters and personas share the `characters` table; each kind matches only its own library. */
+async function cardRows(db: DB, library: CardLibrary): Promise<ExistingRow[]> {
+  const rows = await db.select().from(characters).where(eq(characters.library, library));
+  return rows.flatMap((row) => {
+    const name = readCardName(row.data);
+    return name ? [{ id: row.id, name }] : [];
+  });
+}
+
 async function existingRows(db: DB, kind: ImportConflictKind): Promise<ExistingRow[]> {
   switch (kind) {
-    case "character": {
-      const rows = await db.select().from(characters);
-      return rows.flatMap((row) => {
-        const name = readCharacterName(row.data);
-        return name ? [{ id: row.id, name }] : [];
-      });
-    }
-    case "persona": {
-      const rows = await db.select().from(personas);
-      return rows.flatMap((row) => {
-        const name = readCharacterName(row.data);
-        return name ? [{ id: row.id, name }] : [];
-      });
-    }
+    case "character":
+      return cardRows(db, "character");
+    case "persona":
+      return cardRows(db, "persona");
     case "lorebook": {
       const rows = await db.select().from(lorebooks);
       return rows.map((row) => ({ id: row.id, name: row.name }));
@@ -96,18 +96,4 @@ export async function findImportNameConflicts(
     });
   }
   return conflicts;
-}
-
-/** Whether a row the caller means to overwrite is still there. */
-export async function importTargetExists(db: DB, kind: ImportConflictKind, id: string): Promise<boolean> {
-  switch (kind) {
-    case "character":
-      return (await db.select().from(characters).where(eq(characters.id, id))).length > 0;
-    case "persona":
-      return (await db.select().from(personas).where(eq(personas.id, id))).length > 0;
-    case "lorebook":
-      return (await db.select().from(lorebooks).where(eq(lorebooks.id, id))).length > 0;
-    case "preset":
-      return (await db.select().from(promptPresets).where(eq(promptPresets.id, id))).length > 0;
-  }
 }

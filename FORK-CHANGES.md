@@ -10,15 +10,11 @@ These live inside files upstream also edits, so an upstream merge can silently r
 
 ### Dev-server port resolution
 
-`scripts/dev.mjs` and `packages/client/vite.config.ts` now load the repo-root `.env` before resolving `PORT`, matching how the server resolves it in `packages/server/src/config/runtime-config.ts`.
+Upstream resolves `PORT` and `VITE_PORT` from the server's `.env` itself (`resolveServerPort` in `scripts/dev.mjs`, `readEnvOrRootEnv` in `packages/client/vite.config.ts`, #10054). The fork still loads the whole file with `process.loadEnvFile` in both, so the non-port keys (`AUTO_OPEN_BROWSER`, `VITE_HOST`, `VITE_CACHE_DIR` and the rest) reach Vite's module-load reads and the processes `dev.mjs` spawns. Without the load, `AUTO_OPEN_BROWSER=false` in `.env` does not stop Vite opening a tab.
 
-Upstream reads `PORT` only from `process.env` in both files and falls back to `7860`. The server reads the repo `.env`, so setting `PORT=7870` there makes the server bind 7870 while the readiness probe polls 7860 and the client proxies `/api` to 7860. `pnpm dev` then fails after the full 120-second timeout with `Server did not become ready ... (fetch failed)` and no indication that a port is involved — made harder to spot because `LOG_LEVEL=warn` suppresses the server's own "listening on" line.
+`process.loadEnvFile()` never overrides a value already in the environment, so an exported value still wins over the file. In `vite.config.ts` the load must stay above the `DEV_SERVER_*` constants, which evaluate at module load. A relative `MARINARA_ENV_FILE` resolves from the repo root, as upstream's reader does.
 
-`process.loadEnvFile()` never overrides a value already in the environment, so `PORT=... pnpm dev` still wins over the file. In `vite.config.ts` the load must stay **above** `DEV_SERVER_PORT`, because those constants evaluate at module load.
-
-Upstream now resolves `PORT` from `.env` too (`resolveServerPort` in `dev.mjs`, `resolveDevProxyPort` in `vite.config.ts`), but only `PORT`. The fork's full `.env` load stays for `VITE_PORT`, `VITE_HOST` and the browser-open switches, and the proxy target is upstream's `DEV_PROXY_PORT`.
-
-Guarded by `pnpm dev-ports:check`, which runs inside `pnpm check`.
+Guarded by `pnpm dev-ports:check`, which runs inside `pnpm check` and pins the load and its place above those reads.
 
 ### Shared message action button carries gesture handlers
 
@@ -205,6 +201,32 @@ fork's `resolved.config` / `resolvedConnectionId` reads. Proven by `tts-source-p
 `tts/tts-provider-registry` (no speed for v4) and `e2e/persona-tts.e2e.ts`, which casts through
 the connection editor and mocks `/api/tts/effective-config` instead of upstream's TTS card and
 `/api/tts/config`.
+
+### The narrator source is a connection in Voice casting
+
+Upstream's Narrator source (#9970) sends narrator lines to another voice model and stores the choice
+in the app-level TTS settings, with `tts-source:<source>` picker values for this device's sources.
+In the fork, `narratorSource` holds an audio connection id and lives in the speaking connection's
+cast: `audioConnectionSettingsSchema` is built from the shared TTS profile schema, so the field
+arrives there without a list of its own. `AudioVoiceCasting.tsx` hosts the select and its voice
+picker; empty means the character voices' connection. The built-in model is already a connection
+here, so the device values are not carried.
+
+- `resolveNarratorSource` (`services/tts/audio-config-resolution.ts`) checks the row with
+  `connections.getWithKey` before resolving it, because `resolveAudioConfig` falls back to the default
+  connection for a missing id. A deleted or under-review connection, or ElevenLabs with no voice, hands
+  narration back to the speaking connection, never to the audio default.
+- `/speak` sends narrator lines there with `narratorSourceVoice`; `/effective-config` reports
+  `narratorSourceIdentity` in `config`, which keys narrator clips and gates the narrator marking.
+- `use-generate.ts` holds Roleplay sound cues for the reading when the effective config has
+  `speechEnabled` and `autoplayRP`, the same gate as ChatArea's Auto-play. Upstream reads the
+  app-level `/tts/config` cache, which the fork rarely loads.
+- `ChatMessage` keys Speak clips with the resolved audio connection id, so Speak replays the clips
+  Auto-play cached, and `buildMessageTTSVoiceRequests` keeps `fastFirstChunk`.
+
+Patches to files upstream also edits: `routes/tts.routes.ts`, `types/tts.ts`, `hooks/use-generate.ts`,
+`chat/ChatMessage.tsx`, `lib/tts-roleplay-speaker-extractor.ts`. Proven by
+`tts/tts-narrator-source` (routing, fallbacks, the effective-config field).
 
 ### Launchers stop a running copy cleanly and take its place
 
@@ -511,6 +533,11 @@ One dialog serves a whole batch, with a per-row choice and an apply-to-all,
 because a folder drop can collide a dozen times and answering the same question a
 dozen times is how people stop reading it. Every row starts on keep-both, so
 dismissing the dialog changes nothing.
+
+Personas live in the `characters` table under `library: "persona"` (storage
+format 12), so `name-conflicts.ts` matches each kind against its own library,
+and both importers treat an overwrite target in the other library as absent and
+create instead. `characters/import-name-conflicts` pins the separation.
 
 Upstream-hot files touched: `routes/import.routes.ts` (the lookup route, the
 conflict on the inspect response, a ninth argument on `importCharacterBuffer`,
@@ -1632,6 +1659,33 @@ Patches to upstream files: `packages/client/src/components/chat/ChatBranchesPane
 and `packages/client/src/localization/locales/en.json`.
 
 Covered by `scripts/regressions/chat/chat-branch-preview.regression.ts`.
+
+### Sync with upstream, 2026-12-03
+
+578 upstream commits, merge base `55a7274a25`, through `a81b2274b5`. v2.5.3 on both sides, storage format
+11 to 12. 92 overlapping files, 29 conflicts.
+
+- **Card store (#10025, #10073, #10144, #10169).** Personas move into `characters` with their ids
+  unchanged, so voice-cast rows, chats and presets keyed by persona id still match. The import overwrite
+  path is scoped by library (see "Importing a name you already have"). `tracker-preset.service.ts`
+  reads persona tracker fields from `data.extensions.personaStats`.
+- **Narrator source (#9975).** Carried as a connection in Voice casting; see "The narrator source is
+  a connection in Voice casting". Upstream's TTS card picker and `tts-source:` values are not taken.
+- **Author's notes on agent retry.** Retry passes the fork's combined note text with upstream's
+  `authorNotesDepth`, so agents place the whole block at the chat note's depth, as the main generate
+  path does.
+- **Ported by hand.** Upstream's `savedConnectionMaxTokens` (#10028) takes the fork's
+  `GenerationParameterRuntime`. `capability-agent-lorebook.service.ts` keeps `buildChatMacroContext`
+  beside upstream's `withActiveSwipes`.
+- **Dev ports (#10054).** Upstream now reads `VITE_PORT` from `.env`; `dev-ports:check` no longer pins
+  the old `resolveDevProxyPort` body.
+- **Lanes.** `scene-participants` expects `<speaker name="Al">` where a merged turn re-writes an encoded
+  tag through `formatSpeakerTag`; cut replies keep the model's own spelling. The manual Illustrator
+  case in `agent-tracker-context` reads `<current_game_state>`, the block upstream's shared writer
+  (#10146) now emits.
+
+Patches in upstream files from this sync: `retry-agents-route.ts`, `agent-generation-parameters.ts`,
+`marinara.importer.ts`, `st-character.importer.ts`, `tts.routes.ts`, `use-generate.ts`, `ChatMessage.tsx`.
 
 ### Sync with upstream, 2026-11-30
 

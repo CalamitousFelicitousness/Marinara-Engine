@@ -12,7 +12,9 @@ import {
   imageEditValidationError,
   parseChatImageGenerationRecord,
   LOCAL_SIDECAR_CONNECTION_ID,
+  mergeNegativePrompt,
   readImageAppearanceOverride,
+  readImageNegativeTags,
   resolveImageBackend,
   resolveGameSetupArtStylePrompt,
   VIDEO_GENERATION_SETTINGS_KEY,
@@ -35,10 +37,9 @@ import { removeSavedVideoFromDisk, type VideoReferenceImage } from "../services/
 import { resolveGameVideoRuntime } from "../services/video/game-video-runtime.js";
 import {
   NovelAiEditInputError,
-  generateImage,
+  generateAndSaveGalleryImage,
   readNovelAiPngSeed,
   removeSavedImageFromDisk,
-  saveImageToDisk,
 } from "../services/image/image-generation.js";
 import { resolveGalleryImagePath } from "../services/image/gallery-image-path.js";
 import { parseThumbnailWidth, resolveThumbPath } from "../services/image/image-thumbnail.js";
@@ -139,6 +140,7 @@ import {
 import {
   readPreferredCharacterReferenceImage,
   readPreferredPersonaReferenceImage,
+  recordedWardrobePathsFor,
 } from "../services/image/illustrator-references.js";
 import {
   attachVideoToMessage,
@@ -162,6 +164,11 @@ import { tryParseJsonRecord } from "../lib/json-repair.js";
 import { notFound } from "../utils/not-found.js";
 import { parseJsonRecord, isRecord } from "../utils/large-json.js";
 import { GALLERY_IMAGE_REGENERATE_RATE_LIMIT } from "../middleware/rate-limit.js";
+import { readPersonaFields } from "@marinara-engine/shared";
+
+/** A persona card row read as its fields (null when missing). */
+const personaFieldsOrNull = <T extends Parameters<typeof readPersonaFields>[0]>(row: T | null) =>
+  row ? readPersonaFields(row) : null;
 
 const GALLERY_DIR = join(DATA_DIR, "gallery");
 const SPRITES_DIR = join(DATA_DIR, "sprites");
@@ -769,7 +776,6 @@ export async function reviseImagePromptDraft(
                   "When a separate caption helps fulfill the guidance, move character-specific details from the draft into one caption per visible subject, including solo subjects. Use a short descriptive name if the draft gives no name. Keep counts, shared actions, composition and setting in the main prompt.",
                   `Return at most ${captionLimit} captions. Use an empty array when no separate caption is needed. Preserve the draft's characters.`,
                   ...NOVELAI_CHARACTER_PROMPT_RULES,
-                  'Omit "position" unless the layout is clear and you can give both x and y as numbers.',
                 ]),
           ]
         : hasDraftCaptions
@@ -1063,7 +1069,7 @@ export async function galleryRoutes(app: FastifyInstance) {
       if (name) names.add(name);
     }
     for (const personaId of personaIds.slice(0, 2)) {
-      const persona = await characters.getPersona(personaId, chat.id);
+      const persona = await characters.getPersona(personaId, chat.id).then(personaFieldsOrNull);
       const name = getPersonaName(persona, "");
       if (name) names.add(name);
     }
@@ -1422,7 +1428,7 @@ export async function galleryRoutes(app: FastifyInstance) {
 
     for (const personaId of personaIds) {
       if (!isSafeAssetSegment(personaId)) continue;
-      const persona = await characters.getPersona(personaId, chat.id);
+      const persona = await characters.getPersona(personaId, chat.id).then(personaFieldsOrNull);
       if (!persona) continue;
       const ownerName = getPersonaName(persona, "Persona");
       const images = await personaGallery.listByPersonaId(personaId);
@@ -1824,7 +1830,7 @@ export async function galleryRoutes(app: FastifyInstance) {
         }
         const persona =
           chat.personaId && personaIds.includes(chat.personaId)
-            ? await characters.getPersona(chat.personaId, chat.id)
+            ? await characters.getPersona(chat.personaId, chat.id).then(personaFieldsOrNull)
             : null;
         const people = [
           ...candidates,
@@ -2078,6 +2084,7 @@ export async function galleryRoutes(app: FastifyInstance) {
     );
     let finalPrompt = selfiePositivePrompt ? `${imagePrompt}, ${selfiePositivePrompt}` : imagePrompt;
     let referenceImages: string[] | undefined;
+    let selfieWardrobe: { wardrobeImagePaths: string[]; wardrobeReplacedIds: string[] } | undefined;
     const selfieUseAvatarReferences = meta.selfieUseAvatarReferences === true;
     const selfieIncludeCharacterAppearance = meta.selfieIncludeCharacterAppearance === true;
     if (selfieUseAvatarReferences || selfieIncludeCharacterAppearance) {
@@ -2101,7 +2108,10 @@ export async function galleryRoutes(app: FastifyInstance) {
         requestedNames: [characterName],
         promptText: [characterName, input.context ?? "", imagePrompt].join("\n"),
         fallbackToChatCharacters: false,
-        maxReferences: 1,
+        // One main picture (avatar, sheet or a worn Form's), then a worn item's other pictures where the connection
+        // takes extras (#10096). One character, no persona, so nothing else can fill the room.
+        maxReferences: 6,
+        includeWardrobeExtras: imageConnectionTakesEntryPictures(imageConn),
       });
       if (selfieIncludeCharacterAppearance && referenceResolution.appearanceBlock) {
         finalPrompt += `\n\n${referenceResolution.appearanceBlock}`;
@@ -2112,6 +2122,11 @@ export async function galleryRoutes(app: FastifyInstance) {
       }
       if (selfieUseAvatarReferences && referenceResolution.referenceImages.length > 0) {
         referenceImages = referenceResolution.referenceImages;
+        // A worn Form's picture may stand in for the avatar; Regenerate sends the same (#10096).
+        selfieWardrobe = {
+          wardrobeImagePaths: referenceResolution.wardrobeImagePaths,
+          wardrobeReplacedIds: referenceResolution.wardrobeReplacedIds,
+        };
         if (referenceResolution.referenceLine && !suppressReferencePromptLine) {
           finalPrompt += `\n\n${referenceResolution.referenceLine}`;
         }
@@ -2129,7 +2144,14 @@ export async function galleryRoutes(app: FastifyInstance) {
     const compiledPrompt = compileImagePrompt({
       kind: "selfie",
       prompt: finalPrompt,
-      negativePrompt: selfieNegativePrompt || undefined,
+      // One character: its negative tags join the negative, like the character-sent selfie's lone subject.
+      negativePrompt:
+        (selfieIncludeCharacterAppearance
+          ? mergeNegativePrompt(
+              selfieNegativePrompt,
+              readImageNegativeTags(parseJsonRecord(characterData.extensions)) ?? "",
+            )
+          : selfieNegativePrompt) || undefined,
       styleProfiles: imageSettings.styleProfiles,
       styleProfileId,
       imageDefaults,
@@ -2179,47 +2201,62 @@ export async function galleryRoutes(app: FastifyInstance) {
       }
     }
 
+    const unsavedSelfiePaths = new Set<string>();
     try {
       const imageResults = await generateIllustratorImageVariants({
         count: meta.illustratorImagesPerGeneration,
-        generate: () =>
-          generateImage(imageSource, imageBaseUrl, imageConn.apiKey || "", imageServiceHint, {
-            prompt: providerPrompt,
-            negativePrompt: providerNegativePrompt || undefined,
-            model: imageModel,
-            width,
-            height,
-            imageEndpointId: imageConn.imageEndpointId || undefined,
-            comfyWorkflow: imageConn.comfyuiWorkflow || undefined,
-            imageDefaults,
-            quality: resolveConnectionImageQuality(imageConn),
-            referenceImages,
-            signal: selfieAbortSignal,
-            fallback: imageFallback,
-          }),
+        generate: async () => {
+          const result = await generateAndSaveGalleryImage(
+            chatId,
+            imageSource,
+            imageBaseUrl,
+            imageConn.apiKey || "",
+            imageServiceHint,
+            {
+              prompt: providerPrompt,
+              negativePrompt: providerNegativePrompt || undefined,
+              model: imageModel,
+              width,
+              height,
+              imageEndpointId: imageConn.imageEndpointId || undefined,
+              comfyWorkflow: imageConn.comfyuiWorkflow || undefined,
+              imageDefaults,
+              quality: resolveConnectionImageQuality(imageConn),
+              referenceImages,
+              signal: selfieAbortSignal,
+              fallback: imageFallback,
+            },
+            { shared: true },
+          );
+          unsavedSelfiePaths.add(result.filePath);
+          return result;
+        },
         onVariantError: (error, index) =>
           logger.warn(error, "[gallery/selfie] Variant %d failed for chat %s", index + 1, chatId),
       });
       const savedImages = [];
       for (const imageResult of imageResults) {
-        const filePath = saveImageToDisk(chatId, imageResult.base64, imageResult.ext, { shared: true });
+        const { filePath } = imageResult;
         const image = await storage.create({
           chatId,
           filePath,
           prompt: providerPrompt,
           provider: imageConn.provider ?? "image_generation",
           model: imageModel || "unknown",
-          width,
-          height,
+          width: imageResult.width,
+          height: imageResult.height,
           generation: buildChatImageGenerationRecord({
             prompt: providerPrompt,
+            requestSize: { width, height },
             connectionId: imageResult.effectiveConnection?.connectionId ?? imageConn.id,
             negativePrompt: providerNegativePrompt,
             referenceCharacterIds: referenceImages ? [character.id] : [],
+            ...(referenceImages ? selfieWardrobe : {}),
             seed: imageResult.seed,
           }),
         });
         if (!image) throw new Error("Generated selfie metadata could not be saved");
+        unsavedSelfiePaths.delete(filePath);
         await persistGeneratedImageToEntityGalleries({
           enabled: imageSettings.autoSaveToGalleries,
           sourceFilePath: filePath,
@@ -2231,8 +2268,8 @@ export async function galleryRoutes(app: FastifyInstance) {
           prompt: providerPrompt,
           provider: imageConn.provider ?? "image_generation",
           model: imageModel || "unknown",
-          width,
-          height,
+          width: imageResult.width,
+          height: imageResult.height,
         });
         savedImages.push(image);
       }
@@ -2252,6 +2289,14 @@ export async function galleryRoutes(app: FastifyInstance) {
       logger.warn(err, "[gallery/selfie] Selfie generation failed for chat %s", chatId);
       const message = err instanceof Error ? err.message : "Selfie generation failed";
       return reply.status(502).send({ error: message });
+    } finally {
+      for (const filePath of unsavedSelfiePaths) {
+        try {
+          removeSavedImageFromDisk(filePath);
+        } catch (error) {
+          logger.warn(error, "[gallery/selfie] Could not remove an unrecorded selfie");
+        }
+      }
     }
   });
 
@@ -2340,7 +2385,8 @@ export async function galleryRoutes(app: FastifyInstance) {
     let savedFilePath: string | null = null;
     let metadataSaved = false;
     try {
-      const generated = await generateImage(
+      const generated = await generateAndSaveGalleryImage(
+        chatId,
         context.imageSource,
         context.imageBaseUrl,
         context.imageConnection.apiKey || "",
@@ -2360,7 +2406,7 @@ export async function galleryRoutes(app: FastifyInstance) {
           fallback: context.imageFallback,
         },
       );
-      const filePath = saveImageToDisk(chatId, generated.base64, generated.ext);
+      const { filePath } = generated;
       savedFilePath = filePath;
       const image = await storage.create({
         chatId,
@@ -2368,10 +2414,11 @@ export async function galleryRoutes(app: FastifyInstance) {
         prompt: compiledPrompt.prompt,
         provider: context.imageConnection.provider ?? "image_generation",
         model: context.imageModel || "unknown",
-        width: compiledPrompt.width,
-        height: compiledPrompt.height,
+        width: generated.width,
+        height: generated.height,
         generation: buildChatImageGenerationRecord({
           prompt: compiledPrompt.prompt,
+          requestSize: { width: compiledPrompt.width, height: compiledPrompt.height },
           connectionId: context.imageConnection.id,
           negativePrompt: compiledPrompt.negativePrompt,
           seed: generated.seed,
@@ -2606,8 +2653,8 @@ export async function galleryRoutes(app: FastifyInstance) {
         seedOverride = recoveredSeed;
       }
 
-      const width = original.width ?? imageSettings.illustration.width;
-      const height = original.height ?? imageSettings.illustration.height;
+      const width = record?.requestSize?.width ?? original.width ?? imageSettings.illustration.width;
+      const height = record?.requestSize?.height ?? original.height ?? imageSettings.illustration.height;
       const negativePrompt = (input.negativePrompt ?? record?.negativePrompt ?? "").trim();
       const characterPrompts = input.characterPrompts ?? record?.characterPrompts ?? [];
       const captionLimitError = galleryCaptionLimitError(
@@ -2627,6 +2674,12 @@ export async function galleryRoutes(app: FastifyInstance) {
         input.editMode || !imageConnectionTakesEntryPictures(imageConnection)
           ? undefined
           : references.lorebookImagePaths;
+      // Form pictures stand in for their owners on any connection; outfit extras only where extras are taken.
+      const wardrobeImagePaths = recordedWardrobePathsFor(
+        references.wardrobeImagePaths,
+        references.wardrobeReplacedIds,
+        imageConnectionTakesEntryPictures(imageConnection),
+      );
       let referenceImages: string[] = [];
       if (!input.editMode) {
         const locationImage = references.locationImageId
@@ -2641,8 +2694,11 @@ export async function galleryRoutes(app: FastifyInstance) {
           await readRecordedReferenceImages({
             characterIds: references.characterIds,
             personaId: references.personaId,
+            chatId,
             personaSource: references.personaSource,
             lorebookImagePaths,
+            wardrobeImagePaths,
+            wardrobeReplacedIds: references.wardrobeReplacedIds,
             charactersStore: characters,
             characterGallery,
             personaGallery,
@@ -2678,7 +2734,8 @@ export async function galleryRoutes(app: FastifyInstance) {
       let savedFilePath: string | null = null;
       let savedImageId: string | null = null;
       try {
-        const generated = await generateImage(
+        const generated = await generateAndSaveGalleryImage(
+          chatId,
           imageSource,
           imageBaseUrl,
           imageConnection.apiKey || "",
@@ -2711,10 +2768,9 @@ export async function galleryRoutes(app: FastifyInstance) {
             debugMode: input.debugMode,
             fallback: imageFallback,
           },
+          { shared: true },
         );
-        const savedWidth = generated.width ?? width;
-        const savedHeight = generated.height ?? height;
-        const filePath = saveImageToDisk(chatId, generated.base64, generated.ext, { shared: true });
+        const { filePath } = generated;
         savedFilePath = filePath;
         const prompt = generated.effectivePrompt ?? input.prompt;
         const provider = generated.effectiveConnection?.provider ?? imageConnection.provider ?? "image_generation";
@@ -2725,10 +2781,11 @@ export async function galleryRoutes(app: FastifyInstance) {
           prompt,
           provider,
           model,
-          width: savedWidth,
-          height: savedHeight,
+          width: generated.width,
+          height: generated.height,
           generation: buildChatImageGenerationRecord({
             prompt: input.prompt,
+            requestSize: generated.requestSize ?? { width, height },
             connectionId: generated.effectiveConnection?.connectionId ?? imageConnection.id,
             negativePrompt,
             characterPrompts,
@@ -2737,6 +2794,8 @@ export async function galleryRoutes(app: FastifyInstance) {
             referencePersonaSource: input.editMode ? null : references.personaSource,
             locationImageId: input.editMode ? null : references.locationImageId,
             lorebookImagePaths,
+            wardrobeImagePaths: input.editMode ? [] : wardrobeImagePaths,
+            wardrobeReplacedIds: input.editMode ? [] : references.wardrobeReplacedIds,
             seed: generated.seed,
           }),
         });

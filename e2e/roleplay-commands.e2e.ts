@@ -103,10 +103,14 @@ for (const mode of ["roleplay", "conversation"] as const) {
     // A message without macros must not wait.
     let releasePersonas = () => {};
     const personasHeld = new Promise<void>((resolve) => (releasePersonas = resolve));
-    await page.route("**/api/characters/personas/list", async (route) => {
-      await personasHeld;
-      await route.continue();
-    });
+    // The persona list is the persona library's card list (#10015 D4b), read in pages.
+    await page.route(
+      (url) => url.pathname === "/api/characters" && url.searchParams.get("library") === "persona",
+      async (route) => {
+        await personasHeld;
+        await route.continue();
+      },
+    );
     try {
       await openChat(page, chat.id, {
         chatHelpSeenModes: ["roleplay", "conversation"],
@@ -1676,7 +1680,8 @@ test("Roleplay commands default off, scope private notes, and follow swipes and 
 });
 
 test("Roleplay sound commands reuse cached audio and play the attachment URL", async ({ page, request }, testInfo) => {
-  const description = `A clear bell rings for ${testInfo.project.name}`;
+  // No word here matches a bundled sound effect, so the library has nothing and the cached clip answers.
+  const description = `A clear bell chimes for ${testInfo.project.name}`;
   const hash = createHash("sha256").update(`sfx\0${description.toLowerCase()}`).digest("hex");
   const relativePath = `sfx/generated/${hash}.mp3`;
   const audioUrl = `/api/game-assets/file/${relativePath}`;

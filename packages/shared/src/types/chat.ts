@@ -23,6 +23,7 @@ import type {
   RoleplayCommandToggles,
   RoleplayDocument,
   RoleplayPrivateCommand,
+  RoleplaySoundSource,
 } from "./roleplay-command.js";
 
 export type { SpotifySourceType } from "./spotify.js";
@@ -701,6 +702,8 @@ export interface ChatMetadata {
   roleplayDocumentAudience?: RoleplayCommandAudience;
   roleplayWhisperAudience?: RoleplayCommandAudience;
   roleplaySoundConnectionId?: string | null;
+  /** Where a [sound] cue's clip comes from: the Game Assets library only, or the library and then generation. Missing = "library_then_generate". */
+  roleplaySoundSource?: RoleplaySoundSource;
   /** Show each illustrate command's images inside the message, where the command was written. */
   roleplayIllustrateInline?: boolean;
   /** Chat-scoped Intiface Central WebSocket URL for haptic manual and auto-connect. */

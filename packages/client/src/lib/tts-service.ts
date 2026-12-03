@@ -39,6 +39,8 @@ export interface TTSSpeakOptions {
   voice?: string;
   /** Explicit audio connection to synthesize with. Empty string forces the legacy TTS settings blob. */
   audioConnectionId?: string;
+  /** Read by the separate narrator voice, so the server speaks it with the narrator's own source when one is set. */
+  narrator?: boolean;
   signal?: AbortSignal;
   throwOnError?: boolean;
   cacheKey?: string;
@@ -58,6 +60,8 @@ export interface TTSSpeakRequest {
   characterId?: string;
   tone?: string;
   voice?: string;
+  /** Read by the separate narrator voice (TTSSpeakOptions.narrator). */
+  narrator?: boolean;
   pauseAfterMs?: number;
   cacheKey?: string;
   cacheAliases?: string[];
@@ -73,10 +77,39 @@ export interface TTSSpeakSequenceOptions extends Pick<
   concurrency?: number;
   onChunkStart?: (request: TTSSpeakRequest, index: number) => void;
   onChunkEnd?: (request: TTSSpeakRequest, index: number) => void;
+  /** The sounds to play between these lines, asked for once the lines are known (Roleplay sound cues, #10011). */
+  soundCues?: (requests: readonly TTSSpeakRequest[]) => readonly TTSSoundCue[];
+}
+
+/** A sound played between two lines of a reading. */
+export interface TTSSoundCue {
+  /** It plays before the line at this index of the requests; at or past their end, after the last line. */
+  index: number;
+  /** Settles with what starts the sound, or with null when there is none to play (it failed or never came). */
+  ready: Promise<(() => void) | null>;
+}
+
+/** The longest a reading waits at a sound cue for its sound before going on without it. */
+export const TTS_SOUND_CUE_WAIT_MS = 20_000;
+
+/** A sound cue's player once it is ready, or null when it is not by the deadline or the reading stops. */
+function waitForSoundCue(cue: TTSSoundCue, signal: AbortSignal): Promise<(() => void) | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const settle = (play: (() => void) | null) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(play);
+    };
+    const onAbort = () => settle(null);
+    const timer = setTimeout(() => settle(null), TTS_SOUND_CUE_WAIT_MS);
+    signal.addEventListener("abort", onAbort, { once: true });
+    cue.ready.then(settle, () => settle(null));
+  });
 }
 
 function speechCacheIdentity(
-  options: Pick<TTSSpeakOptions, "audioConnectionId" | "voice" | "speaker" | "tone">,
+  options: Pick<TTSSpeakOptions, "audioConnectionId" | "voice" | "speaker" | "tone" | "narrator">,
 ): string {
   // Caller keys describe the line; the synthesis request also owns its source and voice.
   return JSON.stringify([
@@ -84,6 +117,8 @@ function speechCacheIdentity(
     options.voice || null,
     options.speaker || null,
     options.tone || null,
+    // Only narration sent to the narrator's source differs, so every other line keeps its cached clip.
+    ...(options.narrator ? ["narrator"] : []),
   ]);
 }
 
@@ -467,6 +502,7 @@ class TTSService {
       ...(options.speaker ? { speaker: options.speaker } : {}),
       ...(options.tone ? { tone: options.tone } : {}),
       ...(options.voice ? { voice: options.voice } : {}),
+      ...(options.narrator ? { narrator: true } : {}),
       // "" is meaningful (legacy-blob sentinel), so gate on undefined.
       ...(options.audioConnectionId !== undefined ? { audioConnectionId: options.audioConnectionId } : {}),
     });
@@ -677,8 +713,25 @@ class TTSService {
    * Generate every request first, then play the resulting clips in order.
    * This keeps multi-speaker dialogue from starting until the whole spoken queue is ready.
    */
-  async speakSequence(requests: TTSSpeakRequest[], id?: string, options: TTSSpeakSequenceOptions = {}): Promise<void> {
-    const playableRequests = requests.filter((request) => request.text.trim().length > 0);
+  async speakSequence(
+    requests: TTSSpeakRequest[] | Promise<TTSSpeakRequest[]>,
+    id?: string,
+    options: TTSSpeakSequenceOptions = {},
+  ): Promise<void> {
+    if (!Array.isArray(requests)) {
+      // Lines still being prepared (by the Roleplay speaker extractor) already count as this reading loading:
+      // a second tap stops it and the other Speak buttons wait. The tap primes playback before it is lost.
+      this.stop();
+      const sequence = ++this.sequence;
+      this.preparePlayback();
+      this.setState("loading", id ?? null);
+      const ready = await requests.catch(() => []);
+      if (!this.isCurrentSequence(sequence)) return;
+      if (!ready.some((request) => request.text.trim())) return this.setState("idle");
+      return this.speakSequence(ready, id, options);
+    }
+    const playableIndexes = requests.flatMap((request, index) => (request.text.trim() ? [index] : []));
+    const playableRequests = playableIndexes.map((index) => requests[index]!);
     if (playableRequests.length === 0) return;
 
     this.stop();
@@ -710,6 +763,7 @@ class TTSService {
           speaker: request.speaker,
           tone: request.tone,
           voice: request.voice,
+          narrator: request.narrator,
           audioConnectionId: options.audioConnectionId,
           policy: options.policy,
           signal: abortController.signal,
@@ -830,6 +884,26 @@ class TTSService {
       });
     };
 
+    let soundCues: TTSSoundCue[] = [];
+    try {
+      soundCues = [...(options.soundCues?.(requests) ?? [])].sort((a, b) => a.index - b.index);
+    } catch (err) {
+      console.warn("[TTS] Sound cues could not be placed; reading without them:", err);
+    }
+    let nextSoundCue = 0;
+    /** Plays, in order, the sounds placed before the request at `index`, each once it is ready. */
+    const playSoundCues = async (index: number) => {
+      while (nextSoundCue < soundCues.length && soundCues[nextSoundCue]!.index <= index) {
+        const play = await waitForSoundCue(soundCues[nextSoundCue++]!, abortController.signal);
+        if (abortController.signal.aborted || !this.isCurrentSequence(sequence)) return;
+        try {
+          play?.();
+        } catch (err) {
+          console.warn("[TTS] Sound cue failed to play:", err);
+        }
+      }
+    };
+
     const handleFetchFailure = (error: Error) => {
       this.cleanup();
       this.lastError = error.message;
@@ -863,6 +937,8 @@ class TTSService {
 
         for (let index = 0; index < playableRequests.length; index += 1) {
           this.setProgress(sequence, index + 1, playableRequests.length);
+          // A sound placed before this line plays as soon as the line before it ends.
+          await playSoundCues(playableIndexes[index]!);
           const result = await inFlight.get(index)!;
           inFlight.delete(index);
           arrived.delete(index);
@@ -912,6 +988,7 @@ class TTSService {
           }
         }
 
+        await playSoundCues(Number.POSITIVE_INFINITY);
         detachAbortSignal();
         if (!this.isCurrentSequence(sequence)) return;
         if (this.abortController === abortController) {
@@ -945,6 +1022,7 @@ class TTSService {
       for (const chunk of playableChunks) {
         this.setProgress(sequence, chunk.index + 1, playableRequests.length);
         try {
+          await playSoundCues(playableIndexes[chunk.index]!);
           await playBlob(chunk.blob, chunk.request, chunk.index);
           await waitForPlaybackDelay(chunk.request.pauseAfterMs, abortController.signal);
         } catch (err) {
@@ -961,6 +1039,8 @@ class TTSService {
         }
         if (!this.isCurrentSequence(sequence)) return;
       }
+      await playSoundCues(Number.POSITIVE_INFINITY);
+      if (!this.isCurrentSequence(sequence)) return;
       detachAbortSignal();
       if (this.abortController === abortController) {
         this.abortController = null;

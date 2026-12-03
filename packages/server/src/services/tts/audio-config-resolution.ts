@@ -27,6 +27,7 @@ import {
   type TTSSource,
 } from "@marinara-engine/shared";
 import { logger } from "../../lib/logger.js";
+import { logRateLimited } from "../../lib/log-rate-limit.js";
 import { decryptApiKey } from "../../utils/crypto.js";
 import type { createAppSettingsStorage } from "../storage/app-settings.storage.js";
 import type { createConnectionsStorage } from "../storage/connections.storage.js";
@@ -166,4 +167,31 @@ export async function resolveAudioConfig(
     origin,
     speechEnabled,
   };
+}
+
+/**
+ * The narrator's own audio connection (#9970), resolved, or null while narration reads with the speaking connection:
+ * none is set, the narrator voice is off, the connection is gone or unavailable, or it is ElevenLabs with no voice.
+ */
+export async function resolveNarratorSource(
+  storage: ReturnType<typeof createAppSettingsStorage>,
+  connections: ReturnType<typeof createConnectionsStorage>,
+  config: TTSConfig,
+): Promise<AudioConfigResolution | null> {
+  const id = config.narratorVoiceEnabled ? config.narratorSource.trim() : "";
+  if (!id) return null;
+  // resolveAudioConfig answers a missing row with the default connection, so a deleted narrator connection stops here.
+  const row = await connections.getWithKey(id);
+  const narrator = row?.provider === "audio" ? await resolveAudioConfig(storage, connections, id) : null;
+  if (narrator && (narrator.cfg.source !== "elevenlabs" || config.narratorSourceVoice || narrator.cfg.voice)) {
+    return narrator;
+  }
+  // Every narration line asks again, so this is reported once a minute, not once a line.
+  logRateLimited(
+    "warn",
+    `tts-narrator-source:${id}`,
+    { connectionId: id },
+    "The narrator's audio connection is missing, unavailable or has no voice; narrating with the speaking connection",
+  );
+  return null;
 }

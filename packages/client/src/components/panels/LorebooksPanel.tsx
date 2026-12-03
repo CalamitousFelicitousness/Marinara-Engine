@@ -1,4 +1,5 @@
 import { useLibraryFolderDrag } from "../../hooks/use-library-folder-drag";
+import { useAsideOpener } from "../../hooks/use-panel-aside";
 import { useLibraryOrder } from "../../hooks/use-library-order";
 // ──────────────────────────────────────────────
 // Panel: Lorebooks (overhauled)
@@ -71,6 +72,7 @@ import { LorebookSetsSection } from "./library/LorebookSetsSection";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import { PanelLoadMoreBar } from "./PanelLoadMoreBar";
 import { PanelVirtualList } from "./PanelVirtualList";
+import { usePanelListColumns } from "../layout/panel-layout";
 import { PanelListSkeleton } from "../ui/PanelStates";
 import { clearActiveChatResourceDrag, writeChatResourceDragPayload } from "../../lib/chat-resource-drag";
 import { ChatResourceActionButton } from "../chat/ChatResourceActionButton";
@@ -129,6 +131,8 @@ function remapLorebookEntryRelationships(
 }
 
 export function LorebooksPanel() {
+  // #10024: a wide floating window lays the rows out in columns.
+  const listColumns = usePanelListColumns();
   const manualOrder = useLibraryOrder("lorebook");
   const { active: manualOrderActive, orderItems: orderLibraryItems } = manualOrder;
   const folderDrag = useLibraryFolderDrag("lorebook");
@@ -198,7 +202,10 @@ export function LorebooksPanel() {
   const deleteLorebookFolder = useDeleteLibraryFolder("lorebooks");
   const moveLorebookItem = useMoveLibraryItem("lorebooks");
   const openModal = useUIStore((s) => s.openModal);
-  const openLorebookDetail = useUIStore((s) => s.openLorebookDetail);
+  const openLorebookDetail = useAsideOpener(
+    "lorebooks",
+    useUIStore((s) => s.openLorebookDetail),
+  );
   const openLorebookBrowser = useUIStore((s) => s.openLorebookBrowser);
   const openLorebookLibrary = useUIStore((s) => s.openLorebookLibrary);
 
@@ -1098,6 +1105,7 @@ export function LorebooksPanel() {
                   </p>
                 ) : (
                   <PanelVirtualList
+                    columns={listColumns}
                     listKey={`lorebooks:folder:${folder.id}`}
                     count={folderItems.length}
                     getItemKey={(index) => folderItems[index]!.id}
@@ -1152,6 +1160,7 @@ export function LorebooksPanel() {
           )}
 
           <PanelVirtualList
+            columns={listColumns}
             listKey="lorebooks:root"
             count={rootLorebooks.length}
             getItemKey={(index) => rootLorebooks[index]!.id}

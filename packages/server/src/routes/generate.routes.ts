@@ -471,6 +471,7 @@ import { createRegexScriptsStorage } from "../services/storage/regex-scripts.sto
 import { createAuthorNotePresetsStorage } from "../services/storage/author-note-presets.storage.js";
 import {
   collectAuthorNoteEntries,
+  loadAuthorNoteTexts,
   toAuthorNoteDepthEntries,
   toAuthorNotesContextText,
 } from "../services/prompt/author-notes.js";
@@ -3138,6 +3139,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           const routingContextSize = Math.max(
             ...characterActivityAgents.map((agent) => normalizeAgentContextSize(agent.settings.contextSize)),
           );
+          const routingNotes = await loadAuthorNoteTexts(app.db, chatMeta);
           const routingContext: AgentContext = {
             presetVariables,
             sequentialExecution: chatMode === "game" && chatMeta.gameSequentialAgents === true,
@@ -3181,12 +3183,15 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             lorebookIncludes: await loadLorebookIncludesFor(
               app.db,
               input.chatId,
-              characterActivityAgents.flatMap((agent) => [agent.promptTemplate, JSON.stringify(agent.settings)]),
+              [
+                ...characterActivityAgents.flatMap((agent) => [agent.promptTemplate, JSON.stringify(agent.settings)]),
+                ...routingNotes,
+              ],
               loreSwipeOverride,
             ),
             writableLorebookIds: null,
             chatSummary: null,
-            authorNotes: typeof chatMeta.authorNotes === "string" ? chatMeta.authorNotes : null,
+            authorNotes: null,
             authorNotesDepth: normalizeAuthorNotesDepth(chatMeta.authorNotesDepth),
             streaming: input.streaming,
             agentProgress: (event) => sendSseEvent(reply, { type: "agent_progress", data: event }),
@@ -3202,6 +3207,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               : {}),
             signal: agentSignal,
           };
+          // The reply's macro context needs the characters these agents pick, so the notes resolve against theirs.
+          routingContext.authorNotes =
+            routingNotes.map((note) => renderAgentPromptTemplate(note, {}, routingContext)).join("\n\n") || null;
           const latestUserMessage = [...allChatMessages].reverse().find((message: any) => message.role === "user");
           const routingEvents = createAgentEventDispatcher({
             resolvedAgents: characterActivityAgents,
@@ -3934,7 +3942,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             activeChatSummary,
             chatMeta.groupScenarioText,
             // Resolved in the same macro pass as the prompt.
-            chatMeta.authorNotes,
+            ...(await loadAuthorNoteTexts(app.db, chatMeta)),
             // Conversation mode's system prompt replaces the preset sections: the chat's
             // own prompt when it has one, otherwise the preset's.
             ...(chatMode === "conversation"

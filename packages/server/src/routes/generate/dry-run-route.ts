@@ -95,7 +95,11 @@ import { createCharactersStorage } from "../../services/storage/characters.stora
 import { createAgentsStorage } from "../../services/storage/agents.storage.js";
 import { createRegexScriptsStorage } from "../../services/storage/regex-scripts.storage.js";
 import { createAuthorNotePresetsStorage } from "../../services/storage/author-note-presets.storage.js";
-import { collectAuthorNoteEntries, toAuthorNoteDepthEntries } from "../../services/prompt/author-notes.js";
+import {
+  collectAuthorNoteEntries,
+  loadAuthorNoteTexts,
+  toAuthorNoteDepthEntries,
+} from "../../services/prompt/author-notes.js";
 import {
   injectOwnerSpatialPrompt,
   projectGameSnapshotLocation,
@@ -1364,7 +1368,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
               ]
             : []),
           // Resolved in the same macro pass as the prompt.
-          chatMeta.authorNotes,
+          ...(await loadAuthorNoteTexts(app.db, chatMeta)),
           ...(chatMode === "game"
             ? gameGmPromptDecisionTexts(
                 chatMeta,

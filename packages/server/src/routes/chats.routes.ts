@@ -18,6 +18,7 @@ import {
   resolveChatMetadataSecretPlaceholders,
 } from "../utils/stored-secrets.js";
 import { deletePendingForChat } from "../services/professor-mari/workspace-pending-store.js";
+import { loadAuthorNoteTexts } from "../services/prompt/author-notes.js";
 import { cardPromptText } from "../services/prompt/card-text.js";
 import {
   DECISION_PROMPT_QUESTION_LIMIT_SETTINGS_KEY,
@@ -4352,7 +4353,7 @@ export async function chatsRoutes(app: FastifyInstance) {
                     ]
                   : []),
                 // Resolved in the same macro pass as the prompt.
-                chatMeta.authorNotes,
+                ...(await loadAuthorNoteTexts(app.db, chatMeta)),
                 ...(chatMode === "game"
                   ? gameGmPromptDecisionTexts(
                       chatMeta,

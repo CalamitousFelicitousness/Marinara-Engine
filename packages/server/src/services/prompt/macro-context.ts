@@ -39,6 +39,7 @@ import { createLorebooksStorage } from "../storage/lorebooks.storage.js";
 import type { SwipeOverride } from "../storage/lorebook-provenance.js";
 import { createChatsStorage, parseCharacterIds } from "../storage/chats.storage.js";
 import { createGameStateStorage } from "../storage/game-state.storage.js";
+import { loadAuthorNoteTexts } from "./author-notes.js";
 import { wrapContent } from "./format-engine.js";
 import { sanitizePromptLeaf } from "./prompt-escaping.js";
 import {
@@ -1101,8 +1102,8 @@ export interface BuildChatMacroContextInput extends Omit<
  * Prefer this over buildPromptMacroContext in a route. Every chat-scoped field
  * a call site used to be free to omit, and several silently did, is derived
  * here instead: the id, the local variable store, the timezone, the group
- * scenario override, and the storyboard keyframe count. Only per-request inputs
- * stay optional.
+ * scenario override, the storyboard keyframe count, and the author's notes as
+ * macro sources. Only per-request inputs stay optional.
  */
 export async function buildChatMacroContext(input: BuildChatMacroContextInput): Promise<MacroContext> {
   const { chat, chatMeta, presetVariables, requestTimeZone, localVariables, ...rest } = input;
@@ -1112,6 +1113,8 @@ export async function buildChatMacroContext(input: BuildChatMacroContextInput): 
   return buildPromptMacroContext({
     ...rest,
     chatId: chat.id,
+    // Preset notes live outside chatMeta, so a caller's JSON.stringify(chatMeta) source misses them.
+    macroSources: [...(rest.macroSources ?? []), ...(await loadAuthorNoteTexts(rest.db, chatMeta))],
     variables: {
       ...presetVariables,
       // Engine-owned key last, so a choice block cannot claim its name.

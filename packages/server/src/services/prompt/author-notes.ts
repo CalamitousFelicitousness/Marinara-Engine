@@ -3,8 +3,7 @@
 // ──────────────────────────────────────────────
 //
 // Single source for which author's notes are active and where they land.
-// Consumers: generate.routes, generate/dry-run-route, generate/retry-agents-route.
-// Each previously re-derived the note and hardcoded depth 4.
+// Consumers: generate.routes, generate/dry-run-route, generate/retry-agents-route, chats.routes, macro-context.
 //
 import {
   normalizeAuthorNoteDepth,
@@ -12,6 +11,8 @@ import {
   type AuthorNotePreset,
   type AuthorNoteRole,
 } from "@marinara-engine/shared";
+import type { DB } from "../../db/connection.js";
+import { createAuthorNotePresetsStorage } from "../storage/author-note-presets.storage.js";
 
 /** One resolved note, ready to position in the prompt. */
 export interface AuthorNoteEntry {
@@ -116,6 +117,12 @@ export function collectAuthorNoteEntries(
     collectChatLocalNote(chatMeta, resolve),
     collectActivePresets(chatMeta, presets, resolve),
   );
+}
+
+/** Every active note as written, for passes that scan prompt text before macros resolve. */
+export async function loadAuthorNoteTexts(db: DB, chatMeta: AuthorNoteChatMeta): Promise<string[]> {
+  const presets = readActivePresetIds(chatMeta).length > 0 ? await createAuthorNotePresetsStorage(db).list() : [];
+  return collectAuthorNoteEntries(chatMeta, presets, (raw) => raw).map((entry) => entry.content);
 }
 
 /** Shape for injectAtDepth. */

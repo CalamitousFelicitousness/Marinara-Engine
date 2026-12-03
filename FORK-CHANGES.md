@@ -638,6 +638,14 @@ Those three generation routes each re-derived the note and re-hardcoded the defa
 the default lives in `packages/shared` as `DEFAULT_AUTHOR_NOTE_DEPTH`. Covered by
 `scripts/regressions/prompt/author-note-presets.regression.ts`, which runs in `pnpm regression:prompt`.
 
+Chat metadata holds only the ids of active presets, so upstream code that scans `chatMeta.authorNotes`
+or `JSON.stringify(chatMeta)` misses their text. `loadAuthorNoteTexts` supplies it: `buildChatMacroContext`
+adds it to the macro sources (`{{include::}}`, `{{lorebooksize::}}`, character references), and
+generation, dry runs and Peek Prompt plan `{{#if decision:...}}` from it. Character activity agents get
+the same notes with macros resolved. A sync that restores `chatMeta.authorNotes` at any of these reads
+drops preset notes silently. Covered by
+`scripts/regressions/prompt/author-note-preset-sources.regression.ts`.
+
 Named preset sets switch several presets at once. A set is a name plus a list of preset ids,
 stored as one JSON array in `app_settings` under `author-note-preset-sets` and served by
 `GET`/`PUT /api/author-note-presets/sets`; the `PUT` replaces the whole list. The panel shows

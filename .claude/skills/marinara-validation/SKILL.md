@@ -60,6 +60,11 @@ them.
 
 ## Running the Playwright smoke suite
 
+`pnpm smoke:ui` is now `--project=desktop-chromium --grep @smoke`, so naming
+an untagged spec file through it ends in `No tests found`. Run untagged specs
+with the local binary:
+`./node_modules/.bin/playwright test -c playwright.config.ts --project=desktop-chromium --workers=1 e2e/<spec>.e2e.ts`.
+
 ### It takes about an hour, and usually you want two specs, not all of them
 
 180 specs × 2 projects (desktop + mobile Chromium) = 360 tests, and
@@ -176,6 +181,16 @@ PID is dead is reclaimed automatically at next boot with a
 `Reclaimed the writer lease` WARN — that line is normal, not a problem.
 
 ## Known-failing specs: do not chase these
+
+**Regression suite measured 2026-12-03 after the upstream sync, app stopped:
+2015/2084 on a full run; 59 of the 69 passed alone.** Eight fail alone, all
+already listed below: `sillytavern-import-fidelity`,
+`builtin-embedding-model`, `decision-media`, `termux-client-build`,
+`sandbox-secrets`, `multiplayer-peer-server-security`,
+`game-assets-link-hardening` and `connection-model-discovery-errors`.
+`server/shutdown-deadline` failed once alone right after the full run
+(`null !== 75`, a killed child) and passed twice more: its children race an
+8 s force-exit, so re-run it before reading anything into it.
 
 **Regression suite measured 2026-11-30 after the upstream sync, app running:
 1995/2048 on a full run.** 37 timeouts passed at `--concurrency 2` except

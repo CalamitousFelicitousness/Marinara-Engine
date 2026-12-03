@@ -92,6 +92,16 @@ name (`TTS_SOURCES`) surfaced only in `server-build` inside `pnpm check`,
 because client `tsc -b` does not cover the server: run `pnpm lint` straight
 after resolving as well.
 
+On 2026-12-03: 578 commits, storage format 11 to 12, 92 overlapping files, 29
+conflicts, merge through `a81b2274b5`. The same four-agent preview-then-resolve
+split worked again. Three findings carried no marker: fork code reading a table
+upstream had folded another table into (see **Upstream folds one table into
+another**); upstream's `.env` port fix (#10054) breaking the fork's
+`dev-ports:check`, which pinned upstream's old function body rather than the
+fork's own load; and a new upstream function typed with a name the fork had
+renamed (`ResolvedGenerationParameters`), which again surfaced only in
+`pnpm lint`.
+
 ## Merge, never rebase
 
 The remote layout assumes a merge. `staging` tracks `upstream/staging` for
@@ -384,6 +394,18 @@ instead of `useEffectiveTTSConfig()`. A one-sided conflict whose other side is
 empty is the signal: grep the merged file for the block's first declaration and
 port the fork's version to wherever it now lives. The same PR's gate in
 `ConversationMessage.tsx` read the wrong record with no conflict at all.
+
+### Upstream folds one table into another
+
+When upstream moves one kind of row into another kind's table, fork code that
+reads the destination table by kind now gets both kinds, and compiles. On
+2026-12-03 personas moved into `characters` under `library: "persona"`.
+`name-conflicts.ts` imported the removed `personas` table (caught by `tsc`), but
+its character case read every `characters` row (not caught): importing a
+character named like a persona would have offered to overwrite the persona. The
+importers' overwrite paths had the same hole through `getById`, which never
+filters by library. After a table fold, grep fork-only files for every read of
+the destination table and add the discriminator.
 
 ### Upstream allowlists what it copies
 

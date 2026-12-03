@@ -806,6 +806,14 @@ now a pure `resolveGenerationParameterRuntime`), `packages/server/src/routes/gen
 Covered by `scripts/regressions/prompt/chat-parameter-overrides.regression.ts` and
 `scripts/regressions/prompt/parameter-trace.regression.ts`.
 
+### A re-run Character Tracker gives the user their avatar
+
+`retry-agents-route.ts` passes the user identity to the tracker effects, as normal generation does, so
+a tracked character with the persona's name takes the persona's avatar and crop instead of an initial
+or a similarly named library character. The crop travels in `agentContext.memory._personaAvatarCrop`
+beside upstream's `_personaAvatarPath`. Covered by
+`scripts/regressions/characters/character-identity.regression.ts`.
+
 ### Multiswipe: several alternatives per turn, agents deferred until you pick
 
 One turn can now produce up to 4 alternatives in a single request, whether it is a regenerate or

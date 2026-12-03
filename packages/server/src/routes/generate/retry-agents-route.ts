@@ -390,6 +390,7 @@ import {
 import {
   buildRetryAgentPersona,
   resolveIdentityCharacterScopes,
+  retryTrackerPersona,
 } from "../../services/generation/identity-context-runtime.js";
 import {
   readSpotifyPlaybackTrackUri,
@@ -435,6 +436,7 @@ type PersonaContext = {
   /** Other names (`nameAliases`) of the user identity. */
   nameAliases?: string[];
   personaAvatarPath?: string | null;
+  personaAvatarCrop?: unknown;
   personaStats: any;
   rpgStats: any;
 };
@@ -1021,6 +1023,7 @@ async function resolvePersonaContext(
     personaDescription,
     personaFields,
     personaAvatarPath,
+    personaAvatarCrop: persona.avatarCrop,
     personaStats,
     rpgStats,
     imageAppearanceOverride,
@@ -1618,6 +1621,7 @@ async function buildRetryAgentContext(args: {
     agentContext.memory._userIdentityId = personaContext.identityId;
     agentContext.memory._userIdentitySource = personaContext.identitySource;
     agentContext.memory._personaAvatarPath = personaContext.personaAvatarPath ?? null;
+    agentContext.memory._personaAvatarCrop = personaContext.personaAvatarCrop ?? null;
   }
 
   if (resolvedAgentTypes.has("lorebook-keeper")) {
@@ -3574,6 +3578,7 @@ async function applyRetryResultEffects(args: {
     emitGameStatePatch: (patch) => sendSseEvent(reply, { type: "game_state_patch", data: patch }),
     characters: {
       cards: agentContext.characters,
+      persona: retryTrackerPersona(agentContext),
       history: (agentContext.characterTrackerHistory ?? []) as unknown as Array<Record<string, unknown>>,
       gameNpcs: Array.isArray(chatMeta.gameNpcs) ? (chatMeta.gameNpcs as GameNpc[]) : [],
       settings: characterTrackerSettings,

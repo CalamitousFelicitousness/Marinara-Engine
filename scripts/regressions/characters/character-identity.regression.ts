@@ -6,6 +6,7 @@ import { resolveChatUserIdentity } from "../../../packages/server/src/services/c
 import {
   buildRetryAgentPersona,
   resolveIdentityCharacterScopes,
+  retryTrackerPersona,
 } from "../../../packages/server/src/services/generation/identity-context-runtime.js";
 import { resolveToolLorebookCharacterIds } from "../../../packages/server/src/services/generation/tool-resolution-runtime.js";
 import { createInputMacroResolverForChat } from "../../../packages/client/src/lib/chat-macros.js";
@@ -190,6 +191,18 @@ assert.equal(
     ?.outfit,
   undefined,
 );
+// A re-run Character Tracker gives the user's row the user's avatar, as a normal turn does.
+const avatarCrop = { srcX: 0, srcY: 0, srcWidth: 1, srcHeight: 1 };
+assert.deepEqual(
+  retryTrackerPersona({
+    persona: { name: "Ada", description: "" },
+    memory: { _personaAvatarPath: "/api/avatars/ada.png", _personaAvatarCrop: avatarCrop },
+  }),
+  { name: "Ada", avatarPath: "/api/avatars/ada.png", avatarCrop },
+);
+assert.equal(retryTrackerPersona({ persona: null, memory: {} }), null);
+assert.match(retrySource, /persona: retryTrackerPersona\(agentContext\)/u);
+assert.match(retrySource, /_personaAvatarCrop = personaContext\.personaAvatarCrop/u);
 const retryToolScopes = resolveIdentityCharacterScopes(["assistant-character"], {
   id: "identity-character",
   source: "character",

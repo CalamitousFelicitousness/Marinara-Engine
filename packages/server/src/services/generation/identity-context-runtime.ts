@@ -45,3 +45,14 @@ export function buildRetryAgentPersona(
     ...(identity.rpgStats ? { rpgStats: identity.rpgStats } : {}),
   };
 }
+
+/** The user identity for the tracker effects: a tracked character with its name takes its avatar. */
+export function retryTrackerPersona(context: Pick<AgentContext, "persona" | "memory">) {
+  if (!context.persona) return null;
+  const { _personaAvatarPath: avatarPath, _personaAvatarCrop: avatarCrop } = context.memory;
+  return {
+    name: context.persona.name,
+    avatarPath: typeof avatarPath === "string" ? avatarPath : null,
+    avatarCrop: avatarCrop ?? null,
+  };
+}

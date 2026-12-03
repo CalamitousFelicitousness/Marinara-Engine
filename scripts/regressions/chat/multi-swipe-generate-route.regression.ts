@@ -16,7 +16,10 @@ import Fastify from "../../../packages/server/node_modules/fastify/fastify.js";
 import { createFileNativeDB } from "../../../packages/server/src/db/file-backed-store.js";
 import { generateRoutes } from "../../../packages/server/src/routes/generate.routes.js";
 import { createChatsStorage } from "../../../packages/server/src/services/storage/chats.storage.js";
+import { createCharactersStorage } from "../../../packages/server/src/services/storage/characters.storage.js";
 import { createConnectionsStorage } from "../../../packages/server/src/services/storage/connections.storage.js";
+import { characterDataSchema } from "../../../packages/shared/src/schemas/character.schema.js";
+import { getRoleplayWhispers } from "../../../packages/shared/src/types/roleplay-command.js";
 import { readMultiSwipePendingMarker } from "../../../packages/shared/src/utils/multi-swipe.js";
 
 const storageDir = mkdtempSync(join(tmpdir(), "marinara-multi-swipe-route-"));
@@ -27,10 +30,11 @@ const connections = createConnectionsStorage(db);
 
 // ── Mock OpenAI-compatible provider: one distinct completion per call ──
 let completionCount = 0;
+let completionSuffix = "";
 const mockProvider = createServer(async (request, response) => {
   for await (const _chunk of request) void _chunk;
   completionCount += 1;
-  const content = `Candidate body ${completionCount}.`;
+  const content = `Candidate body ${completionCount}.${completionSuffix}`;
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
     JSON.stringify({
@@ -222,6 +226,54 @@ try {
         `swipe ${swipe.index} must carry the marker so finalize survives swipe browsing`,
       );
     }
+  }
+
+  // ── Every candidate keeps its own whisper, and none shows a command as text ──
+  {
+    const character = await createCharactersStorage(db).create(characterDataSchema.parse({ name: "Mira" }));
+    assert.ok(character);
+    const chat = await chats.create({
+      name: "Multiswipe whispers",
+      mode: "roleplay",
+      characterIds: [character.id],
+      groupId: null,
+      personaId: null,
+      promptPresetId: null,
+      connectionId: conn.id,
+    });
+    assert.ok(chat);
+    await chats.patchMetadata(chat.id, {
+      roleplayCommandsEnabled: true,
+      roleplayCommandToggles: { whisper: true, sound: true },
+      enableAgents: false,
+    });
+    completionCount = 0;
+    completionSuffix = ' [whisper: character="User" text="Run."] [sound: description="door slam"]';
+    const response = await generate({
+      chatId: chat.id,
+      userMessage: "Who is there?",
+      candidateCount: 2,
+      streaming: false,
+    });
+    completionSuffix = "";
+    assert.equal(response.statusCode, 200);
+
+    const message = (await chats.listMessages(chat.id)).find((item) => item.role === "assistant");
+    assert.ok(message);
+    const swipes = (await chats.getSwipes(message.id)).sort((a, b) => a.index - b.index);
+    assert.deepEqual(
+      swipes.map((swipe) => swipe.content),
+      ["Candidate body 1.", "Candidate body 2."],
+    );
+    // Picking the candidate brings its whisper along.
+    await chats.setActiveSwipe(message.id, 1);
+    const picked = await chats.getMessage(message.id);
+    const extra = typeof picked?.extra === "string" ? JSON.parse(picked.extra) : picked?.extra;
+    assert.deepEqual(
+      getRoleplayWhispers(extra).map((whisper) => whisper.command.text),
+      ["Run."],
+    );
+    assert.equal(extra.roleplayPrivateContext, true, "its reasoning stays out of later prompts, like candidate 1's");
   }
 
   // ── A new turn with no count asked for stays stock ──

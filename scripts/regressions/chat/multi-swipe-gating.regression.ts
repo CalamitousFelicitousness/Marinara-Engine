@@ -12,6 +12,7 @@ import {
   readMultiSwipePendingMarker,
   type MultiSwipePendingMarker,
 } from "../../../packages/shared/src/utils/multi-swipe.js";
+import { getRoleplayCommandContentOffset } from "../../../packages/shared/src/types/roleplay-command.js";
 import {
   resolveMultiSwipeCount,
   sanitizeMultiSwipeCandidate,
@@ -89,7 +90,6 @@ assert.equal(
 const roleplayCtx: MultiSwipeSanitizeContext = {
   chatMode: "roleplay",
   conversationCommandsEnabled: false,
-  roleplayDmCommandsEnabled: false,
   stripOocForConnectedChat: false,
   conversationEnvelope: null,
   trimIncompleteModelOutput: false,
@@ -130,12 +130,74 @@ const roleplayCtx: MultiSwipeSanitizeContext = {
 }
 
 {
-  const result = sanitizeMultiSwipeCandidate('Talking. [dm: character="Ada" message="Hi"]', {
-    ...roleplayCtx,
-    roleplayDmCommandsEnabled: true,
-  });
+  const result = sanitizeMultiSwipeCandidate('Talking. [dm: character="Ada" message="Hi"]', roleplayCtx);
   assert.ok(!result.content.includes("[dm:"), "DM commands are stripped because candidates never execute them");
   assert.equal(result.droppedDmCommandCount, 1);
+}
+
+// Roleplay commands: text that is only stored stays with the candidate, commands that start work are dropped.
+const commandScope = {
+  chatMeta: {
+    roleplayCommandsEnabled: true,
+    roleplayCommandToggles: { whisper: true, notes: true, document: true, sound: true },
+  } as Record<string, unknown>,
+  characters: [{ id: "mira", name: "Mira" }],
+  persona: { id: "persona-1", name: "Ada" },
+  callerId: "mira",
+  privateAvailable: true,
+};
+const commandReply =
+  'She leans in. [whisper: character="Ada" text="Run."] Then smiles. [sound: description="door slam"] ' +
+  '[notes: content="Ada suspects me."] [document: title="Letter" content="Dear Ada" kind="letter"]';
+
+{
+  const result = sanitizeMultiSwipeCandidate(commandReply, { ...roleplayCtx, roleplayCommands: commandScope });
+  assert.doesNotMatch(
+    result.content,
+    /\[(?:whisper|sound|notes|document)/u,
+    "no raw command text reaches the candidate",
+  );
+  assert.deepEqual(
+    result.roleplayActivity.map((activity) => activity.command.type),
+    ["whisper", "notes", "document"],
+    "stored text is kept and the sound cue, which would start a job, is not",
+  );
+  assert.equal(result.droppedRoleplayCommandCount, 1);
+  assert.equal(result.hadRoleplayCommands, true);
+  const whisper = result.roleplayActivity[0]!;
+  assert.deepEqual(whisper.whisperRecipient, { id: "persona-1", kind: "persona" });
+  assert.equal(
+    result.content.slice(0, getRoleplayCommandContentOffset(result.content, whisper)),
+    "She leans in.",
+    "the whisper keeps its place in the cleaned text",
+  );
+}
+
+{
+  const off = sanitizeMultiSwipeCandidate(commandReply, {
+    ...roleplayCtx,
+    roleplayCommands: { ...commandScope, chatMeta: {} },
+  });
+  assert.deepEqual(off.roleplayActivity, [], "commands switched off for the chat are not kept");
+  assert.doesNotMatch(off.content, /\[whisper/u, "and their text is still removed");
+
+  const merged = sanitizeMultiSwipeCandidate(commandReply, {
+    ...roleplayCtx,
+    roleplayCommands: { ...commandScope, callerId: null, privateAvailable: false },
+  });
+  assert.deepEqual(
+    merged.roleplayActivity.map((activity) => activity.command.type),
+    ["document"],
+    "a reply several characters share has no owner for whispers or notes",
+  );
+
+  const firstScene = sanitizeMultiSwipeCandidate(`Scene one.\n\n***\n\n${commandReply}`, {
+    ...roleplayCtx,
+    firstSceneOnly: true,
+    roleplayCommands: commandScope,
+  });
+  assert.equal(firstScene.content, "Scene one.");
+  assert.deepEqual(firstScene.roleplayActivity, [], "a command after the cut belongs to the next part");
 }
 
 {
@@ -147,7 +209,6 @@ const roleplayCtx: MultiSwipeSanitizeContext = {
   const conversationCtx: MultiSwipeSanitizeContext = {
     chatMode: "conversation",
     conversationCommandsEnabled: true,
-    roleplayDmCommandsEnabled: false,
     stripOocForConnectedChat: false,
     conversationEnvelope: { speakerName: "Ada", speakerNames: ["Ada"], preserveSpeakerPrefix: false },
     trimIncompleteModelOutput: false,

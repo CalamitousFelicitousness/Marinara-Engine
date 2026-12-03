@@ -12889,7 +12889,13 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   assistantPrefill: prefillTurn.endsOnPrefill ? assistantPrefill : null,
                   conversationCommandsEnabled,
                   filterEnabledCommands: (commands) => filterEnabledConversationCommands(commands, chatMeta),
-                  roleplayDmCommandsEnabled,
+                  roleplayCommands: {
+                    chatMeta,
+                    characters: charInfo,
+                    persona: { id: identity?.id ?? "user", name: personaName },
+                    callerId: roleplayCallerId,
+                    privateAvailable: roleplayPrivateAvailable,
+                  },
                   stripOocForConnectedChat: Boolean(chat.connectedChatId),
                   conversationEnvelope: {
                     speakerName: candidateSpeakerName,
@@ -12926,6 +12932,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                       ? [...referencedCharacterIds]
                       : [],
                   generationReplay: buildGenerationReplay(input),
+                  // Reasoning written with private context must not be replayed into later prompts.
+                  roleplayPrivateContext: Boolean(
+                    roleplayPersonalContext || roleplayWhisperContext || roleplayNoteContext,
+                  ),
                   startsNewAssistantBubble,
                   cachedPrompt: labelInjectedParts(finalPromptSent, responderPeekPromptBlocks).map(
                     ({ message: m, parts }) => ({

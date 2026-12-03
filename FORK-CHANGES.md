@@ -929,6 +929,13 @@ tool-call generations are single-candidate for the same class of reason. Convers
 executed, since finalize replays agents rather than commands. Per-candidate agent execution (the
 opt-in "re-roll agents on every swipe" mode) is not implemented.
 
+Roleplay commands split by what they do. Whispers, notes, memories and documents only store text, so
+a candidate keeps them in its own swipe's `roleplayCommandActivity` and they apply once it is picked.
+Sounds, pictures, videos, music, HTML, rolls, combat, interruptions and DMs start work, so they are
+stripped and logged. `keepsRoleplayActivity` repeats candidate 1's permission checks from the command
+loop in `generate.routes.ts`; re-check it when upstream changes that loop. Candidates also carry
+`roleplayPrivateContext`, which keeps their reasoning out of later prompts.
+
 Upstream's Advanced Memory splits a new Roleplay reply at scene and POV breaks into one message per
 part (#7481, `save-generated-reply.ts`). A multiswipe turn is not split, because its alternatives
 are swipes of one message: `generate.routes.ts` passes `advancedMemoryEnabled && !isMultiSwipe`

@@ -9,13 +9,16 @@
 // so nothing in this module executes commands, mutates world or spatial state,
 // posts outward, or writes chat-level caches. Candidate text is sanitized for
 // display only; unexecutable constructs are stripped and counted, never run.
+// Roleplay commands that only store text are saved on the candidate's own swipe.
 
 import {
   extractLeadingThinkingBlocks,
+  isRoleplayCommandAllowed,
   MULTI_SWIPE_EXTRA_KEY,
   normalizeMultiSwipeCandidateCount,
   splitAtSceneBreaks,
   type MultiSwipePendingMarker,
+  type RoleplayCommandActivity,
 } from "@marinara-engine/shared";
 import { logger } from "../../lib/logger.js";
 import {
@@ -41,6 +44,13 @@ import {
   type ChatOptions,
   type LLMUsage,
 } from "../../services/llm/base-provider.js";
+import {
+  parseRoleplayCommands,
+  placeAfterPrefix,
+  resolveRoleplayWhisperRecipient,
+  roleplayCommandKey,
+} from "../../services/generation/roleplay-commands.js";
+import { roomRoleplayCommandAllowed } from "../../services/multiplayer/generation-policy.js";
 import { extractAssistantSpatialDirective } from "../../services/spatial-context/state-resolution.js";
 import { isAbortLikeError } from "./agent-result-capabilities.js";
 import { sendSseEvent, type GenerationOutput } from "./sse.js";
@@ -95,6 +105,17 @@ export function resolveMultiSwipeCount(input: MultiSwipeCountInput): number {
   return requested;
 }
 
+/** Decides which roleplay commands a candidate keeps, by the same rules as candidate 1. */
+export interface MultiSwipeRoleplayCommandScope {
+  chatMeta: Record<string, unknown>;
+  characters: readonly { id: string; name: string }[];
+  persona: { id: string; name: string };
+  /** The one character this reply speaks for, or null when several may. */
+  callerId: string | null;
+  /** Notes and memories have an owner in this chat. */
+  privateAvailable: boolean;
+}
+
 /** Everything the candidate sanitizer needs, resolved once by the caller. */
 export interface MultiSwipeSanitizeContext {
   chatMode: "roleplay" | "conversation";
@@ -105,7 +126,8 @@ export interface MultiSwipeSanitizeContext {
   conversationCommandsEnabled: boolean;
   /** Narrows parsed commands to the ones enabled for this chat. Absent means treat all as enabled. */
   filterEnabledCommands?: (commands: CharacterCommand[]) => CharacterCommand[];
-  roleplayDmCommandsEnabled: boolean;
+  /** Absent drops every roleplay command. */
+  roleplayCommands?: MultiSwipeRoleplayCommandScope;
   /** Roleplay chat is linked to a conversation, so <ooc> blocks are extracted rather than displayed. */
   stripOocForConnectedChat: boolean;
   conversationEnvelope: {
@@ -126,11 +148,46 @@ export interface MultiSwipeSanitizedCandidate {
   inlineThinking: string | null;
   /** Pre-strip text retained so a chosen candidate keeps commands in model-visible history. */
   conversationCommandContent: string | null;
+  /** Whispers, notes, memories and documents, saved on this candidate's swipe. */
+  roleplayActivity: RoleplayCommandActivity[];
+  /** The reply held roleplay commands, kept or not. */
+  hadRoleplayCommands: boolean;
+  droppedRoleplayCommandCount: number;
   /** Conversation commands that were enabled for this chat and would have run for candidate 1. */
   droppedCommandCount: number;
   droppedDmCommandCount: number;
   droppedOocCount: number;
   droppedSpatialDirective: boolean;
+}
+
+/** True for a permitted command that only stores text. The others start work, which a candidate never does. */
+function keepsRoleplayActivity(activity: RoleplayCommandActivity, scope: MultiSwipeRoleplayCommandScope): boolean {
+  const { command } = activity;
+  if (
+    !roomRoleplayCommandAllowed(command.type) ||
+    !isRoleplayCommandAllowed(scope.chatMeta, roleplayCommandKey(command), scope.callerId)
+  )
+    return false;
+  switch (command.type) {
+    case "document":
+      activity.documentStyle = Math.floor(Math.random() * 3);
+      return true;
+    case "notes":
+    case "dismiss_notes":
+    case "memory":
+    case "dismiss_memory":
+      return scope.privateAvailable;
+    case "whisper": {
+      const recipient = scope.callerId
+        ? resolveRoleplayWhisperRecipient(command.character, scope.characters, scope.persona)
+        : null;
+      if (!recipient) return false;
+      activity.whisperRecipient = recipient;
+      return true;
+    }
+    default:
+      return false;
+  }
 }
 
 const OOC_RE = /<ooc>([\s\S]*?)<\/ooc>/gi;
@@ -151,6 +208,10 @@ export function sanitizeMultiSwipeCandidate(raw: string, ctx: MultiSwipeSanitize
   let content = raw;
   let inlineThinking: string | null = null;
   let conversationCommandContent: string | null = null;
+  const roleplayActivity: RoleplayCommandActivity[] = [];
+  const whisperPrefixes = new Map<RoleplayCommandActivity, string>();
+  let hadRoleplayCommands = false;
+  let droppedRoleplayCommandCount = 0;
   let droppedCommandCount = 0;
   let droppedDmCommandCount = 0;
   let droppedOocCount = 0;
@@ -169,9 +230,29 @@ export function sanitizeMultiSwipeCandidate(raw: string, ctx: MultiSwipeSanitize
     if (afterPrefill.startsWith(prefill)) content = prefill + afterPrefill.slice(prefill.length);
   }
 
-  if (ctx.firstSceneOnly && ctx.chatMode === "roleplay") {
-    const [firstPart] = splitAtSceneBreaks(content);
-    if (firstPart !== undefined) content = firstPart;
+  if (ctx.chatMode === "roleplay") {
+    const parsed = parseRoleplayCommands(content);
+    hadRoleplayCommands = parsed.content !== content;
+    droppedRoleplayCommandCount = parsed.invalid;
+    content = parsed.content;
+    let partEnd = Infinity;
+    if (ctx.firstSceneOnly) {
+      const [firstPart] = splitAtSceneBreaks(content);
+      if (firstPart !== undefined && firstPart !== content) {
+        partEnd = content.indexOf(firstPart) + firstPart.length;
+        content = firstPart;
+      }
+    }
+    for (const activity of parsed.activity) {
+      const position = parsed.positions.get(activity) ?? 0;
+      if (position > partEnd) continue;
+      if (!ctx.roleplayCommands || !keepsRoleplayActivity(activity, ctx.roleplayCommands)) {
+        droppedRoleplayCommandCount++;
+        continue;
+      }
+      roleplayActivity.push(activity);
+      if (activity.command.type === "whisper") whisperPrefixes.set(activity, parsed.content.slice(0, position));
+    }
   }
 
   if (ctx.conversationCommandsEnabled && ctx.chatMode === "conversation") {
@@ -186,7 +267,7 @@ export function sanitizeMultiSwipeCandidate(raw: string, ctx: MultiSwipeSanitize
   }
 
   // DM commands are not executed for a candidate, so strip every one of them.
-  if (ctx.roleplayDmCommandsEnabled && ctx.chatMode === "roleplay") {
+  if (ctx.chatMode === "roleplay") {
     const parsed = parseDirectMessageCommands(content);
     if (parsed.commands.length > 0) {
       droppedDmCommandCount = parsed.commands.length;
@@ -225,10 +306,21 @@ export function sanitizeMultiSwipeCandidate(raw: string, ctx: MultiSwipeSanitize
     }
   }
 
+  content = content.trim();
+  for (const [activity, prefix] of whisperPrefixes) {
+    const offset = placeAfterPrefix(content, stripSpacesBeforeLineBreaks(prefix).trim());
+    if (offset === null) continue;
+    activity.contentOffset = offset;
+    activity.contentAnchor = offset === 0 ? content.slice(0, 80) : content.slice(Math.max(0, offset - 80), offset);
+  }
+
   return {
-    content: content.trim(),
+    content,
     inlineThinking,
     conversationCommandContent,
+    roleplayActivity,
+    hadRoleplayCommands,
+    droppedRoleplayCommandCount,
     droppedCommandCount,
     droppedDmCommandCount,
     droppedOocCount,
@@ -456,7 +548,8 @@ export async function runMultiSwipeCandidates(
     }
 
     const sanitized = sanitizeMultiSwipeCandidate(raw, sanitize);
-    if (!sanitized.content) {
+    // A whisper-only reply has no public text, and candidate 1 keeps those too.
+    if (!sanitized.content && sanitized.roleplayActivity.length === 0) {
       summary.failed.push(candidate);
       logger.warn(
         "[multi-swipe] Candidate %d/%d produced no usable content for chat %s",
@@ -472,6 +565,7 @@ export async function runMultiSwipeCandidates(
     }
 
     if (
+      sanitized.droppedRoleplayCommandCount > 0 ||
       sanitized.droppedDmCommandCount > 0 ||
       sanitized.droppedOocCount > 0 ||
       sanitized.droppedSpatialDirective ||
@@ -482,7 +576,7 @@ export async function runMultiSwipeCandidates(
         "[multi-swipe] Candidate %d for chat %s dropped %d command(s), %d DM command(s), %d OOC block(s), spatial directive: %s",
         candidate,
         chatId,
-        sanitized.droppedCommandCount,
+        sanitized.droppedCommandCount + sanitized.droppedRoleplayCommandCount,
         sanitized.droppedDmCommandCount,
         sanitized.droppedOocCount,
         sanitized.droppedSpatialDirective,
@@ -520,6 +614,8 @@ export async function runMultiSwipeCandidates(
         chatCompletionsReasoning: chatCompletionsReasoning ?? null,
         encryptedReasoning: encryptedReasoning ?? null,
         conversationCommandContent: sanitized.conversationCommandContent,
+        ...(sanitized.roleplayActivity.length > 0 ? { roleplayCommandActivity: sanitized.roleplayActivity } : {}),
+        ...(sanitized.hadRoleplayCommands ? { roleplayPrivateContext: true } : {}),
         [MULTI_SWIPE_EXTRA_KEY]: pendingMarker,
       });
     } catch (err) {

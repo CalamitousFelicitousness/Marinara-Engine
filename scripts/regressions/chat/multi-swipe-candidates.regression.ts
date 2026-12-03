@@ -62,14 +62,17 @@ function createProvider(script: Array<string | Error>): MultiSwipeProvider & { c
 const roleplaySanitize: MultiSwipeSanitizeContext = {
   chatMode: "roleplay",
   conversationCommandsEnabled: false,
-  roleplayDmCommandsEnabled: false,
   stripOocForConnectedChat: false,
   conversationEnvelope: null,
   trimIncompleteModelOutput: false,
   stripSpatialDirectives: false,
 };
 
-const pendingMarker = { pendingAgents: ["world-state", "expression-engine"], candidateCount: 3, createdAt: 1_770_000_000 };
+const pendingMarker = {
+  pendingAgents: ["world-state", "expression-engine"],
+  candidateCount: 3,
+  createdAt: 1_770_000_000,
+};
 
 const chats = createChatsStorage(db);
 

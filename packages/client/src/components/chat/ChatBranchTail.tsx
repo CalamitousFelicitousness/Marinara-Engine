@@ -1,18 +1,22 @@
 // ──────────────────────────────────────────────
-// Branch row summary: activity, size, and the newest line of the branch
+// Branch row summary: what it is, when it was last active, its size, and its newest or matching line
 // ──────────────────────────────────────────────
 import { useMemo } from "react";
 import { useTranslation as useUiTranslation } from "react-i18next";
+import type { GlobalChatSearchResult } from "@marinara-engine/shared";
 import { useCharacterSummaries } from "../../hooks/use-characters";
 import { useChatMessageCount, useChatMessagePeek } from "../../hooks/use-chats";
-import { pickBranchSnippet, previewSpeakerName } from "../../lib/chat-branch-preview";
-import { cn } from "../../lib/utils";
+import { branchHitParts, pickBranchSnippet, previewSpeakerName } from "../../lib/chat-branch-preview";
+import { getChatDisplayName, isGeneratedBranchName, type ChatDisplaySource } from "../../lib/chat-display";
+import { getChatActivityTime } from "../../lib/chat-recency";
 
 /** Matches the sidebar hover peek, so both read one cached window per chat. */
 const BRANCH_TAIL_MESSAGE_COUNT = 4;
 
 export function formatBranchDate(value: string | number): string {
-  return new Date(value).toLocaleString(undefined, {
+  const date = new Date(value);
+  return date.toLocaleString(undefined, {
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -21,46 +25,54 @@ export function formatBranchDate(value: string | number): string {
 }
 
 interface ChatBranchTailProps {
-  chatId: string;
-  /** From getChatActivityTime, so opening a branch does not move its date. */
-  activityAt: number;
-  /** Snippet line clamp: 1 in the popover, 2 in the browser list. */
-  lines?: 1 | 2;
-  className?: string;
+  branch: ChatDisplaySource & Parameters<typeof getChatActivityTime>[0] & { id: string };
+  /** The branch's newest message matching a search, shown in place of its last line. */
+  hit?: GlobalChatSearchResult;
 }
 
-export function ChatBranchTail({ chatId, activityAt, lines = 1, className }: ChatBranchTailProps) {
+export function ChatBranchTail({ branch, hit }: ChatBranchTailProps) {
   const { t: localizeUi } = useUiTranslation();
-  const { data: tail, isLoading } = useChatMessagePeek(chatId, BRANCH_TAIL_MESSAGE_COUNT, true);
-  const { data: count } = useChatMessageCount(chatId);
+  const { data: tail, isLoading } = useChatMessagePeek(branch.id, BRANCH_TAIL_MESSAGE_COUNT, !hit);
+  const { data: count } = useChatMessageCount(branch.id);
   const snippet = useMemo(() => pickBranchSnippet(tail ?? []), [tail]);
-  const { data: summaries } = useCharacterSummaries(snippet?.characterId ? [snippet.characterId] : []);
-  const speaker = snippet
-    ? (previewSpeakerName(snippet, new Map((summaries ?? []).map((row) => [row.id, row.name]))) ??
-      (snippet.role === "user" ? localizeUi("chat.branches.speakerYou") : null))
-    : null;
+  const { data: summaries } = useCharacterSummaries(!hit && snippet?.characterId ? [snippet.characterId] : []);
+
+  const name = getChatDisplayName(branch);
+  const date = formatBranchDate(getChatActivityTime(branch));
+  // A generated name says nothing about the branch, so its last activity is the title instead.
+  const [title, subtitle] = isGeneratedBranchName(name) ? [date, name] : [name, date];
+  const speaker = hit
+    ? (hit.speaker ?? (hit.role === "user" ? localizeUi("chat.branches.speakerYou") : null))
+    : snippet
+      ? (previewSpeakerName(snippet, new Map((summaries ?? []).map((row) => [row.id, row.name]))) ??
+        (snippet.role === "user" ? localizeUi("chat.branches.speakerYou") : null))
+      : null;
 
   return (
-    <div className={cn("min-w-0", className)}>
+    <div className="min-w-0 flex-1">
+      <div className="truncate text-[0.8125rem] font-medium text-[var(--foreground)]">{title}</div>
       <div className="truncate text-[0.625rem] text-[var(--muted-foreground)]">
-        {formatBranchDate(activityAt)}
-        {typeof count?.count === "number" && <> · {localizeUi("chat.branches.messageCount", { count: count.count })}</>}
+        {typeof count?.count === "number" && <>{localizeUi("chat.branches.messageCount", { count: count.count })} · </>}
+        {subtitle}
       </div>
-      <p
-        className={cn(
-          "break-words text-[0.6875rem] leading-snug text-[var(--foreground)]/75",
-          lines === 1 ? "line-clamp-1" : "line-clamp-2",
-        )}
-      >
-        {isLoading ? (
-          <span className="text-[var(--muted-foreground)]">{localizeUi("ui.layout.chatsidebar.loading")}</span>
+      <p className="line-clamp-2 break-words text-[0.6875rem] leading-snug text-[var(--foreground)]/75">
+        {speaker && <span className="font-medium text-[var(--foreground)]">{speaker}: </span>}
+        {hit ? (
+          branchHitParts(hit).map((part, index) =>
+            part.highlighted ? (
+              <mark key={index} className="rounded-sm bg-[var(--primary)]/25 text-[var(--foreground)]">
+                {part.text}
+              </mark>
+            ) : (
+              part.text
+            ),
+          )
         ) : snippet ? (
-          <>
-            {speaker && <span className="font-medium text-[var(--foreground)]">{speaker}: </span>}
-            {snippet.content}
-          </>
+          snippet.content
         ) : (
-          <span className="text-[var(--muted-foreground)]">{localizeUi("chat.branches.noMessages")}</span>
+          <span className="text-[var(--muted-foreground)]">
+            {localizeUi(isLoading ? "ui.layout.chatsidebar.loading" : "chat.branches.noMessages")}
+          </span>
         )}
       </p>
     </div>

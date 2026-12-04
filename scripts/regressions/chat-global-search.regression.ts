@@ -72,6 +72,7 @@ try {
       id: "chat-rp",
       name: "Moon Road",
       mode: "roleplay",
+      groupId: "group-road",
       characterIds: JSON.stringify(["char-ayla"]),
       lastMessageAt: at(10),
       createdAt: at(1),
@@ -169,6 +170,11 @@ try {
     ["rp-2", "cv-2"],
     "bare dates cover whole days",
   );
+  assert.deepEqual(
+    (await searchAllChats(db, { query: "silver", groupId: "group-road", perChat: 1 })).chats.map((chat) => chat.chatId),
+    ["chat-rp"],
+    "a group search reads only that chat's branches",
+  );
   assert.equal((await searchAllChats(db, { query: "moon", limit: 5000 })).limit, 100, "limit is capped");
   // Past the offset cap the page is empty and final, never the capped page repeated.
   const pastCap = await searchAllChats(db, { query: "moon", offset: 5_000 });
@@ -222,7 +228,10 @@ try {
     ["cv-2"],
   );
   assert.equal((await app.inject({ method: "GET", url: "/api/chat-insights/search?q=%20" })).statusCode, 400);
-  const perChatResponse = await app.inject({ method: "GET", url: "/api/chat-insights/search?q=moon&perChat=1&limit=5" });
+  const perChatResponse = await app.inject({
+    method: "GET",
+    url: "/api/chat-insights/search?q=moon&perChat=1&limit=5",
+  });
   assert.deepEqual(
     perChatResponse.json().chats.map((chat: { matches: number }) => chat.matches),
     [3, 1],

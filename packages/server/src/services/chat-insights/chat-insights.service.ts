@@ -131,6 +131,8 @@ function createCharacterNameCache(db: DB) {
 export interface GlobalChatSearchParams {
   query: string;
   mode?: string | null;
+  /** Searches only the branches of one chat. */
+  groupId?: string | null;
   characterId?: string | null;
   role?: string | null;
   from?: string | null;
@@ -173,6 +175,7 @@ export async function searchAllChats(db: DB, params: GlobalChatSearchParams): Pr
   const offset = Math.min(requestedOffset, GLOBAL_SEARCH_MAX_OFFSET);
   const mode = CHAT_MODES.has(params.mode as ChatMode) ? (params.mode as ChatMode) : null;
   const role = SEARCH_ROLES.has(params.role as ChatSearchRole) ? (params.role as ChatSearchRole) : null;
+  const groupId = params.groupId?.trim() || null;
   const characterId = params.characterId?.trim() || null;
   const from = parseDateBound(params.from, false);
   const to = parseDateBound(params.to, true);
@@ -192,6 +195,7 @@ export async function searchAllChats(db: DB, params: GlobalChatSearchParams): Pr
 
   const candidates = (await listUserChats(db))
     .filter((chat) => !mode || chat.mode === mode)
+    .filter((chat) => !groupId || chat.groupId === groupId)
     .filter((chat) => !characterId || parseIdList(chat.characterIds).includes(characterId))
     .filter((chat) => {
       // A chat whose newest message predates the window cannot match.

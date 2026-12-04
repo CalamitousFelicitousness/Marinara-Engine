@@ -29,6 +29,11 @@ export function getChatDisplayName(chat: ChatDisplaySource | null | undefined): 
   return branchName || chat.name;
 }
 
+/** True for a label nobody chose: the default one, or a SillyTavern file name stamped with its creation time. */
+export function isGeneratedBranchName(name: string): boolean {
+  return name === PLACEHOLDER_BRANCH_NAME || /\d{4}-\d{1,2}-\d{1,2}\s?@/u.test(name);
+}
+
 export function getConnectedChatDisplayName(chat: ChatDisplaySource | null | undefined): string {
   const displayName = getChatDisplayName(chat);
   return displayName === PLACEHOLDER_BRANCH_NAME ? (chat?.name ?? "") : displayName;

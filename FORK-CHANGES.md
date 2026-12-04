@@ -1677,11 +1677,33 @@ creation), the same value `orderBranches` sorts by. Upstream's drawer printed `u
 `setActiveChatId` bumps through `POST /chats/:id/touch` on every open, so switching between
 branches restamped each one with the time it was viewed.
 
-Patches to upstream files: `packages/client/src/components/chat/ChatBranchesPanel.tsx`,
+Patches to upstream files: `packages/client/src/features/chat-settings/ChatBranchesPanel.tsx`,
 `packages/client/src/components/layout/ModalRenderer.tsx`, `packages/client/src/hooks/use-chats.ts`,
 and `packages/client/src/localization/locales/en.json`.
 
 Covered by `scripts/regressions/chat/chat-branch-preview.regression.ts`.
+
+### Branches can be searched and promoted to chats
+
+SillyTavern imports put every chat file of a character in one group, so a group can hold hundreds of
+branches named after the time their file was created.
+
+- **Search.** The Chat Branches drawer and the branch browser search the text and names of the whole
+  group (`useBranchSearch`). It is the Search All Chats engine with a `groupId` filter, one excerpt per
+  branch for the 100 most recent matches. Opening a match goes to that message.
+- **Rows.** A generated name (`isGeneratedBranchName`) gives up the title to the last-activity date.
+  Both lists are windowed: every row reads its own tail and count, which sent 965 requests for a group
+  of 319 and ran into the rate limit.
+- **Promote.** `POST /chats/group/:groupId/promote` moves a branch, with the branches made from it, out
+  of the group under a new name. Nothing is copied. `branchParentChatId` stays, because capability
+  packages read it. Game groups are refused: their sessions find each other through the group.
+
+Patches to upstream files: `ChatBranchesPanel.tsx`, `packages/client/src/lib/chat-display.ts`, `en.json`,
+and on the server `routes/chats.routes.ts`, `routes/chat-insights.routes.ts`,
+`services/chat-insights/chat-insights.service.ts` and `services/storage/chats.storage.ts`, plus
+`scripts/regressions/chat-global-search.regression.ts`.
+
+Covered by `chat/chat-branch-promote`, `chat/chat-branch-preview` and `chat-global-search`.
 
 ### Sync with upstream, 2026-12-03
 

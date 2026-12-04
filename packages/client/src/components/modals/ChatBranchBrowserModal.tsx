@@ -6,11 +6,15 @@ import { ArrowLeft, Check, GitBranch, Loader2, MessageSquare } from "lucide-reac
 import { useTranslation as useUiTranslation } from "react-i18next";
 import type { Message } from "@marinara-engine/shared";
 import { Modal } from "../ui/Modal";
+import { ChatBranchSearchField } from "../chat/ChatBranchSearchField";
 import { ChatBranchTail, formatBranchDate } from "../chat/ChatBranchTail";
+import { PanelVirtualList } from "../panels/PanelVirtualList";
+import { useBranchSearch } from "../../hooks/use-chat-branches";
 import { useCharacterSummaries } from "../../hooks/use-characters";
 import { useChat, useChatGroup, useChatMessageCount, useChatTranscriptPreview } from "../../hooks/use-chats";
 import { getChatDisplayName, parseChatMetadata } from "../../lib/chat-display";
 import { orderBranches, previewSpeakerName, visibleBranchMessages } from "../../lib/chat-branch-preview";
+import { openChatAtMessage } from "../../lib/chat-insights";
 import { getChatActivityTime } from "../../lib/chat-recency";
 import { applyInlineMarkdown, renderMarkdownBlocks } from "../../lib/markdown";
 import { cn } from "../../lib/utils";
@@ -36,7 +40,6 @@ export function ChatBranchBrowserModal({
 }: ChatBranchBrowserModalProps) {
   const { t: localizeUi } = useUiTranslation();
   const activeChatId = useChatStore((s) => s.activeChatId);
-  const setActiveChatId = useChatStore((s) => s.setActiveChatId);
   const { data: groupChats, isLoading } = useChatGroup(groupId);
   const { data: activeChat } = useChat(groupId ? null : activeChatId);
   const [selectedId, setSelectedId] = useState<string | null>(initialBranchId ?? activeChatId);
@@ -46,6 +49,7 @@ export function ChatBranchBrowserModal({
     const rows = groupChats?.length ? groupChats : activeChat ? [activeChat] : [];
     return orderBranches(rows, activeChatId);
   }, [activeChat, activeChatId, groupChats]);
+  const search = useBranchSearch(groupId, branches);
   const selected = branches.find((branch) => branch.id === selectedId) ?? branches[0] ?? null;
   const selectedMeta = parseChatMetadata(selected?.metadata);
   const parentBranch =
@@ -55,7 +59,8 @@ export function ChatBranchBrowserModal({
   const { data: selectedCount } = useChatMessageCount(selected?.id ?? null);
 
   const switchTo = (branchId: string) => {
-    if (branchId !== activeChatId) setActiveChatId(branchId);
+    const hit = search.hits.get(branchId);
+    if (hit || branchId !== activeChatId) openChatAtMessage(branchId, hit?.messageNumber);
     onClose();
   };
 
@@ -72,48 +77,53 @@ export function ChatBranchBrowserModal({
         <nav
           aria-label={localizeUi("chat.settings.branches")}
           className={cn(
-            "flex min-h-0 w-full flex-col gap-1 overflow-y-auto sm:w-72 sm:shrink-0 sm:border-r sm:border-[var(--border)] sm:pr-3",
+            "flex min-h-0 w-full flex-col gap-2 sm:w-72 sm:shrink-0 sm:border-r sm:border-[var(--border)] sm:pr-3",
             mobilePane === "transcript" && "max-sm:hidden",
           )}
         >
           {isLoading && <Loader2 size="1rem" className="mx-auto my-6 animate-spin text-[var(--muted-foreground)]" />}
-          {branches.map((branch) => {
-            const isActive = branch.id === activeChatId;
-            const isSelected = branch.id === selected?.id;
-            return (
-              <button
-                key={branch.id}
-                type="button"
-                aria-current={isSelected ? "true" : undefined}
-                onClick={() => {
-                  setSelectedId(branch.id);
-                  setMobilePane("transcript");
-                }}
-                onDoubleClick={() => switchTo(branch.id)}
-                className={cn(
-                  "flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors",
-                  isSelected ? "bg-[var(--accent)]/70" : "hover:bg-[var(--accent)]/45",
-                )}
-              >
-                <span
-                  className={cn(
-                    "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg",
-                    isActive
-                      ? "bg-[var(--foreground)]/15 text-[var(--foreground)]"
-                      : "bg-[var(--secondary)] text-[var(--muted-foreground)]",
-                  )}
-                >
-                  {isActive ? <Check size="0.75rem" /> : <MessageSquare size="0.75rem" />}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[0.8125rem] font-medium text-[var(--foreground)]">
-                    {getChatDisplayName(branch)}
-                  </span>
-                  <ChatBranchTail chatId={branch.id} activityAt={getChatActivityTime(branch)} lines={2} />
-                </span>
-              </button>
-            );
-          })}
+          {branches.length > 1 && <ChatBranchSearchField search={search} />}
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <PanelVirtualList
+              listKey={`branch-browser:${groupId ?? activeChatId}`}
+              count={search.results.length}
+              getItemKey={(index) => search.results[index]!.id}
+              estimateSize={80}
+              gap={4}
+              renderRow={(index) => {
+                const branch = search.results[index]!;
+                const isActive = branch.id === activeChatId;
+                const isSelected = branch.id === selected?.id;
+                return (
+                  <button
+                    type="button"
+                    aria-current={isSelected ? "true" : undefined}
+                    onClick={() => {
+                      setSelectedId(branch.id);
+                      setMobilePane("transcript");
+                    }}
+                    onDoubleClick={() => switchTo(branch.id)}
+                    className={cn(
+                      "flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors",
+                      isSelected ? "bg-[var(--accent)]/70" : "hover:bg-[var(--accent)]/45",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg",
+                        isActive
+                          ? "bg-[var(--foreground)]/15 text-[var(--foreground)]"
+                          : "bg-[var(--secondary)] text-[var(--muted-foreground)]",
+                      )}
+                    >
+                      {isActive ? <Check size="0.75rem" /> : <MessageSquare size="0.75rem" />}
+                    </span>
+                    <ChatBranchTail branch={branch} hit={search.hits.get(branch.id)} />
+                  </button>
+                );
+              }}
+            />
+          </div>
         </nav>
 
         <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col", mobilePane === "list" && "max-sm:hidden")}>

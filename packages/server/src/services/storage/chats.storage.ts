@@ -2321,6 +2321,14 @@ export function createChatsStorage(db: DB) {
       await cleanupDeletedChatFiles(id, galleryFilePaths);
     },
 
+    /** Moves chats out of their group under a new thread name: several become a group of their own. */
+    async splitFromGroup(groupId: string, chatIds: string[], name: string) {
+      await db
+        .update(chats)
+        .set({ groupId: chatIds.length > 1 ? newId() : null, name, updatedAt: now() })
+        .where(and(eq(chats.groupId, groupId), inArray(chats.id, chatIds)));
+    },
+
     /** Compare and remove inside one transaction so messages/settings cannot race cancellation. */
     async removeEmptySetupChat(
       id: string,

@@ -4,11 +4,15 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  branchDescendantIds,
+  branchHitParts,
   orderBranches,
   pickBranchSnippet,
   previewSpeakerName,
+  soleBranchRootId,
   visibleBranchMessages,
 } from "../../../packages/client/src/lib/chat-branch-preview.js";
+import { isGeneratedBranchName } from "../../../packages/client/src/lib/chat-display.js";
 
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -27,6 +31,30 @@ assert.deepEqual(
   ["old", "active", "recent"],
   "ordering leaves the cached rows untouched",
 );
+
+// Promotion takes the branches made from a branch along, so it needs the lineage inside the group.
+const lineage = (id: string, parent?: string) => ({ id, metadata: parent ? { branchParentChatId: parent } : {} });
+const family = [lineage("grandchild", "child"), lineage("root"), lineage("child", "root"), lineage("other", "root")];
+assert.deepEqual(branchDescendantIds(family, "child"), ["grandchild"]);
+assert.deepEqual(branchDescendantIds(family, "root").sort(), ["child", "grandchild", "other"]);
+assert.deepEqual(branchDescendantIds([lineage("a", "b"), lineage("b", "a")], "a"), ["b"], "a loop ends");
+assert.equal(soleBranchRootId(family), "root", "promoting the root would move the whole group");
+assert.equal(soleBranchRootId([lineage("import-1"), lineage("import-2")]), null, "imported branches have no root");
+
+for (const name of ["New Branch", "Amy - 2026-08-13@02h31m48s", "Amy - 2024-3-1 @12h 30m 10s 123ms"]) {
+  assert.equal(isGeneratedBranchName(name), true, name);
+}
+for (const name of ["The long way home", "Rewrite 2026-08-13"]) assert.equal(isGeneratedBranchName(name), false, name);
+
+const excerpt = `${"word ".repeat(20)}silver moon`;
+const hitParts = branchHitParts({ snippet: excerpt, highlights: [[100, 106]] });
+assert.deepEqual(hitParts.slice(1), [
+  { text: "silver", highlighted: true },
+  { text: " moon", highlighted: false },
+]);
+assert.match(hitParts[0]!.text, /^…(word )+$/u, "the text before a match is cut at a word");
+assert.ok(hitParts[0]!.text.length <= 33, "and is short enough for the match to show");
+assert.equal(branchHitParts({ snippet: "a silver moon", highlights: [[2, 8]] })[0]!.text, "a ");
 
 const message = (
   id: string,
@@ -75,6 +103,7 @@ const modalRendererSource = readFileSync(
 );
 assert.match(selectorSource, /openModal\("chat-branch-browser"/u, "the branches drawer opens the browser");
 assert.match(selectorSource, /<ChatBranchTail /u, "drawer rows show the branch tail");
+const tailSource = readFileSync(join(repositoryRoot, "packages/client/src/components/chat/ChatBranchTail.tsx"), "utf8");
 assert.match(modalRendererSource, /case "chat-branch-browser":/u, "the browser is registered with ModalRenderer");
 
 // Opening a chat touches updatedAt, so a branch date read from it moves on every switch.
@@ -84,10 +113,11 @@ const browserSource = readFileSync(
 );
 for (const [name, source] of [
   ["drawer", selectorSource],
+  ["row", tailSource],
   ["browser", browserSource],
 ] as const) {
   assert.doesNotMatch(source, /(?<!chat\.branches)\.updatedAt\b/u, `${name} branch dates must not read updatedAt`);
-  assert.match(source, /getChatActivityTime\(/u, `${name} branch dates come from getChatActivityTime`);
+  if (name !== "drawer") assert.match(source, /getChatActivityTime\(/u, `${name} dates come from getChatActivityTime`);
 }
 
 console.log("chat-branch-preview regression passed.");

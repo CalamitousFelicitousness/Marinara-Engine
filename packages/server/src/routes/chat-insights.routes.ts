@@ -21,6 +21,7 @@ export async function chatInsightsRoutes(app: FastifyInstance) {
     Querystring: {
       q?: string;
       mode?: string;
+      groupId?: string;
       characterId?: string;
       role?: string;
       from?: string;
@@ -38,6 +39,7 @@ export async function chatInsightsRoutes(app: FastifyInstance) {
     return searchAllChats(app.db, {
       query,
       mode: req.query.mode ?? null,
+      groupId: req.query.groupId ?? null,
       characterId: req.query.characterId ?? null,
       role: req.query.role ?? null,
       from: req.query.from ?? null,

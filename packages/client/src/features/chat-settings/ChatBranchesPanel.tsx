@@ -10,11 +10,13 @@ import {
   ListChecks,
   Maximize2,
   MessageSquare,
+  MessageSquarePlus,
   Pencil,
   Trash2,
   Upload,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
+import type { Chat } from "@marinara-engine/shared";
 import { toast } from "sonner";
 import {
   chatKeys,
@@ -24,23 +26,26 @@ import {
   useExportChat,
   useUpdateChatMetadata,
 } from "../../hooks/use-chats";
+import { useBranchSearch, usePromoteBranch } from "../../hooks/use-chat-branches";
 import { showConfirmDialog, showPromptDialog } from "../../lib/app-dialogs";
 import { getChatDisplayName } from "../../lib/chat-display";
-import { openChatStats } from "../../lib/chat-insights";
-import { orderBranches } from "../../lib/chat-branch-preview";
-import { getChatActivityTime } from "../../lib/chat-recency";
+import { openChatAtMessage, openChatStats } from "../../lib/chat-insights";
+import { orderBranches, soleBranchRootId } from "../../lib/chat-branch-preview";
 import { requestChatMessageRangeExport } from "../../lib/chat-floating-ui-events";
 import { api } from "../../lib/api-client";
 import { useChatStore } from "../../stores/chat.store";
 import { useUIStore } from "../../stores/ui.store";
 import { cn } from "../../lib/utils";
+import { ChatBranchSearchField } from "../../components/chat/ChatBranchSearchField";
 import { ChatBranchTail } from "../../components/chat/ChatBranchTail";
+import { PanelVirtualList } from "../../components/panels/PanelVirtualList";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import { ChatBranchGraphButton } from "../../components/chat/ChatBranchGraphWindow";
 
 type BranchRow = {
   id: string;
   name: string;
+  metadata?: Chat["metadata"];
   createdAt?: string | null;
   updatedAt: string;
   lastMessageAt?: string | null;
@@ -86,6 +91,11 @@ export function ChatBranchesPanel({
       },
     ];
   }, [activeChatId, activeChatName, branches, localizeUi]);
+
+  const search = useBranchSearch(groupId ?? null, displayBranches);
+  const { promoteBranch, isPending: isPromoting } = usePromoteBranch(groupId ?? null, displayBranches);
+  const rootId = useMemo(() => soleBranchRootId(displayBranches), [displayBranches]);
+  const canPromote = displayBranches.length > 1 && !branches.some((branch) => branch.mode === "game");
 
   const handleImportChat = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -265,13 +275,20 @@ export function ChatBranchesPanel({
         {localizeUi("chat.branches.openBrowser")}
       </button>
 
-      <div>
-        {displayBranches.map((branch) => {
+      {displayBranches.length > 1 && <ChatBranchSearchField search={search} />}
+
+      <PanelVirtualList
+        listKey={`chat-branches:${groupId ?? activeChatId}`}
+        count={search.results.length}
+        getItemKey={(index) => search.results[index]!.id}
+        estimateSize={72}
+        renderRow={(index) => {
+          const branch = search.results[index]!;
           const isActive = branch.id === activeChatId;
+          const hit = search.hits.get(branch.id);
 
           return (
             <div
-              key={branch.id}
               className={cn(
                 "flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors",
                 isActive ? "bg-[var(--accent)]/70 text-[var(--foreground)]" : "hover:bg-[var(--accent)]/45",
@@ -279,7 +296,7 @@ export function ChatBranchesPanel({
             >
               <button
                 type="button"
-                onClick={() => setActiveChatId(branch.id)}
+                onClick={() => (hit ? openChatAtMessage(branch.id, hit.messageNumber) : setActiveChatId(branch.id))}
                 className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
               >
                 <div
@@ -293,10 +310,7 @@ export function ChatBranchesPanel({
                   {isActive ? <Check size="0.75rem" /> : <MessageSquare size="0.75rem" />}
                 </div>
 
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[0.8125rem] font-medium">{getChatDisplayName(branch)}</div>
-                  <ChatBranchTail chatId={branch.id} activityAt={getChatActivityTime(branch)} />
-                </div>
+                <ChatBranchTail branch={branch} hit={hit} />
               </button>
 
               <div className="flex shrink-0 items-center gap-0.5">
@@ -311,6 +325,20 @@ export function ChatBranchesPanel({
                 >
                   <Eye size="0.75rem" />
                 </button>
+                {canPromote && branch.id !== rootId && (
+                  <button
+                    type="button"
+                    onClick={() => void promoteBranch(branch)}
+                    disabled={isPromoting}
+                    className="rounded-lg p-1.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-50"
+                    title={localizeUi("chat.branches.promote")}
+                    aria-label={localizeUi("chat.branches.promoteLabel", {
+                      name: getChatDisplayName(branch),
+                    })}
+                  >
+                    <MessageSquarePlus size="0.75rem" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleRenameBranch(branch)}
@@ -337,9 +365,9 @@ export function ChatBranchesPanel({
               </div>
             </div>
           );
-        })}
-      </div>
-      {groupId && displayBranches.length > 1 && (
+        }}
+      />
+      {groupId && displayBranches.length > 1 && !search.query.trim() && (
         <div>
           <button
             type="button"

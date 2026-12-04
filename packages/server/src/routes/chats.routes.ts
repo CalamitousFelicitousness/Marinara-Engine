@@ -2724,6 +2724,31 @@ export async function chatsRoutes(app: FastifyInstance) {
     return reply.status(204).send();
   });
 
+  // Promote a branch to a chat of its own. `branchIds` are the branches made from it, which move with it.
+  app.post<{ Params: { groupId: string } }>("/group/:groupId/promote", async (req, reply) => {
+    const { chatId, branchIds, name } = z
+      .object({
+        chatId: z.string().min(1),
+        branchIds: z.array(z.string().min(1)).default([]),
+        name: z.string().trim().min(1).max(200),
+      })
+      .parse(req.body);
+    const group = (await storage.listByGroup(req.params.groupId)).filter((chat) => !shouldHideProfessorMariChat(chat));
+    const moving = new Set([chatId, ...branchIds]);
+    const moved = group.filter((chat) => moving.has(chat.id));
+    if (moved.length !== moving.size) return notFound(reply, "Branch not found");
+    // A game's sessions find each other, its gallery and its world through the group.
+    if (group.some((chat) => chat.mode === "game")) {
+      return reply.status(400).send({ error: "Game sessions cannot be split into separate chats" });
+    }
+    if (moved.length === group.length) return reply.status(400).send({ error: "This is already its own chat" });
+
+    await storage.splitFromGroup(req.params.groupId, [...moving], name);
+    // The fork it came from stays recorded; only the branch label goes, so the chat shows its new name.
+    const promoted = await storage.patchMetadata(chatId, { branchName: undefined });
+    return promoted ? normalizeChatForResponse(promoted) : notFound(reply, "Branch not found");
+  });
+
   // Delete all chats in a group (all branches)
   app.delete<{ Params: { groupId: string }; Querystring: { force?: string } }>(
     "/group/:groupId",

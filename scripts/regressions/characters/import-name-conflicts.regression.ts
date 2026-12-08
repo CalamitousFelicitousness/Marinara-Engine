@@ -112,9 +112,9 @@ try {
     assert.equal(cardOf(target!).description, "replacement", "and carries the imported content");
 
     const versions = await get("/api/characters/" + targetId + "/versions");
-    const versionRows = (
-      Array.isArray(versions.body) ? versions.body : (versions.body.versions ?? [])
-    ) as Array<Record<string, unknown>>;
+    const versionRows = (Array.isArray(versions.body) ? versions.body : (versions.body.versions ?? [])) as Array<
+      Record<string, unknown>
+    >;
     assert.ok(versionRows.length > 0, "the card it replaced is recoverable from version history");
   }
 
@@ -173,6 +173,121 @@ try {
     assert.equal(persona.body.description, "the persona", "and leaves the persona as it was");
     const [characterConflict] = await conflictsFor([{ kind: "character", name: "Nori" }]);
     assert.ok(characterConflict && characterConflict.existingId !== personaId, "the new card is a character");
+  }
+
+  // A native file replaces the card but not what the library owns: the star, the versioning
+  // switch and the chats' alternative picks. The replaced card is always in version history.
+  {
+    const { characterDataSchema } = await import("../../../packages/shared/src/index.js");
+    const { mergeCardFieldAlternatives } =
+      await import("../../../packages/server/src/services/import/import-overwrite.js");
+    const alternative = (id: string, field: string, value: string, chatIds: string[] = []) => ({
+      id,
+      field,
+      value,
+      chatIds,
+    });
+    const versionCount = async (url: string) => ((await get(url + "/versions")).body as unknown[]).length;
+    const nativeImport = async (envelope: unknown, overwriteId: string) => {
+      const imported = await post("/api/import/marinara", { ...(envelope as object), overwriteId });
+      assert.equal(imported.body.success, true, "the native overwrite succeeds");
+      assert.equal(imported.body.id, overwriteId, "and replaces the target in place");
+    };
+
+    const created = await post("/api/characters", {
+      data: characterDataSchema.parse({
+        name: "Ilse",
+        description: "original",
+        extensions: {
+          fav: true,
+          cardFieldAlternatives: [
+            alternative("shared", "description", "mine", ["chat-a"]),
+            alternative("local", "appearance", "short hair", ["chat-a"]),
+          ],
+        },
+      }),
+    });
+    const id = created.body.id as string;
+    const url = "/api/characters/" + id;
+    const exported = (await get(url + "/export")).body;
+    const stored = async () => JSON.parse((await get(url)).body.data);
+
+    const file = structuredClone(exported);
+    file.data.data.description = "replaced";
+    file.data.data.extensions.fav = false;
+    file.data.data.extensions.cardFieldAlternatives = [
+      alternative("shared", "description", "from the file"),
+      alternative("added", "personality", "from the file too"),
+    ];
+    await nativeImport(file, id);
+    let card = await stored();
+    assert.equal(card.description, "replaced", "card fields come from the file");
+    assert.equal(card.extensions.fav, true, "the star is the library's, not the file's");
+    assert.deepEqual(
+      card.extensions.cardFieldAlternatives,
+      [
+        alternative("shared", "description", "from the file", ["chat-a"]),
+        alternative("added", "personality", "from the file too"),
+        alternative("local", "appearance", "short hair", ["chat-a"]),
+      ],
+      "the file's alternatives replace same-id ones and keep their picks; ones the file lacks stay",
+    );
+
+    const keyless = structuredClone(exported);
+    delete keyless.data.data.extensions.cardFieldAlternatives;
+    delete keyless.data.data.extensions.fav;
+    await nativeImport(keyless, id);
+    card = await stored();
+    assert.equal(card.extensions.cardFieldAlternatives.length, 3, "a file without a list keeps the card's");
+    assert.equal(card.extensions.fav, true, "a file without a star keeps the card's");
+
+    await app!.inject({ method: "PATCH", url, payload: { data: { extensions: { versioningEnabled: false } } } });
+    const before = await versionCount(url);
+    const versioned = structuredClone(exported);
+    versioned.data.data.description = "replaced again";
+    versioned.data.data.extensions.versioningEnabled = true;
+    await nativeImport(versioned, id);
+    assert.equal(await versionCount(url), before + 1, "with versioning off the replaced card is still kept");
+    assert.equal((await stored()).extensions.versioningEnabled, false, "and the switch stays off");
+
+    const persona = await post("/api/characters/personas", {
+      name: "Wren",
+      description: "original",
+      cardFieldAlternatives: [alternative("shared", "description", "mine", ["chat-a"])],
+    });
+    const personaId = persona.body.id as string;
+    const personaUrl = "/api/characters/personas/" + personaId;
+    const personaFile = (await get(personaUrl + "/export")).body;
+    personaFile.data.description = "replaced";
+    personaFile.data.versioningEnabled = false;
+    personaFile.data.cardFieldAlternatives = [alternative("shared", "description", "from the file")];
+    await nativeImport(personaFile, personaId);
+    let saved = (await get(personaUrl)).body;
+    assert.equal(saved.description, "replaced", "persona fields come from the file");
+    assert.equal(saved.versioningEnabled, true, "the persona's versioning switch is the library's");
+    assert.deepEqual(
+      saved.cardFieldAlternatives,
+      [alternative("shared", "description", "from the file", ["chat-a"])],
+      "a persona alternative keeps its picks",
+    );
+
+    await app!.inject({ method: "PATCH", url: personaUrl, payload: { versioningEnabled: false } });
+    const personaBefore = await versionCount(personaUrl);
+    delete personaFile.data.cardFieldAlternatives;
+    personaFile.data.description = "replaced again";
+    await nativeImport(personaFile, personaId);
+    saved = (await get(personaUrl)).body;
+    assert.equal(await versionCount(personaUrl), personaBefore + 1, "a persona with versioning off is kept too");
+    assert.equal(saved.cardFieldAlternatives.length, 1, "and a file without a list keeps the persona's");
+
+    assert.deepEqual(
+      mergeCardFieldAlternatives(
+        [alternative("moved", "description", "mine", ["chat-a"]), alternative("other", "appearance", "x", ["chat-a"])],
+        [alternative("moved", "appearance", "now an appearance")],
+      ),
+      [alternative("moved", "appearance", "now an appearance"), alternative("other", "appearance", "x", ["chat-a"])],
+      "a pick never follows an alternative into another field, where the chat may already have one",
+    );
   }
 
   // A malformed request is refused rather than guessed at

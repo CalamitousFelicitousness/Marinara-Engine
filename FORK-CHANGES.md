@@ -507,11 +507,23 @@ is not a second character.
 
 Overwriting updates the row rather than replacing it. The id survives, so chats,
 gallery images and linked lorebooks stay attached, which a delete and recreate
-would have broken silently. For characters and personas the storage snapshots
-what it is about to replace, so the previous card stays in version history and
-the overwrite can be undone. Card fields are replaced while `extensions` merges,
-so a local flag the library owns rather than the card, the favourite star above
-all, survives re-importing an updated version.
+would have broken silently. For characters and personas the previous card always
+goes into version history, even with Automatic versioning off, so the overwrite
+can be undone, as the question promises. Card fields are replaced while
+`extensions` merges, and what the library owns rather than the card stays as it
+was whatever the file says: the favourite star, the versioning switch, and which
+alternative each chat picked.
+
+A native file's Card Field Alternatives merge by id. One with an id the card
+already has replaces it and keeps its chat picks, one the card lacks is added,
+and the card's alternatives the file lacks stay, picks and all, so an updated
+card from its author never takes a chat's variant away. A file without a list
+leaves the card's alone. A pick never follows an alternative into a different
+field, where the chat may already use another one. A compatible card keeps the
+whole list as it was (`USER_OWNED_EXTENSION_KEYS` in `st-character.importer.ts`).
+The native rules live in `import-overwrite.ts` (`overwriteCharacterCard`,
+`overwritePersonaCard`), which read and write the card under the card update
+queue, and `characters/import-name-conflicts` pins them for both libraries.
 
 Lorebooks and presets keep no snapshots, so replacing one is final. That
 asymmetry is carried in the contract as `recoverable` rather than left to the
@@ -547,7 +559,7 @@ Upstream-hot files touched: `routes/import.routes.ts` (the lookup route, the
 conflict on the inspect response, a ninth argument on `importCharacterBuffer`,
 and the per-file targets on both character routes), `services/import/marinara.importer.ts`,
 `services/import/st-character.importer.ts`, `services/import/st-lorebook.importer.ts`
-and `ImportCharacterModal.tsx`. The lookup, the preset emptying helper and the dialog are
+and `ImportCharacterModal.tsx`. The lookup, the overwrite helpers and the dialog are
 fork-owned modules so a merge has small surfaces to reconcile. `importCharacterBuffer`
 gained a positional argument rather than an options object: upstream owns that
 signature and both its call sites, and reshaping them would conflict on every sync.

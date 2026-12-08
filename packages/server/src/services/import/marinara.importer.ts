@@ -58,7 +58,7 @@ import { createPromptsStorage } from "../storage/prompts.storage.js";
 import { lorebookEntries, lorebookFolders } from "../../db/schema/index.js";
 import { normalizeTimestampOverrides, type TimestampOverrides } from "./import-timestamps.js";
 import { resolveLorebookEntryRole } from "./lorebook-role.js";
-import { emptyPresetForOverwrite } from "./import-overwrite.js";
+import { emptyPresetForOverwrite, overwriteCharacterCard, overwritePersonaCard } from "./import-overwrite.js";
 import { access, mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { DATA_DIR } from "../../utils/data-dir.js";
@@ -567,6 +567,7 @@ async function importCharacter(data: unknown, db: DB, overwriteId?: string | nul
     charData.extensions && typeof charData.extensions === "object"
       ? ({ ...(charData.extensions as Record<string, unknown>) } as Record<string, unknown>)
       : {};
+  const carriesAlternatives = Object.hasOwn(extensions, "cardFieldAlternatives");
   extensions.cardFieldAlternatives = unassignCardFieldAlternatives(extensions.cardFieldAlternatives);
   const useCharacterSheetAsReference = extensions.useCharacterSheetAsReference === true;
   delete extensions.characterSheetImageId;
@@ -629,8 +630,7 @@ async function importCharacter(data: unknown, db: DB, overwriteId?: string | nul
   let result: Awaited<ReturnType<typeof storage.create>>;
   try {
     result = replaceId
-      ? await storage.update(replaceId, normalizedCharacterData, undefined, {
-          versionSource: "import",
+      ? await overwriteCharacterCard(db, replaceId, normalizedCharacterData, carriesAlternatives, {
           comment,
           versionReason: `Replaced by an import of ${normalizedCharacterData.name}`,
         })
@@ -824,10 +824,13 @@ async function importPersona(data: unknown, db: DB, overwriteId?: string | null)
     // getPersona without a chat reads only the persona library, so a character card is never a target.
     const replacingPersona = overwriteId ? await storage.getPersona(overwriteId) : null;
     result = replacingPersona
-      ? await storage.updatePersona(replacingPersona.id, personaWrite, {
-          versionSource: "import",
-          versionReason: `Replaced by an import of ${name}`,
-        })
+      ? await overwritePersonaCard(
+          db,
+          replacingPersona.id,
+          personaWrite,
+          Object.hasOwn(d, "cardFieldAlternatives"),
+          `Replaced by an import of ${name}`,
+        )
       : await storage.createPersona(personaWrite, { timestampOverrides });
   } catch (error) {
     await discardRestoredWardrobeImages(restoredWardrobeImages);

@@ -260,7 +260,7 @@ function AlternativeField({
             onClick={() => void remove()}
             aria-label={t("ui.cardFields.alternativeDeleteLabel", { name: title, field: props.label, index })}
             title={t("ui.cardFields.alternativeDeleteTitle")}
-            className="mari-editor-action inline-flex h-10 w-10 items-center justify-center rounded-lg text-[var(--destructive)]"
+            className="mari-editor-action mari-editor-action--danger inline-flex h-10 w-10 items-center justify-center rounded-lg"
           >
             <Trash2 size="0.875rem" aria-hidden />
           </button>
@@ -281,13 +281,14 @@ function AlternativeField({
         }
         showMarkdownPreview
         showTokenCount
+        tokenCountFooter={imageTags ? <AppearanceTabHint tab={tab} state={imageTags} inFooter /> : undefined}
+        tokenCountAlign="start"
         selfCharacterId={props.kind === "character" ? props.entityId : undefined}
         className={cn(
           "w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--secondary)] p-3 text-sm leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/40 focus:border-[var(--primary)]/40 focus:ring-1 focus:ring-[var(--primary)]/20",
           showImageTags && !imageTags.enabled && "opacity-60",
         )}
       />
-      {imageTags && <AppearanceTabHint tab={tab} state={imageTags} />}
       {showImageTags && (
         <NegativeImageTagsField
           enabled={imageTags.enabled}

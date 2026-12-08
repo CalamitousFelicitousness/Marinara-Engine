@@ -13,7 +13,7 @@ import { visibleText } from "../../lib/tracker-display";
 import { TRACKER_DETAIL_TEXT_CLASS } from "../../lib/tracker-row-layout";
 import { InlineEdit } from "../controls/InlineControls";
 import { TRACKER_PROFILE_FIELD_TILE_CLASS } from "../controls/TrackerProfileChrome";
-import { useTrackerFieldLock, useTrackerLockContext } from "../TrackerLockContext";
+import { useCharacterTrackerFieldOn, useTrackerFieldLock, useTrackerLockContext } from "../TrackerLockContext";
 import { useTranslation as useUiTranslation } from "react-i18next";
 
 // Matches the portrait stage when the fields are short, grows past it when they
@@ -161,6 +161,7 @@ export function FeaturedFieldList({
   characterIndex: number;
 }) {
   const { hiddenTrackerFields, hideMode, onUpdateFieldLocks, onUpdateHiddenFields } = useTrackerLockContext();
+  const fieldOn = useCharacterTrackerFieldOn();
   const fieldKey = (field: FeaturedCharacterFieldKey) => characterTrackerLockKey(character, characterIndex, field);
   const fieldHidden = (field: FeaturedCharacterFieldKey) => isTrackerFieldHidden(hiddenTrackerFields, fieldKey(field));
   const toggleFieldHidden = (field: FeaturedCharacterFieldKey) => {
@@ -178,7 +179,6 @@ export function FeaturedFieldList({
       else delete next[key];
       return next;
     });
-    if (nextHidden) onUpdate({ ...character, [field]: field === "mood" ? "" : null });
   };
   const fields = [
     {
@@ -208,7 +208,7 @@ export function FeaturedFieldList({
       hidden: fieldHidden("outfit"),
       value: character.outfit,
     },
-  ].filter((field) => !field.hidden || hideMode);
+  ].filter((field) => fieldOn(field.key) && (!field.hidden || hideMode));
   if (fields.length === 0) return null;
   return (
     <div className={FEATURED_FIELD_LIST_CLASS}>

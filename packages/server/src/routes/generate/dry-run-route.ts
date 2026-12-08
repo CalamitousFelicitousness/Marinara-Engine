@@ -8,11 +8,14 @@ import {
   appendLorebookImageMessages,
   type LorebookImageEntry,
 } from "../../services/generation/lorebook-image-prompt.js";
-import { buildLorebookScanMessagesWithGenerationGuide } from "../../services/generation/lorebook-generation-runtime.js";
+import {
+  buildLorebookScanMessagesWithGenerationGuide,
+  resolveLorebookGenerationTriggers,
+} from "../../services/generation/lorebook-generation-runtime.js";
 import { withLatestMessageReply } from "../../services/generation/message-reply.js";
 import {
   buildOtherPublicFacesBlock,
-  insertAfterFirstSystemMessage,
+  placeOtherPublicFacesBlock,
 } from "../../services/generation/character-prompt-context.js";
 import type { FastifyInstance } from "fastify";
 import {
@@ -35,6 +38,7 @@ import {
   advancedMemoryDecisionDiagnosticsSchema,
   type DecisionDebugReport,
   type AdvancedMemoryDecisionDiagnostics,
+  type CharacterTrackerField,
 } from "@marinara-engine/shared";
 import {
   appendRoleplayMessageNotes,
@@ -93,6 +97,7 @@ import { createPromptsStorage } from "../../services/storage/prompts.storage.js"
 import { normalizePromptTimeZone } from "../../services/conversation/timezone.js";
 import { createCharactersStorage } from "../../services/storage/characters.storage.js";
 import { createAgentsStorage } from "../../services/storage/agents.storage.js";
+import { loadCharacterTrackerFieldsOff } from "../../services/agents/agent-tracker-context.js";
 import { createRegexScriptsStorage } from "../../services/storage/regex-scripts.storage.js";
 import { createAuthorNotePresetsStorage } from "../../services/storage/author-note-presets.storage.js";
 import {
@@ -139,8 +144,9 @@ import {
   createPromptCardTexts,
   impersonatePublicFaceText,
   recordCardText,
+  sendsPersonaPublicFace,
 } from "../../services/prompt/card-text.js";
-import { resolveChatUserIdentity } from "../../services/chat-user-identity.js";
+import { personaPromptFields, resolveChatUserIdentity } from "../../services/chat-user-identity.js";
 import { wrapContent } from "../../services/prompt/format-engine.js";
 import { yieldToEventLoop, type BaseLLMProvider, type ChatMessage } from "../../services/llm/base-provider.js";
 import { fitMessagesForModelAccess, resolveModelAccessPolicy } from "../../services/generation/model-access-policy.js";
@@ -237,7 +243,11 @@ import {
 import { createReplyFallbackNotifier } from "./fallback-notification.js";
 import { resolveGameGmPromptTemplate } from "../../services/generation/game-gm-prompt-runtime.js";
 
-import { injectCapabilityContexts } from "../../services/generation/capability-prompt-runtime.js";
+import {
+  capabilityPromptLocation,
+  claimedLorebookFallback,
+  injectCapabilityContexts,
+} from "../../services/generation/capability-prompt-runtime.js";
 import { getCapabilityPromptContextPackageIds } from "../../services/capability-packages/capability-prompt-context.service.js";
 import { notFound } from "../../utils/not-found.js";
 import { isRecord } from "../../utils/large-json.js";
@@ -262,32 +272,6 @@ type DryRunPromptMessage = {
 function presetStringField(preset: Record<string, unknown> | null | undefined, field: string): string {
   const value = preset?.[field];
   return typeof value === "string" ? value.trim() : "";
-}
-
-function resolveDryRunLorebookGenerationTriggers(
-  input: {
-    impersonate?: boolean;
-    regenerateMessageId?: unknown;
-    userMessage?: string | null;
-  },
-  chatMode: string,
-): string[] {
-  const triggers = new Set<string>(["prompt_preview"]);
-  triggers.add(chatMode === "game" ? "game" : chatMode);
-
-  if (input.impersonate) {
-    triggers.add("impersonate");
-  } else if (typeof input.regenerateMessageId === "string" && input.regenerateMessageId.trim()) {
-    triggers.add("swipe");
-    triggers.add("regenerate");
-  } else if (!input.userMessage?.trim()) {
-    triggers.add("continue");
-    triggers.add("autonomous");
-  } else {
-    triggers.add("chat");
-  }
-
-  return Array.from(triggers);
 }
 
 function resolveDryRunLorebookTokenBudget(chatMeta: Record<string, unknown>): number | undefined {
@@ -315,6 +299,7 @@ function formatTrackersContextBlock(args: {
   chatMeta: Record<string, unknown>;
   chatEnableAgents: boolean;
   activeAgentIds: string[];
+  characterFieldsOff: readonly CharacterTrackerField[];
 }): string | null {
   return buildCommittedTrackerContextBlock({
     chatEnableAgents: args.chatEnableAgents,
@@ -323,6 +308,7 @@ function formatTrackersContextBlock(args: {
     beholderState: args.beholderState,
     chatMetadata: args.chatMeta,
     wrapFormat: args.wrapFormat,
+    characterFieldsOff: args.characterFieldsOff,
   });
 }
 
@@ -704,6 +690,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     const chatMode = (chat.mode as string) ?? "roleplay";
     // #9427: as in POST /api/generate, Roleplay only and only while impersonating.
     const impersonatePublicFaces = chatMode === "roleplay" && impersonate && body.impersonatePublicFaces === true;
+    const sendPersonaPublicFace = sendsPersonaPublicFace(chatMode, chatMeta, { impersonate });
     const allCharacterIds: string[] = (() => {
       try {
         return JSON.parse((chat as any).characterIds as string);
@@ -815,14 +802,26 @@ export async function registerDryRunRoute(app: FastifyInstance) {
           })
         : { content: rawUserMessage, extra: body.replyTo ? { replyTo: body.replyTo } : {} };
     const userMessage = ephemeralUser.content;
-    const lorebookGenerationTriggers = resolveDryRunLorebookGenerationTriggers(
-      {
-        impersonate,
-        regenerateMessageId: body.regenerateMessageId,
-        userMessage,
-      },
-      chatMode,
-    );
+    // Live generation's triggers, plus prompt_preview, so a preview selects the same lore a real turn would.
+    const lorebookGenerationTriggers = [
+      "prompt_preview",
+      ...resolveLorebookGenerationTriggers(
+        {
+          impersonate,
+          regenerateMessageId:
+            typeof body.regenerateMessageId === "string" && body.regenerateMessageId.trim()
+              ? body.regenerateMessageId
+              : null,
+          userMessage,
+          generationGuide: typeof body.generationGuide === "string" ? body.generationGuide : null,
+          generationGuideSource:
+            body.generationGuideSource === "narrator" || body.generationGuideSource === "guide"
+              ? body.generationGuideSource
+              : null,
+        },
+        chatMode,
+      ),
+    ];
     const promptLastGenerationType = resolvePromptLastGenerationType({
       autonomous: body.autonomous,
       impersonate,
@@ -833,7 +832,11 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       userMessage,
       attachments: body.attachments,
     });
-    const lorebookScopeExclusions = resolveLorebookScopeExclusions(chatMode, chatMeta);
+    const lorebookScopeExclusions = resolveLorebookScopeExclusions(chatMode, chatMeta, {
+      chatId,
+      regenerateMessageId,
+      currentLocation: capabilityPromptLocation(ownerSpatialProjection, chatMode),
+    });
     const lorebookTokenBudget = resolveDryRunLorebookTokenBudget(chatMeta);
     if (!impersonate && rawUserMessage.trim()) {
       chatMessages = [
@@ -963,6 +966,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       dryRunGroupChatMode === "individual" &&
       Boolean(promptTargetCharacterId) &&
       !impersonate;
+    // #9425: the responder's prompt also gets the others' Public Faces, after scoping like a generation.
+    const sendOtherPublicFaces = deferGroupPromptRegex && chatMeta.groupPublicFacesEnabled === true;
     // What each character's card adds to this preview, so scoping drops exactly the others' (#9904).
     const promptCardTexts = createPromptCardTexts();
     const promptGroupResponseOrder = (chatMeta.groupResponseOrder as string) ?? "sequential";
@@ -1085,18 +1090,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         lorebookIdentityCharacterId = identity.source === "character" ? identity.id : null;
         personaName = identity.name;
         personaDescription = cardPromptText(identity.description);
-        personaFields = {
-          example: cardPromptText(identity.mesExample),
-          personality: cardPromptText(identity.personality),
-          scenario: cardPromptText(identity.scenario),
-          backstory: cardPromptText(identity.backstory),
-          appearance: cardPromptText(identity.appearance),
-          publicFace: cardPromptText(identity.publicFace),
-          outfit: identity.outfit,
-          // Extension prompt parts that leave the persona out leave its worn items out too.
-          currentWardrobe: promptParts?.includePersona === false ? "" : identity.currentWardrobe.join("\n"),
-          wardrobeTriggers: promptParts?.includePersona === false ? "" : JSON.stringify(identity.wardrobeTriggers),
-        };
+        // Extension prompt parts that leave the persona out leave its worn items out too.
+        personaFields = personaPromptFields(identity, { includeWardrobe: promptParts?.includePersona !== false });
       }
     } catch {
       /* non-critical */
@@ -1480,11 +1475,16 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         : [...mappedMessages].reverse().find((message) => message.role === "user")?.content;
 
     const usePromptParts = !!promptParts;
+    /** Game and Conversation presets skip assembly, so their lorebooks still need the optional scan below. */
+    const presetAssemblesPrompt =
+      !!effectivePresetId && !!effectivePreset && chatMode !== "conversation" && chatMode !== "game";
     /** The preset assembler already injected the cards' depth prompts, post-history and wardrobe note. */
     let assemblerInjectedAdvancedPrompts = false;
     if (!usePromptParts && chatMode === "conversation" && effectivePreset) {
       wrapFormat = normalizePromptWrapFormat(effectivePreset.wrapFormat);
     }
+    // The lorebook scan this preview ran, if any: a failed package's fallback re-runs it (claimedLorebookFallback).
+    let previewLorebookScan = null as Parameters<typeof claimedLorebookFallback>[0];
     if (usePromptParts) {
       // Pick wrap format (default xml). If not specified, fall back to the selected preset's wrapFormat (if any).
       if (
@@ -1583,6 +1583,11 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         if (!includePersona) return "";
         const personaLines: string[] = [];
         personaLines.push(`Name: ${personaName}`);
+        const publicFace = sendPersonaPublicFace ? resolvePromptMacros(personaFields.publicFace ?? "").trim() : "";
+        if (publicFace) {
+          personaLines.push(`Public Face: ${publicFace}`);
+          return wrapContent(personaLines.join("\n"), "Persona", wrapFormat).trim();
+        }
         const resolvedPersonaDescription = resolvePromptMacros(personaDescription);
         const resolvedPersonaPersonality = resolvePromptMacros(personaFields.personality ?? "");
         const resolvedPersonaBackstory = resolvePromptMacros(personaFields.backstory ?? "");
@@ -1684,11 +1689,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
             const activeLorebookIds: string[] = Array.isArray(chatMeta.activeLorebookIds)
               ? (chatMeta.activeLorebookIds as string[])
               : [];
-            const scanMessages = mappedMessages.map((m) => ({
-              role: m.role as "user" | "assistant" | "system",
-              content: m.content,
-            }));
-            const lorebookResult = await processLorebooks(app.db, scanMessages, null, {
+            const lorebookResult = await processLorebooks(app.db, previewScanMessages(), null, {
               chatId,
               characterIds: withIdentityLorebookScope(promptCharacterIds),
               personaId,
@@ -1696,6 +1697,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
               forcedEntryIds: ownerSpatialLorebookEntryIds,
               excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
               excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+              capabilityProvider: lorebookScopeExclusions.capabilityProvider,
+              wrapFormat,
               swipeOverride: loreSwipeOverride,
               tokenBudget: lorebookTokenBudget,
               chatEmbedding: null,
@@ -1725,6 +1728,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
               .filter((content): content is string => typeof content === "string" && content.length > 0)
               .join("\n");
             const loreBlock = wrapContent(loreContent, "Lore", wrapFormat);
+            previewLorebookScan = lorebookResult;
             return { loreBlock, depthEntries: lorebookResult.depthEntries };
           })()
         : { loreBlock: "", depthEntries: [] as any[] };
@@ -1763,6 +1767,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
               chatMeta,
               chatEnableAgents: dryRunChatEnableAgents,
               activeAgentIds: dryRunActiveAgentIds,
+              characterFieldsOff: await loadCharacterTrackerFieldsOff(createAgentsStorage(app.db)),
             });
           })()
         : null;
@@ -1859,14 +1864,6 @@ export async function registerDryRunRoute(app: FastifyInstance) {
           const firstUserIdx = finalMessages.findIndex((m) => m.role === "user" || m.role === "assistant");
           const insertAt = firstUserIdx >= 0 ? firstUserIdx : finalMessages.length;
           finalMessages.splice(insertAt, 0, ...insertChunks);
-          // Depth entries only make sense if there are chat messages already present.
-          if (
-            lorebookPayload.depthEntries.length > 0 &&
-            finalMessages.some((m) => m.role === "user" || m.role === "assistant")
-          ) {
-            finalMessages = injectAtDepth(finalMessages as any, lorebookPayload.depthEntries) as any;
-            noteDepthEntries(lorebookPayload.depthEntries);
-          }
           continue;
         }
         if (key === "trackers") {
@@ -1876,6 +1873,15 @@ export async function registerDryRunRoute(app: FastifyInstance) {
           finalMessages.push({ role: "user", content: trackersBlock, contextKind: "injection" });
           continue;
         }
+      }
+      // Depth entries go in once history is assembled, whatever the order and whether or not the lore block is empty
+      // (a provider can return depth entries alone). They only make sense if chat messages are present.
+      if (
+        lorebookPayload.depthEntries.length > 0 &&
+        finalMessages.some((m) => m.role === "user" || m.role === "assistant")
+      ) {
+        finalMessages = injectAtDepth(finalMessages as any, lorebookPayload.depthEntries) as any;
+        noteDepthEntries(lorebookPayload.depthEntries);
       }
     } else if (effectivePresetId && effectivePreset && usesPresetAssembly(chatMode)) {
       assemblerInjectedAdvancedPrompts = true;
@@ -1915,6 +1921,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       const authorNotePresets = await authorNotePresetsStore.list();
       const authorNoteSources = collectAuthorNoteEntries(chatMeta, authorNotePresets, (raw) => raw);
       const assemblerInput: AssemblerInput = {
+        sendOtherPublicFaces,
         worldState: promptMacroContext.worldState,
         model: conn.model,
         reasoning: promptReasoning,
@@ -1940,6 +1947,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         personaName,
         personaDescription,
         personaFields,
+        sendPersonaPublicFace,
         personaStats: (() => {
           if (!persona?.personaStats) return undefined;
           if (typeof persona.personaStats !== "string") return persona.personaStats;
@@ -1965,6 +1973,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         forcedLorebookEntryIds: ownerSpatialLorebookEntryIds,
         excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
         excludedLorebookSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+        // Provider lore follows the same opt-in as the native lorebooks.
+        capabilityLorebookContext: resolvedInjectLorebook ? lorebookScopeExclusions.capabilityProvider : undefined,
         swipeOverride: loreSwipeOverride,
         chatEmbedding: null,
         entryStateOverrides:
@@ -2001,6 +2011,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       };
 
       const assembled = await assemblePrompt(assemblerInput);
+      previewLorebookScan = assembled.lorebookScanResult ?? null;
       Object.assign(promptMacroContext.variables, assembled.macroVariables);
       // The Author's Note is resolved after assembly, so its `{{<ID>}}` macros need the preset's references.
       Object.assign(promptMacroContext, assembled.referenceMacros);
@@ -2156,16 +2167,12 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       );
     }
 
-    // Optional injection: lorebooks (only for preset-less flows; presets handle lorebooks in the assembler)
-    if (!usePromptParts && !effectivePresetId && resolvedInjectLorebook) {
+    // Optional injection: lorebooks (presets that assemble the prompt handle lorebooks in the assembler)
+    if (!usePromptParts && !presetAssemblesPrompt && resolvedInjectLorebook) {
       const activeLorebookIds: string[] = Array.isArray(chatMeta.activeLorebookIds)
         ? (chatMeta.activeLorebookIds as string[])
         : [];
-      const scanMessages = mappedMessages.map((m) => ({
-        role: m.role as "user" | "assistant" | "system",
-        content: m.content,
-      }));
-      const lorebookResult = await processLorebooks(app.db, scanMessages, null, {
+      const lorebookResult = await processLorebooks(app.db, previewScanMessages(), null, {
         chatId,
         characterIds: withIdentityLorebookScope(promptCharacterIds),
         personaId,
@@ -2173,6 +2180,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         activeLorebookIds,
         excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
         excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+        capabilityProvider: lorebookScopeExclusions.capabilityProvider,
+        wrapFormat,
         swipeOverride: loreSwipeOverride,
         tokenBudget: lorebookTokenBudget,
         chatEmbedding: null,
@@ -2198,6 +2207,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         resolveDecisions: lorebookDecisions,
       });
       lorebookImageEntries = lorebookResult.imageEntries ?? [];
+      previewLorebookScan = lorebookResult;
       const loreContent = [lorebookResult.worldInfoBefore, lorebookResult.worldInfoAfter]
         .filter((content): content is string => typeof content === "string" && content.length > 0)
         .join("\n");
@@ -2264,6 +2274,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         chatMetadata: chatMeta,
         chatEnableAgents: dryRunChatEnableAgents,
         activeAgentIds: dryRunActiveAgentIds,
+        characterFieldsOff: await loadCharacterTrackerFieldsOff(createAgentsStorage(app.db)),
         placeSection: (agentType, content) => {
           const tokens = trackerSectionTokens.get(agentType);
           return !!tokens && replaceRuntimeAgentSection(finalMessages, tokens, content);
@@ -2273,7 +2284,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       });
     }
 
-    await injectCapabilityContexts(
+    const capabilityPromptContext = await injectCapabilityContexts(
       finalMessages,
       {
         chatId,
@@ -2283,10 +2294,18 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         personaId,
         placedAgentTypes: [...runtimeAgentSectionTypes],
         wrapFormat,
+        regenerateMessageId: regenerateMessageId ?? null,
+        currentLocation: capabilityPromptLocation(ownerSpatialProjection, chatMode),
+        preview: true,
       },
       app.db,
       trackerSectionTokens,
+      { claimedLorebooks: claimedLorebookFallback(previewLorebookScan, lorebookScopeExclusions) },
     );
+    lorebookImageEntries = [
+      ...lorebookImageEntries,
+      ...capabilityPromptContext.restoredLorebookScans.flatMap((scan) => scan.imageEntries ?? []),
+    ];
     clearUnusedRuntimeAgentSections(finalMessages, trackerSectionTokens);
 
     if (deferGroupPromptRegex) {
@@ -2318,9 +2337,10 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         },
         promptCardTexts,
       );
-      // #9425: the same block a generation adds for this responder, after scoping like there.
-      if (promptTargetCharacterId && chatMeta.groupPublicFacesEnabled === true) {
-        insertAfterFirstSystemMessage(
+      // #9425: the same block a generation adds for this responder, after scoping like there. #10253: in the
+      // preset's Others' Public Faces slot when it has one.
+      if (sendOtherPublicFaces && promptTargetCharacterId) {
+        placeOtherPublicFacesBlock(
           finalMessages,
           buildOtherPublicFacesBlock({
             profilesById: historyMacroProfilesById,
@@ -2492,6 +2512,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         role: "system" | "user" | "assistant";
         content: string;
         contextKind?: "prompt" | "history" | "injection";
+        scopedToUserRole?: boolean;
         images?: string[];
         files?: Array<{ type: string; data: string; filename?: string }>;
         providerMetadata?: Record<string, unknown>;
@@ -2501,6 +2522,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         role: message.role,
         content: message.content,
         ...(message.contextKind ? { contextKind: message.contextKind } : {}),
+        ...(message.scopedToUserRole ? { scopedToUserRole: true } : {}),
         ...(message.images?.length ? { images: message.images } : {}),
         ...(message.files?.length ? { files: message.files } : {}),
         ...(message.providerMetadata ? { providerMetadata: message.providerMetadata } : {}),
@@ -2558,17 +2580,28 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       }
       return reply.status(500).send({ error: message });
     }
-    const fit = advancedContext
-      ? {
-          messages: advancedContext.providerMessages,
-          maxTokensForSend: advancedContext.maxTokens,
-          contextFit: undefined,
-        }
-      : fitMessagesForModelAccess({
-          messages: limitPastReasoningMetadata(toProviderMessages(finalMessages as any), chatMeta),
-          policy: { ...modelAccessPolicy, effectiveMaxContext },
-          maxTokens,
-        });
+    const fitPreview = () =>
+      advancedContext
+        ? {
+            messages: advancedContext.providerMessages,
+            maxTokensForSend: advancedContext.maxTokens,
+            contextFit: undefined,
+          }
+        : // The main-reply preview keeps the newest message whole like a real send, and shows the same error when it
+          // cannot fit. Auxiliary dry-run generations (extension and agent calls) still shorten it.
+          fitMessagesForModelAccess({
+            messages: limitPastReasoningMetadata(toProviderMessages(finalMessages as any), chatMeta),
+            policy: { ...modelAccessPolicy, effectiveMaxContext },
+            maxTokens,
+            keepLatestUserTurn: returnPrompt,
+          });
+    let fit: ReturnType<typeof fitPreview>;
+    try {
+      fit = fitPreview();
+    } catch (err) {
+      if (!returnPrompt) throw err;
+      return reply.status(400).send({ error: err instanceof Error ? err.message : "The prompt does not fit" });
+    }
     if (advancedContext) effectiveMaxContext = advancedContext.maxContext;
     const providerMessages = advancedContext ? fit.messages : prepareProviderMessages(fit.messages);
     const maxTokensForSend = fit.maxTokensForSend;

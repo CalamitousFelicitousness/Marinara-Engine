@@ -138,6 +138,7 @@ const CollapsedCharacterRowSlot = memo(function CollapsedCharacterRowSlot({
   return (
     <CollapsedCharacterRow
       character={character}
+      characterIndex={characterIndex}
       avatarMedia={avatarMedia}
       deleteMode={deleteMode}
       className={className}

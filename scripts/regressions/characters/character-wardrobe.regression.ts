@@ -171,8 +171,14 @@ assert.equal(
 assert.equal(imageTags(both), "levitation, glowing eyes, pajamas, animal print");
 assert.equal(readImageNegativeTags(ext(both)), "standing, shoes");
 assert.deepEqual(ext(both).wardrobeActive, {
-  form: { id: "esper", name: "Esper overdrive" },
-  outfit: { id: "pj", name: "Pyjamas", prose: "Green cat-print pyjamas.", tags: "pajamas, animal print" },
+  form: { id: "esper", name: "Esper overdrive", description: "Floating, eyes glowing green." },
+  outfit: {
+    id: "pj",
+    name: "Pyjamas",
+    prose: "Green cat-print pyjamas.",
+    description: "Green cat-print pyjamas.",
+    tags: "pajamas, animal print",
+  },
   spriteFolderId: null,
   spriteFolderLocked: false,
 });
@@ -182,9 +188,9 @@ const possessed = applyCardWardrobe(card, { formId: "possessed" });
 assert.equal(ext(possessed).appearance, "Petite, green hair.\n\nCurrent form: Possessed");
 assert.equal(imageTags(possessed), "1girl, petite, green hair");
 assert.equal(readImageNegativeTags(ext(possessed)), "bangs");
-// ...unless it ticks its own tags, which still replace the card's.
+// ...unless it ticks its own tags, which still replace the card's, and print as its line (#10255: prose, description, tags).
 const masked = applyCardWardrobe(card, { formId: "masked" });
-assert.equal(ext(masked).appearance, "Petite, green hair.\n\nCurrent form: Masked");
+assert.equal(ext(masked).appearance, "Petite, green hair.\n\nForm (Masked): mask");
 assert.equal(imageTags(masked), "mask");
 // An outfit with no prose still names itself, for {{outfit}} too.
 const hat = applyCardWardrobe(card, { outfitId: "hat" });
@@ -245,7 +251,11 @@ assert.deepEqual(chatWardrobeSpriteLink(pickedChat, "character", "c1", foldered.
   locked: true,
 });
 assert.equal(chatWardrobeSpriteLink(pickedChat, "character", "other", foldered.extensions.wardrobe), null);
-assert.equal(chatWardrobeSpriteLink(JSON.stringify(pickedChat), "persona", "c1", foldered.extensions.wardrobe), null);
+// One card id, either library: a card moved to Personas still wears its pick from before the move (#10015, D5).
+assert.deepEqual(chatWardrobeSpriteLink(JSON.stringify(pickedChat), "persona", "c1", foldered.extensions.wardrobe), {
+  folderId: "folder-esper",
+  locked: true,
+});
 assert.equal(
   normalizeWardrobeItems(foldered.extensions.wardrobe).some((item) => item.id === "coat"),
   true,
@@ -287,17 +297,23 @@ assert.equal(
   60,
 );
 
-// Chat picks: per entity and slot, cleared slots and empty maps leave the metadata.
+// Chat picks: per card and slot, cleared slots and empty maps leave the metadata.
 let metadata: Record<string, unknown> = { other: 1 };
 metadata = setChatWardrobePick(metadata, "character", "t", "outfit", "pj");
 metadata = setChatWardrobePick(metadata, "character", "t", "form", "esper");
-metadata = setChatWardrobePick(metadata, "persona", "t", "outfit", "gym");
+metadata = setChatWardrobePick(metadata, "persona", "u", "outfit", "gym");
 assert.deepEqual(readChatWardrobePick(metadata, "character", "t"), { outfitId: "pj", formId: "esper" });
-assert.deepEqual(readChatWardrobePick(JSON.stringify(metadata), "persona", "t"), { outfitId: "gym" });
+assert.deepEqual(readChatWardrobePick(JSON.stringify(metadata), "persona", "u"), { outfitId: "gym" });
 metadata = setChatWardrobePick(metadata, "character", "t", "form", null);
 assert.deepEqual(readChatWardrobePick(metadata, "character", "t"), { outfitId: "pj" });
-metadata = setChatWardrobePick(metadata, "character", "t", "outfit", null);
+// One id is one card in either library (#10015, D5): moved to Personas, it keeps its pick, and a write moves it there.
+assert.deepEqual(readChatWardrobePick(metadata, "persona", "t"), { outfitId: "pj" });
+metadata = setChatWardrobePick(metadata, "persona", "t", "form", "esper");
+assert.deepEqual((metadata.wardrobe as Record<string, unknown>)["persona:t"], { outfitId: "pj", formId: "esper" });
+assert.equal((metadata.wardrobe as Record<string, unknown>)["character:t"], undefined);
+metadata = setChatWardrobePick(metadata, "persona", "t", "form", null);
 metadata = setChatWardrobePick(metadata, "persona", "t", "outfit", null);
+metadata = setChatWardrobePick(metadata, "persona", "u", "outfit", null);
 assert.deepEqual(metadata, { other: 1 });
 assert.equal(readChatWardrobePick(null, "character", "t"), null);
 

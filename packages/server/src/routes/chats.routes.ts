@@ -4,7 +4,7 @@
 import { readPeekPromptParts, type PeekPromptPart } from "../services/prompt/peek-injected-parts.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
-import { parseLorebookWriterOrder, partialInput } from "@marinara-engine/shared";
+import { activeWardrobeOutfitText, parseLorebookWriterOrder, partialInput } from "@marinara-engine/shared";
 import { chatResourceRequestOptions } from "./chat-request-validation.js";
 import { logger } from "../lib/logger.js";
 import { sleep } from "../utils/sleep.js";
@@ -19,7 +19,7 @@ import {
 } from "../utils/stored-secrets.js";
 import { deletePendingForChat } from "../services/professor-mari/workspace-pending-store.js";
 import { loadAuthorNoteTexts } from "../services/prompt/author-notes.js";
-import { cardPromptText } from "../services/prompt/card-text.js";
+import { cardPromptText, sendsPersonaPublicFace } from "../services/prompt/card-text.js";
 import {
   DECISION_PROMPT_QUESTION_LIMIT_SETTINGS_KEY,
   parseDecisionPromptQuestionLimit,
@@ -39,6 +39,7 @@ import {
   DEFAULT_GAME_SYSTEM_PROMPT,
   estimateChatSummaryTokens,
   getChatSummaryMessageIdsToUnhideAfterDelete,
+  chatSummaryEntriesWithin,
   markAutonomousUnreadSchema,
   reassignMessagePersonaSchema,
   nameToXmlTag,
@@ -62,6 +63,8 @@ import {
   SPEAKER_CLOSE_TAG,
   characterDataSchema,
   formatSpeakerTag,
+  chatPlayerCardId,
+  chatPlayerFields,
   withoutUnreadableOnboarding,
   readCardOnboarding,
   seedCardVariables,
@@ -119,6 +122,7 @@ import type {
   RulesetLiveStates,
   WorldCustomField,
   HomeFeedSnapshot,
+  CharacterTrackerField,
 } from "@marinara-engine/shared";
 import {
   createChatsStorage,
@@ -134,7 +138,7 @@ import { createMessageTrashStorage, MessageTrashPinnedLimitError } from "../serv
 import { createAppSettingsStorage } from "../services/storage/app-settings.storage.js";
 import { createChatPresetsStorage } from "../services/storage/chat-presets.storage.js";
 import { createCharactersStorage } from "../services/storage/characters.storage.js";
-import { resolveChatUserIdentity } from "../services/chat-user-identity.js";
+import { type ChatUserIdentity, personaPromptFields, resolveChatUserIdentity } from "../services/chat-user-identity.js";
 import { withAvatarFileLifecycleLock } from "../services/image/avatar-file-lifecycle.js";
 import { isFeatureEnabled } from "../services/features/feature-settings.js";
 import { createConnectionsStorage } from "../services/storage/connections.storage.js";
@@ -195,7 +199,7 @@ import {
 } from "../services/chat-summary/connection-resolution.js";
 import { generateMissingConversationSummaries } from "../services/conversation/auto-summary.service.js";
 import { clearChatActivity, recordUserReaction } from "../services/conversation/autonomous.service.js";
-import { rebuildMemoryChunks } from "../services/memory-recall.js";
+import { insertMemoryChunks, rebuildMemoryChunks } from "../services/memory-recall.js";
 import { createAdvancedMemoryService } from "../services/advanced-memory.js";
 import { copyAdvancedMemoryRecords, remapAdvancedMemoryMetadata } from "../services/advanced-memory-transfer.js";
 import { forwardPromptPreview } from "./generate/prompt-preview.js";
@@ -247,6 +251,7 @@ import {
   filterGameInternalAgentIds,
   resolveLorebookScopeExclusions,
 } from "../services/lorebook/game-lorebook-scope.js";
+import { collectCapabilityLorebookClaims } from "../services/capability-packages/capability-lorebook-claims.service.js";
 import {
   isMemoryRecallVectorizerAvailable,
   resetMemoryRecallVectorizerCache,
@@ -256,6 +261,18 @@ import { isLocalEmbedderAvailable } from "../services/local-embedder.js";
 import { applyRegexScriptsToPromptMessages } from "../services/regex/regex-application.js";
 import { npcAvatarSlug, sanitizeGameNpcAvatarUrls } from "../services/game/npc-avatar-utils.js";
 import { buildCommittedTrackerContextBlock } from "../services/generation/committed-tracker-context.js";
+import {
+  capabilityPromptLocation,
+  claimedLorebookFallback,
+  injectCapabilityContexts,
+} from "../services/generation/capability-prompt-runtime.js";
+import { loadCharacterTrackerFieldsOff } from "../services/agents/agent-tracker-context.js";
+import {
+  buildOtherPublicFacesBlock,
+  contentIncludesWholeText,
+  placeOtherPublicFacesBlock,
+} from "../services/generation/character-prompt-context.js";
+import { sanitizePromptLeaf } from "../services/prompt/prompt-escaping.js";
 import { normalizeBeholderState } from "../services/agents/beholder-state.js";
 import { parseLorebookWriteApprovalText } from "./generate/agent-write-approval.js";
 import { getLorebookNamingScheme, persistLorebookKeeperUpdates } from "./generate/lorebook-keeper-utils.js";
@@ -368,6 +385,34 @@ async function isValidCharacterIdentity(db: Parameters<typeof createCharactersSt
   }
 }
 
+/**
+ * One player write (#10015, D5). `playerCardId` names the player's card from either library and is filed in the
+ * field for its library; `personaId` / `personaCharacterId` still work on their own. Answers the fields to write
+ * (none when the request leaves the player alone), or the error to send.
+ */
+async function playerCardWrite(
+  db: Parameters<typeof createCharactersStorage>[0],
+  body: unknown,
+  playerCardId: string | null | undefined,
+): Promise<{ fields: { personaId?: string | null; personaCharacterId?: string | null } } | { error: string }> {
+  const sent = (key: string) => !!body && typeof body === "object" && Object.hasOwn(body, key);
+  if (!sent("playerCardId")) return { fields: {} };
+  if (sent("personaId") || sent("personaCharacterId")) {
+    return { error: "Send the player as playerCardId or as personaId / personaCharacterId, not both." };
+  }
+  if (!playerCardId) return { fields: chatPlayerFields(null) };
+  const card = await createCharactersStorage(db).getById(playerCardId);
+  if (!card) return { error: "Selected player card is invalid or unavailable." };
+  return { fields: chatPlayerFields(card) };
+}
+
+/** Only a card from Personas plays a Game (a missing card is no player, so it passes). */
+async function isGamePlayerCard(db: Parameters<typeof createCharactersStorage>[0], playerId: string | null) {
+  if (!playerId) return true;
+  const card = await createCharactersStorage(db).getById(playerId);
+  return !card || card.library === "persona";
+}
+
 function parseChatMetadata(raw: unknown): Record<string, unknown> {
   if (!raw) return {};
   if (typeof raw === "string") {
@@ -467,6 +512,12 @@ function normalizeMemoryRecallImportChunk(value: unknown, importedAt: string): C
     createdAt,
   };
 }
+
+/** A Memory Recall chunk in a chat's native JSONL export: text only, since the importing install makes the vectors. */
+type ChatTranscriptMemoryChunk = Omit<ChatMemoryRecallExportChunk, "embedding" | "embeddingSpaceId"> & {
+  /** Set on a chunk the chat imported from another chat. */
+  sourceChatId?: string;
+};
 
 function getMemoryRecallChunkImportKey(
   chunk: Pick<ChatMemoryRecallExportChunk, "content" | "firstMessageAt" | "lastMessageAt">,
@@ -573,6 +624,7 @@ function formatPeekTrackerContextBlock(args: {
   chatMeta: Record<string, unknown>;
   chatEnableAgents: boolean;
   activeAgentIds: string[];
+  characterFieldsOff: readonly CharacterTrackerField[];
 }): string | null {
   return buildCommittedTrackerContextBlock({
     chatEnableAgents: args.chatEnableAgents,
@@ -581,6 +633,7 @@ function formatPeekTrackerContextBlock(args: {
     beholderState: args.beholderState,
     chatMetadata: args.chatMeta,
     wrapFormat: args.wrapFormat,
+    characterFieldsOff: args.characterFieldsOff,
   });
 }
 
@@ -617,8 +670,10 @@ async function buildPersonaSnapshotForChat(
   const charactersStore = createCharactersStorage(app.db);
   if (!chat) return null;
   const identity = await resolveChatUserIdentity(charactersStore, chat);
-  if (!identity) return null;
+  return identity ? personaSnapshotFromIdentity(identity) : null;
+}
 
+function personaSnapshotFromIdentity(identity: ChatUserIdentity) {
   return {
     personaId: identity.id,
     source: identity.source,
@@ -932,7 +987,13 @@ async function dropRemovedChatCardVariables(app: FastifyInstance, chatId: string
 
 async function seedNewRoleplayChatTrackerDefaults(
   app: FastifyInstance,
-  chat: { id: string; mode?: string | null; personaId?: string | null; metadata?: unknown },
+  chat: {
+    id: string;
+    mode?: string | null;
+    personaId?: string | null;
+    personaCharacterId?: string | null;
+    metadata?: unknown;
+  },
   characterIds: string[],
 ) {
   if (chat.mode !== "roleplay" || characterIds.length === 0) return;
@@ -945,6 +1006,7 @@ async function seedNewRoleplayChatTrackerDefaults(
       mode: chat.mode,
       characterIds,
       personaId: chat.personaId ?? null,
+      personaCharacterId: chat.personaCharacterId ?? null,
       chatPresetId: readChatTrackerPresetId(chat.metadata),
     });
   };
@@ -1523,6 +1585,19 @@ export async function chatsRoutes(app: FastifyInstance) {
   });
 
   // Get single chat
+  // Lorebooks an active capability package injects itself in this chat, so the Lorebooks panel can say why the
+  // Engine's own scan skips them (capability-lorebook-claims.service.ts).
+  app.get<{ Params: { id: string } }>("/:id/lorebook-claims", async (req, reply) => {
+    const chat = await storage.getById(req.params.id);
+    if (!chat || isHomeProfessorMariChat(chat)) return notFound(reply, "Chat not found");
+    const claims = collectCapabilityLorebookClaims({
+      chatId: chat.id,
+      chatMode: chat.mode,
+      chatMeta: parseChatMetadata(chat.metadata),
+    });
+    return { claims: claims.byPackage };
+  });
+
   app.get<{ Params: { id: string } }>("/:id", async (req, reply) => {
     const chat = await storage.getById(req.params.id);
     if (!chat || isHomeProfessorMariChat(chat)) {
@@ -1545,7 +1620,10 @@ export async function chatsRoutes(app: FastifyInstance) {
 
   // Create chat
   app.post("/", chatResourceRequestOptions, async (req, reply) => {
-    const input = createChatSchema.parse(req.body);
+    const { playerCardId, ...parsedInput } = createChatSchema.parse(req.body);
+    const player = await playerCardWrite(app.db, req.body, playerCardId);
+    if ("error" in player) return reply.status(400).send({ error: player.error });
+    const input = { ...parsedInput, ...player.fields };
     if (input.characterIds.includes(PROFESSOR_MARI_ID)) {
       return reply.status(400).send({ error: "Professor Mari is only available from the Home screen." });
     }
@@ -1554,6 +1632,9 @@ export async function chatsRoutes(app: FastifyInstance) {
     }
     if (input.personaCharacterId && !(await isValidCharacterIdentity(app.db, input.personaCharacterId))) {
       return reply.status(400).send({ error: "Selected character identity is invalid or unavailable." });
+    }
+    if (input.mode === "game" && !(await isGamePlayerCard(app.db, chatPlayerCardId(input)))) {
+      return reply.status(400).send({ error: "Only a card from Personas can be the Game player." });
     }
     const body = req.body as Record<string, unknown>;
     let chat = await storage.create(
@@ -1588,11 +1669,14 @@ export async function chatsRoutes(app: FastifyInstance) {
 
   // Update chat
   app.patch<{ Params: { id: string } }>("/:id", chatResourceRequestOptions, async (req, reply) => {
-    const data = partialInput(createChatSchema).parse(req.body);
+    const { playerCardId, ...parsedData } = partialInput(createChatSchema).parse(req.body);
     const existing = await storage.getById(req.params.id);
     if (!existing || isHomeProfessorMariChat(existing)) {
       return notFound(reply, "Chat not found");
     }
+    const player = await playerCardWrite(app.db, req.body, playerCardId);
+    if ("error" in player) return reply.status(400).send({ error: player.error });
+    const data = { ...parsedData, ...player.fields };
     if (data.characterIds?.includes(PROFESSOR_MARI_ID) && !hasProfessorMariCharacter(existing)) {
       return reply.status(400).send({ error: "Professor Mari is only available from the Home screen." });
     }
@@ -1610,6 +1694,18 @@ export async function chatsRoutes(app: FastifyInstance) {
         return reply.status(409).send({ error: "Add or remove room characters from Players." });
       }
     }
+    // A Game reads its player from `personaId`. A chat turning into one whose played character has moved to
+    // Personas since is refiled there, so that card can play it (#10015, D5).
+    if (
+      data.mode === "game" &&
+      existing.mode !== "game" &&
+      data.personaId === undefined &&
+      data.personaCharacterId === undefined &&
+      existing.personaCharacterId
+    ) {
+      const card = await createCharactersStorage(app.db).getById(existing.personaCharacterId);
+      if (card?.library === "persona") Object.assign(data, chatPlayerFields(card));
+    }
     const nextPersonaCharacterId =
       data.personaCharacterId === undefined ? existing.personaCharacterId : data.personaCharacterId;
     if ((data.mode ?? existing.mode) === "game" && nextPersonaCharacterId) {
@@ -1619,6 +1715,19 @@ export async function chatsRoutes(app: FastifyInstance) {
       if (!(await isValidCharacterIdentity(app.db, data.personaCharacterId))) {
         return reply.status(400).send({ error: "Selected character identity is invalid or unavailable." });
       }
+    }
+    // A new player pick, or a chat turning into a Game, must name a card from Personas. A Game whose player was
+    // moved to Characters since keeps playing until either changes.
+    const touchesPlayer = data.personaId !== undefined || data.personaCharacterId !== undefined;
+    const nextPlayer = touchesPlayer
+      ? chatPlayerCardId({ personaId: data.personaId, personaCharacterId: data.personaCharacterId })
+      : chatPlayerCardId(existing);
+    if (
+      (data.mode ?? existing.mode) === "game" &&
+      (touchesPlayer || (data.mode !== undefined && data.mode !== existing.mode)) &&
+      !(await isGamePlayerCard(app.db, nextPlayer))
+    ) {
+      return reply.status(400).send({ error: "Only a card from Personas can be the Game player." });
     }
     let roleplayTrackerCharacterIdsToSeed: string[] = [];
     // Characters added to an existing chat need the same card-variable defaults
@@ -2929,24 +3038,29 @@ export async function chatsRoutes(app: FastifyInstance) {
     );
   });
 
-  // Export memory-recall chunks for this chat so they can be imported into another chat.
-  app.get<{ Params: { id: string } }>("/:id/memories/export", async (req, reply) => {
-    const chat = await storage.getById(req.params.id);
-    if (!chat) return notFound(reply, "Chat not found");
-
-    const chunks = await app.db
+  /** A chat's Memory Recall chunks in story order, for its Memory Recall export and its native chat file. */
+  const listMemoryRecallChunks = (chatId: string) =>
+    app.db
       .select({
         content: memoryChunks.content,
         embedding: memoryChunks.embedding,
         embeddingSpaceId: memoryChunks.embeddingSpaceId,
         messageCount: memoryChunks.messageCount,
+        sourceChatId: memoryChunks.sourceChatId,
         firstMessageAt: memoryChunks.firstMessageAt,
         lastMessageAt: memoryChunks.lastMessageAt,
         createdAt: memoryChunks.createdAt,
       })
       .from(memoryChunks)
-      .where(eq(memoryChunks.chatId, req.params.id))
+      .where(eq(memoryChunks.chatId, chatId))
       .orderBy(memoryChunks.firstMessageAt);
+
+  // Export memory-recall chunks for this chat so they can be imported into another chat.
+  app.get<{ Params: { id: string } }>("/:id/memories/export", async (req, reply) => {
+    const chat = await storage.getById(req.params.id);
+    if (!chat) return notFound(reply, "Chat not found");
+
+    const chunks = await listMemoryRecallChunks(req.params.id);
 
     const payload: ChatMemoryRecallExportPayload = {
       sourceChat: {
@@ -3044,9 +3158,7 @@ export async function chatsRoutes(app: FastifyInstance) {
         existingKeys.add(key);
       }
 
-      for (let i = 0; i < rowsToInsert.length; i += MEMORY_RECALL_IMPORT_BATCH_SIZE) {
-        await app.db.insert(memoryChunks).values(rowsToInsert.slice(i, i + MEMORY_RECALL_IMPORT_BATCH_SIZE));
-      }
+      await insertMemoryChunks(app.db, rowsToInsert);
 
       if (replace && existingChunkIds.length > 0) {
         for (let i = 0; i < existingChunkIds.length; i += MEMORY_RECALL_IMPORT_BATCH_SIZE) {
@@ -3181,11 +3293,15 @@ export async function chatsRoutes(app: FastifyInstance) {
   }>("/:chatId/messages/:messageId", async (req, reply) => {
     const message = await storage.getMessage(req.params.messageId);
     if (!message || message.chatId !== req.params.chatId) return notFound(reply, "Message not found");
-    const trashed =
-      req.query.trash === "false" || !(await chatUsesMessageTrash(req.params.chatId))
-        ? []
-        : await messageTrashStore.trashMessages(req.params.chatId, [req.params.messageId]);
-    if (trashed.length === 0) await storage.removeMessage(req.params.messageId);
+    // Advanced Memory is pruned with the messages, whether they go to the trash or not (#10270).
+    const trashed = await createAdvancedMemoryService(app.db).deleteMessages(req.params.chatId, async () => {
+      const trashed =
+        req.query.trash === "false" || !(await chatUsesMessageTrash(req.params.chatId))
+          ? []
+          : await messageTrashStore.trashMessages(req.params.chatId, [req.params.messageId]);
+      if (trashed.length === 0) await storage.removeMessage(req.params.messageId);
+      return trashed;
+    });
     return reply.send({ trashed: trashed.length > 0, trashedCount: trashed.length });
   });
 
@@ -3196,10 +3312,13 @@ export async function chatsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "messageIds array is required" });
     }
     const ids = messageIds.filter((id): id is string => typeof id === "string");
-    const trashed = (await chatUsesMessageTrash(req.params.chatId))
-      ? await messageTrashStore.trashMessages(req.params.chatId, ids)
-      : [];
-    if (trashed.length === 0) await storage.removeMessages(ids, req.params.chatId);
+    const trashed = await createAdvancedMemoryService(app.db).deleteMessages(req.params.chatId, async () => {
+      const trashed = (await chatUsesMessageTrash(req.params.chatId))
+        ? await messageTrashStore.trashMessages(req.params.chatId, ids)
+        : [];
+      if (trashed.length === 0) await storage.removeMessages(ids, req.params.chatId);
+      return trashed;
+    });
     return reply.send({ trashed: trashed.length > 0, trashedCount: trashed.length });
   });
 
@@ -3530,17 +3649,13 @@ export async function chatsRoutes(app: FastifyInstance) {
     }
 
     const { scope, sourcePersonaId, sourcePersonaSource } = parsed.data;
-    if (!chat.personaId && !chat.personaCharacterId) {
+    // The chat's player card, from either library (#10015, D5): a persona moved to Characters still counts.
+    const playerId = chatPlayerCardId(chat);
+    if (!playerId) {
       return reply.status(400).send({ error: "Select a persona before updating historical messages." });
     }
-    if (chat.personaId) {
-      const personas = await createCharactersStorage(app.db).listPersonas();
-      if (!personas.some((persona) => persona.id === chat.personaId)) {
-        return reply.status(400).send({ error: "Selected persona is invalid or unavailable." });
-      }
-    }
-    if (chat.personaCharacterId && !(await isValidCharacterIdentity(app.db, chat.personaCharacterId))) {
-      return reply.status(400).send({ error: "Selected character identity is invalid or unavailable." });
+    if (!(await createCharactersStorage(app.db).getById(playerId))) {
+      return reply.status(400).send({ error: "Selected persona is invalid or unavailable." });
     }
     return withAvatarFileLifecycleLock(async () => {
       const targetSnapshot = await buildPersonaSnapshotForChat(app, chat);
@@ -4230,14 +4345,7 @@ export async function chatsRoutes(app: FastifyInstance) {
             personaName = identity.name;
             personaDescription = cardPromptText(identity.description);
 
-            personaFields = {
-              example: cardPromptText(identity.mesExample),
-              personality: cardPromptText(identity.personality),
-              scenario: cardPromptText(identity.scenario),
-              backstory: cardPromptText(identity.backstory),
-              appearance: cardPromptText(identity.appearance),
-              publicFace: cardPromptText(identity.publicFace),
-            };
+            personaFields = personaPromptFields(identity);
           }
 
           const personaStats = (() => {
@@ -4280,12 +4388,20 @@ export async function chatsRoutes(app: FastifyInstance) {
                     : DEFAULT_GENERATION_PARAMS.reasoningEffort,
               })
             : undefined;
+          // Peek drops trailing replies, so providers preview a regenerate of the first one dropped.
+          const firstDroppedReplyId: unknown = filteredMessages[mappedMessages.length]?.id;
+          const peekRegenerateMessageId = typeof firstDroppedReplyId === "string" ? firstDroppedReplyId : null;
+          // A regenerate reads the reply it replaces as having no swipe and the location before it, as generation does.
+          const peekLoreSwipeOverride = peekRegenerateMessageId
+            ? new Map<string, number>([[peekRegenerateMessageId, -1]])
+            : undefined;
           const promptMacroContext = await buildChatMacroContext({
             db: app.db,
             chat,
             chatMeta,
             presetVariables,
             worldState: await readGameSnapshot(),
+            swipeOverride: peekLoreSwipeOverride,
             model: connection?.model,
             reasoning: promptReasoning,
             // Chat variables win over built-in macros of the same name, as in generation.
@@ -4321,7 +4437,14 @@ export async function chatsRoutes(app: FastifyInstance) {
           promptMacroContext.lastInput = [...mappedMessages]
             .reverse()
             .find((message) => message.role === "user")?.content;
-          const lorebookScopeExclusions = resolveLorebookScopeExclusions(chatMode, chatMeta);
+          const peekLocationProjection = peekRegenerateMessageId
+            ? await resolveOwnerSpatialProjection(req.params.id, { beforeMessageId: peekRegenerateMessageId }, chatMeta)
+            : ownerSpatialProjection;
+          const lorebookScopeExclusions = resolveLorebookScopeExclusions(chatMode, chatMeta, {
+            chatId: req.params.id,
+            regenerateMessageId: peekRegenerateMessageId,
+            currentLocation: capabilityPromptLocation(peekLocationProjection, chatMode),
+          });
           const activeLorebookIds = Array.isArray(chatMeta.activeLorebookIds)
             ? (chatMeta.activeLorebookIds as string[])
             : [];
@@ -4436,9 +4559,36 @@ export async function chatsRoutes(app: FastifyInstance) {
           const generationTriggers = Array.from(new Set([chatMode, "chat"]));
           const lorebookTokenBudget = resolveLorebookTokenBudget(chatMeta);
           const forcedLorebookEntryIds =
-            ownerSpatialProjection && ownerSpatialProjection.ownerMode === chatMode
-              ? ownerSpatialProjection.lorebookEntryIds
+            peekLocationProjection && peekLocationProjection.ownerMode === chatMode
+              ? peekLocationProjection.lorebookEntryIds
               : [];
+          // Package context (prompt-context packages such as the Lorebook Manager), placed the way a turn places it.
+          // Without it a chat whose books a package claims shows no lore here, since the scans above skip them.
+          // Read-only: the request says `preview`, so packages record nothing.
+          const withPackageContext = async (
+            messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+            /** The lorebook scan this preview ran (null: none), re-run for a package that fails. */
+            scan: Parameters<typeof claimedLorebookFallback>[0],
+            wrapFormat?: "xml" | "markdown" | "none",
+          ) => {
+            await injectCapabilityContexts(
+              messages,
+              {
+                chatId: req.params.id,
+                chatMeta,
+                mode: chatMode,
+                targetCharacterIds: assistantCharacterIds,
+                personaId,
+                wrapFormat,
+                regenerateMessageId: peekRegenerateMessageId,
+                currentLocation: capabilityPromptLocation(peekLocationProjection, chatMode),
+                preview: true,
+              },
+              app.db,
+              new Map(),
+              { claimedLorebooks: claimedLorebookFallback(scan, lorebookScopeExclusions) },
+            );
+          };
           if (chatMode === "conversation") {
             const customPrompt =
               typeof chatMeta.customSystemPrompt === "string" && chatMeta.customSystemPrompt.trim()
@@ -4465,6 +4615,7 @@ export async function chatsRoutes(app: FastifyInstance) {
               },
               ...mappedMessages,
             ];
+            await withPackageContext(messages, null, wrapFormat);
             return {
               messages: toPeekPromptMessages(messages),
               chatMode,
@@ -4509,6 +4660,9 @@ export async function chatsRoutes(app: FastifyInstance) {
                 forcedEntryIds: forcedLorebookEntryIds,
                 excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
                 excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+                capabilityProvider: lorebookScopeExclusions.capabilityProvider,
+                wrapFormat: normalizePromptWrapFormat((preset as Record<string, unknown> | null)?.wrapFormat),
+                swipeOverride: peekLoreSwipeOverride,
                 tokenBudget: lorebookTokenBudget,
                 entryStateOverrides,
                 entryTimingStates,
@@ -4527,6 +4681,11 @@ export async function chatsRoutes(app: FastifyInstance) {
             if (lorebookResult.depthEntries.length > 0) {
               messages = injectAtDepth(messages, lorebookResult.depthEntries);
             }
+            await withPackageContext(
+              messages,
+              lorebookResult,
+              normalizePromptWrapFormat((preset as Record<string, unknown> | null)?.wrapFormat),
+            );
             return {
               messages: toPeekPromptMessages(injectOwnerSpatialPrompt(messages, ownerSpatialProjection)),
               chatMode,
@@ -4547,6 +4706,9 @@ export async function chatsRoutes(app: FastifyInstance) {
               forcedEntryIds: forcedLorebookEntryIds,
               excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
               excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+              capabilityProvider: lorebookScopeExclusions.capabilityProvider,
+              wrapFormat: normalizePromptWrapFormat((preset as Record<string, unknown> | null)?.wrapFormat),
+              swipeOverride: peekLoreSwipeOverride,
               tokenBudget: lorebookTokenBudget,
               entryStateOverrides,
               entryTimingStates,
@@ -4572,6 +4734,7 @@ export async function chatsRoutes(app: FastifyInstance) {
             if (lorebookResult.depthEntries.length > 0) {
               messages = injectAtDepth(messages, lorebookResult.depthEntries);
             }
+            await withPackageContext(messages, lorebookResult);
             return {
               messages: toPeekPromptMessages(injectOwnerSpatialPrompt(messages, ownerSpatialProjection)),
               chatMode,
@@ -4589,6 +4752,14 @@ export async function chatsRoutes(app: FastifyInstance) {
             : [];
           const activePromptAgentIds = filterGameInternalAgentIds(chatMode, promptActiveAgentIds);
           const activeChatSummary = resolveRoleplayChatSummary(chatMode, chatMeta);
+          // #9425: an Individual Roleplay group chat sends each responder the others' Public Faces. This preview
+          // holds every card, so it shows every active character's face where the next reply would get them. It
+          // counts active characters: a lone active one has nobody else to see, so no reply gets the block.
+          const sendOtherPublicFaces =
+            chatMode === "roleplay" &&
+            assistantCharacterIds.length > 1 &&
+            normalizeGroupChatMode(chatMeta.groupChatMode) === "individual" &&
+            chatMeta.groupPublicFacesEnabled === true;
 
           const assembled = await assemblePrompt({
             db: app.db,
@@ -4612,6 +4783,9 @@ export async function chatsRoutes(app: FastifyInstance) {
             personaName,
             personaDescription,
             personaFields,
+            sendPersonaPublicFace: sendsPersonaPublicFace(chatMode, chatMeta, { impersonate: false }),
+            sendOtherPublicFaces,
+            otherPublicFacesDefaultSlot: true,
             personaStats,
             chatMessages: mappedMessages,
             chatSummary: activeChatSummary,
@@ -4633,6 +4807,8 @@ export async function chatsRoutes(app: FastifyInstance) {
             forcedLorebookEntryIds,
             excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
             excludedLorebookSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
+            capabilityLorebookContext: lorebookScopeExclusions.capabilityProvider,
+            swipeOverride: peekLoreSwipeOverride,
             entryStateOverrides:
               (chatMeta.entryStateOverrides ?? chatMeta.lorebookEntryStateOverrides) &&
               typeof (chatMeta.entryStateOverrides ?? chatMeta.lorebookEntryStateOverrides) === "object"
@@ -4722,6 +4898,7 @@ export async function chatsRoutes(app: FastifyInstance) {
                   publicFace: cardPromptText(charData.extensions?.publicFace),
                   example: cardPromptText(charData.mes_example),
                   systemPrompt: cardPromptText(charData.system_prompt),
+                  outfit: activeWardrobeOutfitText(charData),
                 },
               };
               const resolveCharacterMacros = (value: string) => resolveMacros(value, characterMacroContext);
@@ -4805,54 +4982,71 @@ export async function chatsRoutes(app: FastifyInstance) {
               // covered persona is not injected twice. [PR #5583]
               const alreadyInPrompt = (text: string) =>
                 !!text.trim() && allContent.includes(text.split("\n")[0]!.trim().slice(0, 80));
-              if (personaDescription && !alreadyInPrompt(personaDescription))
-                fieldParts.push(wrapContent(resolvePromptMacros(personaDescription), "description", wrapFormat, 2));
-              if (personaFields.personality && !alreadyInPrompt(personaFields.personality))
-                fieldParts.push(
-                  wrapContent(resolvePromptMacros(personaFields.personality), "personality", wrapFormat, 2),
-                );
-              if (personaFields.backstory && !alreadyInPrompt(personaFields.backstory))
-                fieldParts.push(wrapContent(resolvePromptMacros(personaFields.backstory), "backstory", wrapFormat, 2));
-              if (personaFields.appearance && !alreadyInPrompt(personaFields.appearance))
-                fieldParts.push(
-                  wrapContent(resolvePromptMacros(personaFields.appearance), "appearance", wrapFormat, 2),
-                );
-              // Use actual resolved leaves, not raw preset references: disabled or
-              // unselected branches must still receive the fallback.
-              // ponytail: whitespace/case matching covers wrappers and case macros;
-              // other content transforms would need emitted-field provenance.
-              const normalizedContent = allContent
-                .split("\n")
-                .map((line) => line.trim())
-                .join("\n")
-                .normalize("NFC")
-                .toLowerCase()
-                .toUpperCase()
-                .normalize("NFC");
-              const exampleAlreadyInPrompt = (example: string) => {
-                const normalizedExample = example
+              const personaPublicFace = sendsPersonaPublicFace(chatMode, chatMeta, { impersonate: false })
+                ? resolveMacros(personaFields.publicFace ?? "", {
+                    ...promptMacroContext,
+                    variables: assembled.macroVariables,
+                    agentData: assembled.macroAgentData,
+                  }).trim()
+                : "";
+              if (personaPublicFace) {
+                // The Persona marker sends the escaped face; a preset section using {{personaPublicFace}} sends it as written.
+                const alreadySent =
+                  contentIncludesWholeText(allContent, sanitizePromptLeaf(personaPublicFace, wrapFormat)) ||
+                  contentIncludesWholeText(allContent, personaPublicFace);
+                if (!alreadySent) fieldParts.push(wrapContent(personaPublicFace, "public_face", wrapFormat, 2));
+              } else {
+                if (personaDescription && !alreadyInPrompt(personaDescription))
+                  fieldParts.push(wrapContent(resolvePromptMacros(personaDescription), "description", wrapFormat, 2));
+                if (personaFields.personality && !alreadyInPrompt(personaFields.personality))
+                  fieldParts.push(
+                    wrapContent(resolvePromptMacros(personaFields.personality), "personality", wrapFormat, 2),
+                  );
+                if (personaFields.backstory && !alreadyInPrompt(personaFields.backstory))
+                  fieldParts.push(
+                    wrapContent(resolvePromptMacros(personaFields.backstory), "backstory", wrapFormat, 2),
+                  );
+                if (personaFields.appearance && !alreadyInPrompt(personaFields.appearance))
+                  fieldParts.push(
+                    wrapContent(resolvePromptMacros(personaFields.appearance), "appearance", wrapFormat, 2),
+                  );
+                // Use actual resolved leaves, not raw preset references: disabled or
+                // unselected branches must still receive the fallback.
+                // ponytail: whitespace/case matching covers wrappers and case macros;
+                // other content transforms would need emitted-field provenance.
+                const normalizedContent = allContent
                   .split("\n")
                   .map((line) => line.trim())
                   .join("\n")
-                  .trim()
                   .normalize("NFC")
                   .toLowerCase()
                   .toUpperCase()
                   .normalize("NFC");
-                return !!normalizedExample && normalizedContent.includes(normalizedExample);
-              };
-              const hasEmittedPersonaExample = assembled.resolvedPersonaExamples.some(exampleAlreadyInPrompt);
-              if (!hasEmittedPersonaExample) {
-                const resolvedPersonaExample = resolveMacros(personaFields.example ?? "", {
-                  ...promptMacroContext,
-                  variables: assembled.macroVariables,
-                  agentData: assembled.macroAgentData,
-                });
-                if (resolvedPersonaExample && !exampleAlreadyInPrompt(resolvedPersonaExample))
-                  fieldParts.push(wrapContent(resolvedPersonaExample, "example_dialogue", wrapFormat, 2));
+                const exampleAlreadyInPrompt = (example: string) => {
+                  const normalizedExample = example
+                    .split("\n")
+                    .map((line) => line.trim())
+                    .join("\n")
+                    .trim()
+                    .normalize("NFC")
+                    .toLowerCase()
+                    .toUpperCase()
+                    .normalize("NFC");
+                  return !!normalizedExample && normalizedContent.includes(normalizedExample);
+                };
+                const hasEmittedPersonaExample = assembled.resolvedPersonaExamples.some(exampleAlreadyInPrompt);
+                if (!hasEmittedPersonaExample) {
+                  const resolvedPersonaExample = resolveMacros(personaFields.example ?? "", {
+                    ...promptMacroContext,
+                    variables: assembled.macroVariables,
+                    agentData: assembled.macroAgentData,
+                  });
+                  if (resolvedPersonaExample && !exampleAlreadyInPrompt(resolvedPersonaExample))
+                    fieldParts.push(wrapContent(resolvedPersonaExample, "example_dialogue", wrapFormat, 2));
+                }
+                if (personaFields.scenario && !alreadyInPrompt(personaFields.scenario))
+                  fieldParts.push(wrapContent(resolvePromptMacros(personaFields.scenario), "scenario", wrapFormat, 2));
               }
-              if (personaFields.scenario && !alreadyInPrompt(personaFields.scenario))
-                fieldParts.push(wrapContent(resolvePromptMacros(personaFields.scenario), "scenario", wrapFormat, 2));
               // Include enabled RPG attributes
               if (personaStats?.rpgStats?.enabled) {
                 fieldParts.push(
@@ -4873,6 +5067,31 @@ export async function chatsRoutes(app: FastifyInstance) {
             }
           }
 
+          // #10253: where the preset's Others' Public Faces marker puts them, or after the first system message.
+          // No responder is picked, so no face is left out; each real turn leaves out the responder's own.
+          let othersPublicFacesNote: string | undefined;
+          if (sendOtherPublicFaces) {
+            const { profilesById } = await resolveCharacterMacroData(app.db, allCharacterIds, chat.id);
+            const block = buildOtherPublicFacesBlock({
+              profilesById,
+              activeCharacterIds: assistantCharacterIds,
+              targetCharacterId: "",
+              // Resolve faces with the preset's values, as a real reply does.
+              promptMacroContext: {
+                ...promptMacroContext,
+                ...assembled.referenceMacros,
+                variables: assembled.macroVariables,
+                agentData: { ...promptMacroContext.agentData, ...assembled.macroAgentData },
+              },
+              wrapFormat,
+            });
+            placeOtherPublicFacesBlock(assembled.messages, block);
+            if (block) {
+              othersPublicFacesNote =
+                "Others' Public Faces shows every active character's Public Face here; each character's own turn leaves out its own.";
+            }
+          }
+
           // ── Tracker context fallback: mirror the read-only snapshot injection from /api/generate ──
           const activeAgentIds = Array.isArray(chatMeta.activeAgentIds) ? (chatMeta.activeAgentIds as string[]) : [];
           const chatEnableAgents = shouldEnableAgentsForGeneration({
@@ -4881,11 +5100,12 @@ export async function chatsRoutes(app: FastifyInstance) {
             impersonateBlockAgents: false,
           });
           if (chatEnableAgents && activeAgentIds.length > 0) {
-            const [gameSnapshot, beholderRun] = await Promise.all([
+            const [gameSnapshot, beholderRun, characterFieldsOff] = await Promise.all([
               readGameSnapshot(),
               activeAgentIds.includes("beholder")
                 ? createAgentsStorage(app.db).getLastSuccessfulRunByType("beholder", req.params.id)
                 : Promise.resolve(null),
+              loadCharacterTrackerFieldsOff(createAgentsStorage(app.db)),
             ]);
             const snap = projectGameSnapshotLocation(gameSnapshot, ownerSpatialProjection);
             const contextBlock = formatPeekTrackerContextBlock({
@@ -4895,6 +5115,7 @@ export async function chatsRoutes(app: FastifyInstance) {
               chatMeta,
               chatEnableAgents,
               activeAgentIds,
+              characterFieldsOff,
             });
 
             if (contextBlock) {
@@ -4906,6 +5127,7 @@ export async function chatsRoutes(app: FastifyInstance) {
             }
           }
 
+          await withPackageContext(assembled.messages, assembled.lorebookScanResult, wrapFormat);
           return {
             messages: toPeekPromptMessages(injectOwnerSpatialPrompt(assembled.messages, ownerSpatialProjection)),
             chatMode,
@@ -4914,7 +5136,7 @@ export async function chatsRoutes(app: FastifyInstance) {
             exact: false,
             generationInfo: null,
             ...decisionReport(),
-            agentNote: livePreviewNote,
+            agentNote: [livePreviewNote, othersPublicFacesNote].filter(Boolean).join(" ") || undefined,
           };
         }
       } catch (e) {
@@ -5402,7 +5624,9 @@ export async function chatsRoutes(app: FastifyInstance) {
       metadata,
       collectExportJournalNpcNames(metadata, charNameMap),
     );
-    const persona = await buildPersonaSnapshotForChat(app, chat);
+    // One read of the player for the snapshot and the prompt fields, so {{personaOutfit}} reads like generation's.
+    const exportIdentity = await resolveChatUserIdentity(createCharactersStorage(app.db), chat);
+    const persona = exportIdentity ? personaSnapshotFromIdentity(exportIdentity) : null;
     // A game's world travels as its snapshot (worldgen W11), so the imported game plays in the same world.
     const worldSnapshotText = chat.mode === "game" ? await createGameWorldSnapshotsStorage(app.db).raw(chat.id) : null;
     // A stored snapshot that does not read is left out, so the rest of the chat still exports.
@@ -5434,12 +5658,7 @@ export async function chatsRoutes(app: FastifyInstance) {
       characterIds: exportCharacterIds,
       personaName: persona?.name ?? "User",
       personaDescription: cardPromptText(persona?.description),
-      personaFields: {
-        personality: cardPromptText(persona?.personality),
-        scenario: cardPromptText(persona?.scenario),
-        backstory: cardPromptText(persona?.backstory),
-        appearance: cardPromptText(persona?.appearance),
-      },
+      personaFields: exportIdentity ? personaPromptFields(exportIdentity) : undefined,
       // From the exported messages, so a message with {{input}} in an excerpt never resolves to an
       // unexported one. A whole-chat export passes every message, so its result is unchanged.
       lastInput: [...msgs].reverse().find((msg) => msg.role === "user")?.content,
@@ -5543,6 +5762,20 @@ export async function chatsRoutes(app: FastifyInstance) {
       chat.mode === "roleplay" && !range
         ? await createAdvancedMemoryService(app.db).exportTransferRecords(chat.id, exportedMessages)
         : [];
+    // Memory Recall's chunks go as text, and the importing install makes their vectors. An excerpt leaves them out.
+    const memoryRecallChunks = range
+      ? []
+      : (await listMemoryRecallChunks(chat.id)).map(
+          ({ content, messageCount, sourceChatId, firstMessageAt, lastMessageAt, createdAt }) =>
+            ({
+              content,
+              messageCount,
+              firstMessageAt,
+              lastMessageAt,
+              createdAt,
+              ...(sourceChatId ? { sourceChatId } : {}),
+            }) satisfies ChatTranscriptMemoryChunk,
+        );
     const lines: string[] = [
       JSON.stringify({
         user_name: persona?.name ?? "User",
@@ -5558,7 +5791,12 @@ export async function chatsRoutes(app: FastifyInstance) {
                 ...jsonlMetadata,
                 mode: chat.mode,
                 spatialContextHistory,
+                // The cast by id and name, so an import, here or on another install, links the same characters.
+                ...(chat.mode === "roleplay"
+                  ? { characters: charIds.map((id) => ({ id, name: charNameMap.get(id) ?? "" })) }
+                  : {}),
                 ...(advancedMemoryTransfer.length ? { advancedMemoryTransfer } : {}),
+                ...(memoryRecallChunks.length ? { memoryRecallChunks } : {}),
                 ...(worldSnapshot !== undefined ? { gameWorldSnapshot: worldSnapshot } : {}),
               },
             },
@@ -5919,12 +6157,11 @@ export async function chatsRoutes(app: FastifyInstance) {
       }
       settingsToKeep.gameWidgetState = restoreBranchHudLists(sourceMeta, sourceMessagesToCopy);
     }
-    const inheritedSourceEntries = sourceSummaryEntries.filter((entry) => {
-      if (!entry.messageIds?.length || !entry.messageIds.every((id) => copiedSourceMessageIds.has(id))) return false;
-      if (entry.rangeEndIndex && entry.rangeEndIndex > sourceMessagesToCopy.length) return false;
-      if (entry.hiddenMessageIds && !entry.hiddenMessageIds.every((id) => entry.messageIds!.includes(id))) return false;
-      return entry.hiddenMessageIds?.every((id) => copiedSourceMessageIds.has(id)) ?? true;
-    });
+    const inheritedSourceEntries = chatSummaryEntriesWithin(
+      sourceSummaryEntries,
+      copiedSourceMessageIds,
+      sourceMessagesToCopy.length,
+    );
     const inheritedHiddenIds = new Set(
       inheritedSourceEntries.flatMap((entry) => entry.hiddenMessageIds ?? entry.messageIds ?? []),
     );
@@ -6117,6 +6354,12 @@ export async function chatsRoutes(app: FastifyInstance) {
         ? { lastAutomaticSummaryMessageId: inheritedLastAutomaticSummaryMessageId }
         : {}),
     });
+    try {
+      await createCharactersStorage(app.db).copyCardFieldAlternativePicks(sourceChat.id, newChat.id);
+    } catch (err) {
+      // The branch itself is whole; only its alternative picks fall back to the original fields.
+      logger.error(err, "Failed to copy Card Field Alternative picks while branching chat");
+    }
     // Fix updatedAt: createMessage sets the chat's updatedAt to each message's
     // (preserved) timestamp, so after the loop the branched chat's updatedAt is
     // the last source message's original time. Reset it to now so the branch

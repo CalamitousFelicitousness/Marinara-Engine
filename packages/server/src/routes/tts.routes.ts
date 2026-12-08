@@ -62,6 +62,7 @@ import {
   nanoGptV1BaseUrl,
   normalizeNanoGptTtsModelId,
   openAiHeaders,
+  openAiVoiceUrl,
   optionalBearerHeaders,
   pocketTtsV1BaseUrl,
 } from "../services/tts/tts-endpoints.js";
@@ -91,6 +92,8 @@ export { buildElevenLabsTextInput, buildOfficialPocketTtsForm };
 // Resolution moved to services/tts/audio-config-resolution.ts; the sentinel stays
 // exported from here because it was part of this module's surface.
 export { LEGACY_TTS_CONFIG_SENTINEL };
+// Upstream exports it from this module (#10193).
+export { openAiVoiceUrl };
 import { detectTTSAudioMimeType, resolveTTSAudioResponseContentType } from "../services/audio/audio-content-type.js";
 export {
   isAllowedTTSAudioContentType,
@@ -1108,7 +1111,7 @@ export async function fetchProviderVoices(cfg: TTSConfig): Promise<TTSVoicesResp
     return voices.length > 0 ? responseFromVoiceOptions(cfg.source, voices, true) : fallbackVoices(cfg.source);
   }
 
-  const res = await safeFetch(`${base}/audio/voices`, {
+  const res = await safeFetch(openAiVoiceUrl(base, "/audio/voices"), {
     headers: openAiHeaders(cfg.apiKey),
     signal: AbortSignal.timeout(10_000),
     policy: ttsUrlPolicy(),

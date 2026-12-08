@@ -68,6 +68,7 @@ import {
   executeAgentBatch,
   normalizeAgentContextSize,
   normalizeAuthorNotesDepth,
+  resolveAgentResultType,
 } from "../../services/agents/agent-executor.js";
 import { mergeRetriedAgentTraces } from "../../services/agents/agent-progress.js";
 import { DECISION_SETTINGS_KEYS, resolveDecisionBackend } from "../../services/decision/decision-default.js";
@@ -112,7 +113,7 @@ import { collectAuthorNoteEntries, toAuthorNotesContextText } from "../../servic
 import { loadPriorBeholderState } from "../../services/agents/beholder-state.js";
 import { getCustomAgentImportPolicy } from "../../services/agents/custom-agent-import-policy.service.js";
 import { createCharactersStorage } from "../../services/storage/characters.storage.js";
-import { resolveChatUserIdentity } from "../../services/chat-user-identity.js";
+import { personaPromptFields, resolveChatUserIdentity } from "../../services/chat-user-identity.js";
 import { createChatsStorage } from "../../services/storage/chats.storage.js";
 import { createConnectionsStorage } from "../../services/storage/connections.storage.js";
 import {
@@ -153,6 +154,10 @@ import {
 } from "../../services/image/image-generation-defaults.js";
 import { injectMemoryRecallContext } from "../../services/generation/memory-recall-context.js";
 import { buildCommittedTrackerSections } from "../../services/generation/committed-tracker-context.js";
+import {
+  loadCharacterTrackerFieldsOff,
+  omitCharacterTrackerFieldsFromAgentContext,
+} from "../../services/agents/agent-tracker-context.js";
 import { buildDirectorSecretPlotAgent } from "../../services/generation/director-secret-plot-runtime.js";
 import {
   appendTrackerLorebookBatchContextKey,
@@ -170,10 +175,16 @@ import {
 } from "../../services/image/image-generation-settings.js";
 import { compileImagePrompt } from "../../services/image/image-prompt-compiler.js";
 import {
-  mergeSpatialLocationReferenceImages,
   resolveSpatialLocationReferenceImage,
   SPATIAL_LOCATION_REFERENCE_PROMPT_LINE,
 } from "../../services/image/spatial-location-reference.js";
+import {
+  assembleReferencePictures,
+  referenceRoleOf,
+  lorebookPictures,
+  recordedReferenceIds,
+  referencePictureRoom,
+} from "../../services/image/reference-budget.js";
 import { persistGeneratedImageToEntityGalleries } from "../../services/image/generated-image-entity-gallery.js";
 import { resolveImageConnectionFallback } from "../../services/generation/media-connection-fallback.js";
 import { readLorebookReferenceImages } from "../../services/generation/lorebook-image-prompt.js";
@@ -245,7 +256,10 @@ import {
 } from "../../services/generation/location-background-pins.js";
 import type { GameStateForScanning } from "../../services/lorebook/keyword-scanner.js";
 import { filterRelevantLorebooks } from "../../services/lorebook/index.js";
-import { storedContentForTextlessScanEntries } from "../../services/lorebook/lorebook-scan-compaction.js";
+import {
+  inlineProviderScanContent,
+  storedContentForTextlessScanEntries,
+} from "../../services/lorebook/lorebook-scan-compaction.js";
 import { createCustomToolsStorage } from "../../services/storage/custom-tools.storage.js";
 import {
   agentCurrentLocationFromProjection,
@@ -416,12 +430,15 @@ type PersonaContext = {
   personaDescription: string;
   personaFields: {
     example?: string;
+    phoneticName?: string;
     personality?: string;
     scenario?: string;
     backstory?: string;
     appearance?: string;
     publicFace?: string;
     outfit?: string;
+    currentWardrobe?: string;
+    wardrobeTriggers?: string;
   };
   /** Image-prompt appearance override (#7053); empty when the user has none. */
   imageAppearanceOverride: string;
@@ -995,15 +1012,7 @@ async function resolvePersonaContext(
   const personaAvatarPath = typeof persona.avatarPath === "string" ? persona.avatarPath : null;
   imageAppearanceOverride = persona.imageAppearanceOverride ?? "";
   imageNegativeTags = persona.imageNegativeTags ?? "";
-  personaFields = {
-    example: cardPromptText(persona.mesExample),
-    personality: cardPromptText(persona.personality),
-    scenario: cardPromptText(persona.scenario),
-    backstory: cardPromptText(persona.backstory),
-    appearance: cardPromptText(persona.appearance),
-    publicFace: cardPromptText(persona.publicFace),
-    outfit: persona.outfit,
-  };
+  personaFields = personaPromptFields(persona);
 
   if (persona.personaStats) {
     try {
@@ -1344,11 +1353,15 @@ async function buildRetryAgentContext(args: {
   const retryVisibleHistorySnapshot = retryVisibleAnchor
     ? await gameStateStore.getByChatAndMessage(chatId, retryVisibleAnchor.messageId, retryVisibleAnchor.swipeIndex)
     : null;
-  const characterTrackerHistory = resolvedAgentTypes.has("character-tracker")
-    ? collectLatestTrackerCharacterHistory(
-        await gameStateStore.getRecent(chatId, 100, retryVisibleHistorySnapshot?.createdAt),
-      )
-    : [];
+  // ponytail: bounded to 100 committed snapshots per retry to avoid full-chat scans; add a per-chat character
+  // history index if returning characters absent >100 turns need older saved fields restored.
+  const characterTrackerHistory =
+    resolvedAgentTypes.has("character-tracker") ||
+    resolvedAgents.some((agent) => resolveAgentResultType(agent) === "character_tracker_update")
+      ? collectLatestTrackerCharacterHistory(
+          await gameStateStore.getRecent(chatId, 100, retryVisibleHistorySnapshot?.createdAt),
+        )
+      : [];
   const retryOwnerSpatialProjection = retryVisibleAnchor
     ? ((await resolveOwnerSpatialProjection(chatId, { exactAnchor: retryVisibleAnchor }, chatMeta)) ??
       (await resolveOwnerSpatialProjection(chatId, { throughMessageId: retryVisibleAnchor.messageId }, chatMeta)))
@@ -1388,6 +1401,9 @@ async function buildRetryAgentContext(args: {
   // Stored scan text was resolved when it was generated; the stored entry text still holds its macros.
   const scanEntryContent = (row: Record<string, unknown>): string | undefined => {
     if (typeof row.content === "string") return row.content;
+    // An inline provider entry has no stored row; its compacted scan keeps one resolved copy on providerEntry.
+    const inline = inlineProviderScanContent(row);
+    if (inline !== undefined) return inline;
     const stored = typeof row.id === "string" ? storedLoreContentById.get(row.id) : undefined;
     if (stored === undefined) return undefined;
     return resolveHistoryMessageMacros([{ content: stored, characterId: null }])[0]?.content ?? stored;
@@ -1709,6 +1725,9 @@ async function buildRetryAgentContext(args: {
   const activeTrackerTypes = resolveActiveRetryAgentTypes(chatMode, chatMeta);
   const readsTrackerState = !!historicalGameStateAnchor || useLatestGameStateFallback;
   const agentsStore = createAgentsStorage(db);
+  // Fields switched off in the Character Tracker's settings stay out of every prompt (#10266).
+  const characterFieldsOff = await loadCharacterTrackerFieldsOff(agentsStore);
+  omitCharacterTrackerFieldsFromAgentContext(agentContext, characterFieldsOff);
   const beholderConfig =
     readsTrackerState && chatMode === "roleplay" && activeTrackerTypes.has("beholder")
       ? await agentsStore.getByType("beholder")
@@ -1721,6 +1740,7 @@ async function buildRetryAgentContext(args: {
       ? await agentsStore.getPreviousOutput(beholderConfig.id, chatId, trackerStateMessageId)
       : null,
     wrapFormat,
+    characterFieldsOff,
   });
 
   // CYOA re-rolls: inject the previous choices so the agent generates a fresh,
@@ -2011,7 +2031,13 @@ async function buildRetryAgentContext(args: {
       signal: args.signal,
     })(agentContext.recentMessages);
   }
-  return { agentContext, initialMacroVariables, macroVariables: retryMacroVariables, agentWhisperNames };
+  return {
+    agentContext,
+    characterTrackerHistory,
+    initialMacroVariables,
+    macroVariables: retryMacroVariables,
+    agentWhisperNames,
+  };
 }
 
 async function persistRetryMacroVariables(
@@ -3395,6 +3421,8 @@ async function applyRetryResultEffects(args: {
   generationId: string;
   results: AgentResult[];
   agentContext: AgentContext;
+  /** Unfiltered Character Tracker history for result persistence (prompt-facing context drops disabled fields). */
+  characterTrackerHistory?: Array<Record<string, unknown>>;
   /** Raw (unresolved) stored content of the message being retried, used as the
    *  stale-edit baseline so macros in the message do not falsely trip the guard. */
   mainResponseRaw: string;
@@ -3426,6 +3454,7 @@ async function applyRetryResultEffects(args: {
     generationId,
     results,
     agentContext,
+    characterTrackerHistory,
     mainResponseRaw,
     lorebooksStore,
     gameStateStore,
@@ -3579,14 +3608,18 @@ async function applyRetryResultEffects(args: {
     characters: {
       cards: agentContext.characters,
       persona: retryTrackerPersona(agentContext),
-      history: (agentContext.characterTrackerHistory ?? []) as unknown as Array<Record<string, unknown>>,
+      history:
+        characterTrackerHistory ??
+        ((agentContext.characterTrackerHistory ?? []) as unknown as Array<Record<string, unknown>>),
       gameNpcs: Array.isArray(chatMeta.gameNpcs) ? (chatMeta.gameNpcs as GameNpc[]) : [],
       settings: characterTrackerSettings,
+      fieldsOffAtStart: agentContext.characterTrackerFieldsOff,
       agentSettings: (trackerResult) =>
         resolvedAgents.find(
           (entry) => entry.resolved.id === trackerResult.agentId || entry.resolved.type === trackerResult.agentType,
         )?.resolved.settings ?? null,
       emitWardrobeChanged: (changes) => sendSseEvent(reply, { type: "wardrobe_changed", data: { changes } }),
+      emitMetadataPatch: (patch) => sendSseEvent(reply, { type: "metadata_patch", data: patch }),
       loadBaseline: loadRetryTargetGameStateSnapshot,
       save: (presentCharacters, movedKeys) => updateRetryTargetGameStateSnapshot({ presentCharacters, ...movedKeys }),
       // The portraits finish after this route has answered and its signal has fired, so these skip the abort checks.
@@ -4187,6 +4220,8 @@ async function applyRetryResultEffects(args: {
                 });
             assertRetryActive();
             let referenceImages: string[] | undefined;
+            let referenceRoles: ReturnType<typeof referenceRoleOf>[] | undefined;
+            const referenceRoom = referencePictureRoom(imageDefaults);
             const chatScope =
               chat.mode === "roleplay"
                 ? {
@@ -4216,7 +4251,8 @@ async function applyRetryResultEffects(args: {
               includeReferenceImages: useAvatarRefs,
               includePersonaWhenMentionedInPrompt: false,
               includeWardrobeExtras: imageConnectionTakesEntryPictures(imgConnFull),
-              maxReferences: spatialLocationReferenceImage ? 5 : 6,
+              // A reference budget picks among all of them (#10227); without one the location keeps a slot.
+              maxReferences: spatialLocationReferenceImage && referenceRoom === null ? 5 : 6,
             });
             assertRetryActive();
             if (includeCharacterAppearance) {
@@ -4264,48 +4300,51 @@ async function applyRetryResultEffects(args: {
                 logger.debug("[retry-agents] Illustrator Added appearance for characters without native captions");
               }
             }
-            if (useAvatarRefs && referenceResolution.referenceImages.length > 0) {
-              if (referenceResolution.referenceLine && !suppressReferencePromptLine)
-                fullPrompt += `\n\n${referenceResolution.referenceLine}`;
+            // Location, cast, then activated entries' pictures in what the cap leaves (#9698), where the connection
+            // takes them; a NovelAI reference budget drops the least useful first (#10227). The stored scan does not
+            // record which Outlets were used, so Outlet pictures stay out of a retry. "Reference pictures go to"
+            // shows, and holds back lorebook pictures, only with avatar references on.
+            const references = await assembleReferencePictures({
+              location: spatialLocationReferenceImage,
+              cast: useAvatarRefs ? referenceResolution.referencePictures : [],
+              readLorebook:
+                !subjectOnly &&
+                (!avatarReferencesOn || imageModelGetsReferences) &&
+                imageConnectionTakesEntryPictures(imgConnFull)
+                  ? async (room) =>
+                      lorebookPictures(
+                        await readLorebookReferenceImages(
+                          await retryLorebookImageEntries(agentContext, lorebooksStore),
+                          room,
+                        ),
+                      )
+                  : null,
+              room: referenceRoom,
+            });
+            assertRetryActive();
+            if (references.cast.length > 0) {
+              if (references.castLine && !suppressReferencePromptLine) fullPrompt += `\n\n${references.castLine}`;
               logger.debug(
                 "[retry-agents] Illustrator sending %d character reference(s) for: %s",
-                referenceResolution.referenceImages.length,
-                referenceResolution.referenceNames.join(", "),
+                references.cast.length,
+                references.cast.map((picture) => picture.name).join(", "),
               );
             }
-            const mergedReferenceImages = mergeSpatialLocationReferenceImages(
-              spatialLocationReferenceImage,
-              useAvatarRefs ? referenceResolution.referenceImages : [],
-              6,
-            );
-            if (mergedReferenceImages.length > 0) {
-              referenceImages = mergedReferenceImages;
-            }
-            if (spatialLocationReferenceImage) {
+            if (references.locationKept) {
               fullPrompt += `\n\n${SPATIAL_LOCATION_REFERENCE_PROMPT_LINE}`;
               logger.debug("[retry-agents] Illustrator sending the current Maps location reference image first");
             }
-            // Activated entries' pictures fill what the cap leaves, when the connection takes them (#9698). The
-            // stored scan does not record which Outlets were used, so Outlet pictures stay out of a retry.
-            // "Reference pictures go to" shows, and holds them back, only with avatar references on.
-            const lorebookReferences =
-              !subjectOnly &&
-              (!avatarReferencesOn || imageModelGetsReferences) &&
-              imageConnectionTakesEntryPictures(imgConnFull)
-                ? await readLorebookReferenceImages(
-                    await retryLorebookImageEntries(agentContext, lorebooksStore),
-                    6 - mergedReferenceImages.length,
-                  )
-                : null;
-            assertRetryActive();
-            if (lorebookReferences?.referenceLine) {
-              referenceImages = [...mergedReferenceImages, ...lorebookReferences.images];
-              if (!suppressReferencePromptLine) fullPrompt += `\n\n${lorebookReferences.referenceLine}`;
+            if (references.lorebookLine) {
+              if (!suppressReferencePromptLine) fullPrompt += `\n\n${references.lorebookLine}`;
               logger.debug(
                 "[retry-agents] Illustrator sending %d lorebook reference(s) for: %s",
-                lorebookReferences.images.length,
-                lorebookReferences.labels.join("; "),
+                references.lorebook.length,
+                references.lorebook.map((picture) => picture.name).join("; "),
               );
+            }
+            if (references.images.length > 0) {
+              referenceImages = references.images;
+              referenceRoles = references.roles;
             }
 
             const compiledPrompt = compileImagePrompt({
@@ -4471,6 +4510,7 @@ async function applyRetryResultEffects(args: {
                         imageDefaults,
                         quality: resolveConnectionImageQuality(imgConnFull),
                         referenceImages,
+                        referenceRoles,
                         ...(illustratorCharacterPrompts.length > 0
                           ? { characterPrompts: illustratorCharacterPrompts }
                           : {}),
@@ -4514,12 +4554,19 @@ async function applyRetryResultEffects(args: {
                   connectionId: imageResult.effectiveConnection?.connectionId ?? imgConnFull.id,
                   negativePrompt: promptSubmission.negativePrompt,
                   characterPrompts: illustratorCharacterPrompts,
-                  referenceCharacterIds: useAvatarRefs ? referenceResolution.characterIds : [],
-                  referencePersonaId: useAvatarRefs ? referenceResolution.personaId : null,
-                  locationImageId: spatialLocationReferenceImage ? retryOwnerSpatialProjection?.referenceImageId : null,
-                  lorebookImagePaths: lorebookReferences?.paths,
-                  wardrobeImagePaths: useAvatarRefs ? referenceResolution.wardrobeImagePaths : [],
-                  wardrobeReplacedIds: useAvatarRefs ? referenceResolution.wardrobeReplacedIds : [],
+                  ...(useAvatarRefs
+                    ? recordedReferenceIds(
+                        references,
+                        { characterIds: referenceResolution.characterIds, personaId: referenceResolution.personaId },
+                        referenceRoom,
+                      )
+                    : { referenceCharacterIds: [], referencePersonaId: null }),
+                  locationImageId: references.locationKept ? retryOwnerSpatialProjection?.referenceImageId : null,
+                  lorebookImagePaths: references.lorebookLine
+                    ? references.lorebook.map((picture) => picture.lorebookPath!)
+                    : undefined,
+                  wardrobeImagePaths: references.wardrobeImagePaths,
+                  wardrobeReplacedIds: references.wardrobeReplacedIds,
                   seed: imageResult.seed,
                   requestSize: { width: imgWidth, height: imgHeight },
                 }),
@@ -5557,7 +5604,7 @@ export async function registerRetryAgentsRoute(
             (value): value is string => typeof value === "string" && value.trim().length > 0,
           )
         : [];
-      const lorebookScopeExclusions = resolveLorebookScopeExclusions(chatMode, chatMeta);
+      const lorebookScopeExclusions = resolveLorebookScopeExclusions(chatMode, chatMeta, { chatId });
       const phaseToolInputs = resolveRetryAgentPhaseToolInputs({
         requestBody: request.body as unknown as Record<string, unknown>,
         agentContext,
@@ -5615,7 +5662,6 @@ export async function registerRetryAgentsRoute(
           activeLorebookIds,
           excludedLorebookIds: lorebookScopeExclusions.excludedLorebookIds,
           excludedSourceAgentIds: lorebookScopeExclusions.excludedSourceAgentIds,
-          gameState: context.gameState,
           gameSpotifyMusicEnabled: activeMusicPlayerSource !== null,
           agentContext: context,
           getLorebookSourceMessageRefs: (agent) => {
@@ -6249,6 +6295,7 @@ export async function registerRetryAgentsRoute(
           ? permittedResults.filter((result) => result.type === "lorebook_update")
           : permittedResults,
         agentContext,
+        characterTrackerHistory: agentContextResult.characterTrackerHistory,
         mainResponseRaw: ((rangeTarget ?? lastAssistant)?.content as string) ?? "",
         lorebooksStore,
         gameStateStore,

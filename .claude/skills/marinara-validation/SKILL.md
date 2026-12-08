@@ -182,6 +182,17 @@ PID is dead is reclaimed automatically at next boot with a
 
 ## Known-failing specs: do not chase these
 
+**Regression suite measured 2026-12-07 after the upstream sync, app stopped:
+2039/2128 on a full run; 79 of the 89 passed at `--concurrency 2`.** Two of
+the rest were the merge's and are fixed (`mari/chat-app-data`,
+`connection-add-adaptive`). The remaining nine are all listed here:
+`sillytavern-import-fidelity`, `connection-model-discovery-errors`,
+`builtin-embedding-model`, `decision-media`, `game-assets-link-hardening`,
+`termux-client-build`, `multiplayer-peer-server-security`, `sandbox-secrets`
+and `server/shutdown-deadline`. The last failed four runs out of four alone
+(`null !== 75`), with its helper and lane byte-identical to upstream and to the
+pre-merge fork, so treat it as failing here rather than flaky.
+
 **Regression suite measured 2026-12-03 after the upstream sync, app stopped:
 2015/2084 on a full run; 59 of the 69 passed alone.** Eight fail alone, all
 already listed below: `sillytavern-import-fidelity`,

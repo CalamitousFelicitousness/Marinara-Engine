@@ -817,7 +817,7 @@ assert.deepEqual(
 // handed a variable or a helper's return value, in either write shape. Its keys cannot be read from
 // here at all, so the COUNT is pinned — another opaque call fails until someone reads it by hand
 // and either widens a walk above or adds the namespace to ENGINE_OWNED_METADATA_KEY_PREFIXES.
-// Twenty-one are `patchMetadata`/`updateMetadata` calls; the other
+// Nineteen are `patchMetadata`/`updateMetadata` calls; the other
 // two are route PATCHes, and neither is a live gap today — one is the mutation hook's own
 // implementation, whose keys the client-mutation arm reads at its call sites instead, and the other
 // is a debounced scene patch assembled into a variable whose four keys the literal beside it repeats
@@ -845,10 +845,13 @@ assert.deepEqual(
 // The shared World State effect (#9508) removes one: retry-agents-route.ts no longer writes its whole stale
 // `chatMeta` back after moving the party marker; the shared handler patches only gameMap, gameMaps and
 // activeGameMapId through the queued patchMetadata.
+// The map routes (#10341) remove two: /game/map/generate and /game/map/move no longer write their whole
+// pre-read metadata back through updateMetadata; each patches only gameMap, gameMaps, activeGameMapId,
+// gameJournal and gameNpcs through the queued patchMetadata.
 assert.equal(
   unreadableWriteCalls,
-  23,
-  `chat-metadata writes this sweep cannot read statically changed: expected 23, found ${unreadableWriteCalls}. ` +
+  21,
+  `chat-metadata writes this sweep cannot read statically changed: expected 21, found ${unreadableWriteCalls}. ` +
     "This count is a boundary marker, not a budget, so do not simply edit the number to match. Read the " +
     "call this added by hand — the sites are listed below — and decide what it writes: if it commits a key " +
     "under a namespace that is not already in ENGINE_OWNED_METADATA_KEY_PREFIXES, add that namespace (or " +

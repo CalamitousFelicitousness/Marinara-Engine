@@ -25,7 +25,7 @@ import {
   TrackerReadabilityVeil,
 } from "../controls/TrackerProfileChrome";
 import { StatList } from "../controls/StatList";
-import { useTrackerFieldLock, useTrackerLockContext } from "../TrackerLockContext";
+import { useCharacterTrackerFieldOn, useTrackerFieldLock, useTrackerLockContext } from "../TrackerLockContext";
 import { CharacterCardSections } from "./CharacterCardSections";
 import { CharacterTrackerAvatar } from "./CharacterTrackerAvatar";
 import { COMPACT_CHARACTER_MOOD_EDIT_CLASS, CompactCharacterField } from "./CharacterTrackerField";
@@ -185,8 +185,9 @@ export function CharacterTrackerCard({
   const { t: localizeUi } = useUiTranslation();
   const { fieldLocks, hideMode = false, lockMode, onToggleFieldLock } = useTrackerLockContext();
   const mutations = useCharacterCardMutations({ character, characterIndex, onUpdate });
+  const fieldOn = useCharacterTrackerFieldOn();
   const customFields = readCharacterCustomFieldEntries(character);
-  const characterStats = Array.isArray(character.stats) ? character.stats : [];
+  const characterStats = fieldOn("stats") && Array.isArray(character.stats) ? character.stats : [];
   const scenePortrait =
     typeof character.scenePortraitPath === "string" && character.scenePortraitPath.trim()
       ? character.scenePortraitPath.trim()
@@ -198,10 +199,11 @@ export function CharacterTrackerCard({
   const appearanceHidden = fieldHidden("appearance");
   const outfitHidden = fieldHidden("outfit");
   const thoughtsHidden = fieldHidden("thoughts");
-  const showAppearance = !appearanceHidden || hideMode;
-  const showOutfit = !outfitHidden || hideMode;
-  const showMood = !moodHidden || hideMode;
-  const showThoughts = !thoughtsHidden || hideMode;
+  const showAppearance = fieldOn("appearance") && (!appearanceHidden || hideMode);
+  const showOutfit = fieldOn("outfit") && (!outfitHidden || hideMode);
+  const showMood = fieldOn("mood") && (!moodHidden || hideMode);
+  const showThoughts = fieldOn("thoughts") && (!thoughtsHidden || hideMode);
+  const showStats = fieldOn("stats") && (characterStats.length > 0 || addMode);
   const hasDetailRows = showMood || showAppearance || showOutfit;
   const hasDenseContent = characterStats.length > 0 || customFields.length > 0 || addMode;
   const readableCustomFields = trackerPanelSizeProfile === "expanded";
@@ -282,7 +284,7 @@ export function CharacterTrackerCard({
           avatarMedia={avatarMedia}
           avatarSize={avatarSize}
           onUploadAvatar={compactAvatarUpload}
-          onSaveEmoji={(emoji) => onUpdate({ ...character, emoji })}
+          onSaveEmoji={fieldOn("emoji") ? (emoji) => onUpdate({ ...character, emoji }) : undefined}
           emojiLocked={isTrackerFieldLocked(fieldLocks, emojiLockKey)}
           lockMode={lockMode}
           onToggleEmojiLock={onToggleFieldLock ? () => onToggleFieldLock(emojiLockKey) : undefined}
@@ -350,7 +352,7 @@ export function CharacterTrackerCard({
         </div>
       )}
 
-      {(characterStats.length > 0 || addMode) && (
+      {showStats && (
         <div className={CHARACTER_STAT_BLOCK_CLASS}>
           <StatList
             stats={characterStats}

@@ -1,3 +1,5 @@
+import { useCardsByIds } from "../../hooks/use-chat-cards";
+import { mergeCardsById } from "../../lib/chat-cards";
 import { notifyRoleplayTTSParagraph, withRoleplayTTSParagraphs } from "../../lib/roleplay-vn-tts";
 import {
   holdRoleplaySounds,
@@ -111,10 +113,13 @@ import { useScene } from "../../hooks/use-scene";
 import { useEncounterStore } from "../../stores/encounter.store";
 import { useTranslationStore } from "../../stores/translation.store";
 import {
+  cardWardrobe,
+  chatWardrobeAvatar,
   chatWardrobeSpriteLink,
   getChatTranslationConfig,
   parseCombatIconChoice,
   type ChatMode,
+  type WardrobeAvatar,
   type WardrobeSpriteLink,
   type ReplyCheckupLink,
 } from "@marinara-engine/shared";
@@ -130,6 +135,7 @@ import {
   resolveTTSMessagePersona,
   withTTSVoiceRequestCacheKeys,
 } from "../../lib/tts-dialogue";
+import { applyActiveTTSTakes } from "../../lib/tts-audio-takes";
 import { buildMessageTTSVoiceRequests } from "../../lib/tts-roleplay-speaker-extractor";
 import {
   findLatestTTSAutoplayMessage,
@@ -188,6 +194,7 @@ import type {
   MessageSelectionToggle,
   MessageWithSwipes,
   PeekPromptData,
+  PersonaInfo,
 } from "./chat-area.types";
 import { HomeCreditsModal } from "./HomeCreditsModal";
 import { ReplyCheckup } from "./ReplyCheckup";
@@ -405,7 +412,13 @@ type IllustratorPromptReviewRequest = {
   resultData: Record<string, unknown>;
 };
 
-type CharacterRow = { id: string; data: unknown; avatarPath: string | null; comment?: string | null };
+type CharacterRow = {
+  library?: "character" | "persona";
+  id: string;
+  data: unknown;
+  avatarPath: string | null;
+  comment?: string | null;
+};
 type CharacterMapValue = NonNullable<ReturnType<CharacterMap["get"]>>;
 
 function isCharacterRow(value: unknown): value is CharacterRow {
@@ -424,6 +437,7 @@ function toCharacterMapValue(char: CharacterRow): CharacterMapValue {
     const data = parsed && typeof parsed === "object" ? (parsed as Record<string, any>) : {};
     const extensions = data.extensions && typeof data.extensions === "object" ? data.extensions : {};
     return {
+      library: char.library,
       name: data.name ?? "Unknown",
       convoDisplayName: extensions.convoDisplayName || undefined,
       phoneticName: extensions.phoneticName || undefined,
@@ -443,8 +457,24 @@ function toCharacterMapValue(char: CharacterRow): CharacterMapValue {
       nameAliases: extensions.nameAliases || undefined,
     };
   } catch {
-    return { name: "Unknown", avatarUrl: char.avatarPath ?? null };
+    return { library: char.library, name: "Unknown", avatarUrl: char.avatarPath ?? null };
   }
+}
+
+/**
+ * The worn item's picture in place of the avatar (#10274), display only: the card keeps its avatar, so other chats
+ * and the library don't change. Expression sprites still win where they replace avatars.
+ */
+function withWardrobeAvatar<T extends { avatarUrl?: string | null; avatarCrop?: CharacterMapValue["avatarCrop"] }>(
+  value: T,
+  avatar: WardrobeAvatar | null,
+): T {
+  return avatar ? { ...value, avatarUrl: avatar.path, avatarCrop: avatar.crop } : value;
+}
+
+/** The persona's worn picture, marked so user messages show it over their frozen snapshot (#10274). */
+function personaWithWardrobeAvatar<T extends PersonaInfo>(info: T, avatar: WardrobeAvatar | null): T {
+  return avatar ? { ...withWardrobeAvatar(info, avatar), wardrobeAvatar: true } : info;
 }
 
 // [#3164] Value comparators so the characterMap memo can keep its previous
@@ -455,6 +485,7 @@ function toCharacterMapValue(char: CharacterRow): CharacterMapValue {
 // a missed field would make a real change invisible to consumers.
 function areCharacterMapValuesEqual(a: CharacterMapValue, b: CharacterMapValue): boolean {
   return (
+    a.library === b.library &&
     a.name === b.name &&
     a.convoDisplayName === b.convoDisplayName &&
     a.phoneticName === b.phoneticName &&
@@ -784,17 +815,42 @@ const LocalChatArea = memo(function LocalChatArea({
   const readFloatingPanelAnchor = useCallback((event?: ReactMouseEvent<HTMLElement>): FloatingPanelAnchor => {
     return readChatToolbarFloatingPanelAnchor(event?.currentTarget ?? null);
   }, []);
+  // The drawer scrolls to its section when the section changes. A repeat request while it is open must still
+  // scroll there, wherever the list was left, so reset the section and set it again on the next frame (#10222).
+  // A newer request cancels a frame still pending, so an older section never lands after it.
+  const settingsSectionFrameRef = useRef<number | null>(null);
+  const cancelSettingsSectionFrame = useCallback(() => {
+    if (settingsSectionFrameRef.current === null) return;
+    window.cancelAnimationFrame(settingsSectionFrameRef.current);
+    settingsSectionFrameRef.current = null;
+  }, []);
+  useEffect(() => cancelSettingsSectionFrame, [cancelSettingsSectionFrame]);
+  const requestSettingsSectionAgain = useCallback(
+    (section: ChatSettingsInitialSection) => {
+      cancelSettingsSectionFrame();
+      setSettingsInitialSection(null);
+      settingsSectionFrameRef.current = window.requestAnimationFrame(() => {
+        settingsSectionFrameRef.current = null;
+        setSettingsInitialSection(section);
+      });
+    },
+    [cancelSettingsSectionFrame],
+  );
   const handleOpenSettingsPanel = useCallback(
     (event?: ReactMouseEvent<HTMLElement>, options?: OpenSettingsOptions) => {
+      cancelSettingsSectionFrame();
       void preloadChatSettingsDrawer();
       const windows = useFloatingWindowStore.getState();
-      const nextOpen = event ? !windows.open[CHAT_SETTINGS_WINDOW_ID] : true;
+      const wasOpen = !!windows.open[CHAT_SETTINGS_WINDOW_ID];
+      const nextOpen = event ? !wasOpen : true;
+      const section = nextOpen ? (options?.initialSection ?? null) : null;
       setSettingsAnchor(nextOpen ? readFloatingPanelAnchor(event) : null);
-      setSettingsInitialSection(nextOpen ? (options?.initialSection ?? null) : null);
+      if (wasOpen && section) requestSettingsSectionAgain(section);
+      else setSettingsInitialSection(section);
       if (nextOpen) windows.openWindow(CHAT_SETTINGS_WINDOW_ID, event?.currentTarget ?? null);
       else windows.dismissWindow(CHAT_SETTINGS_WINDOW_ID, { force: true });
     },
-    [readFloatingPanelAnchor],
+    [cancelSettingsSectionFrame, readFloatingPanelAnchor, requestSettingsSectionAgain],
   );
   // Other chat panels and toolbar actions dismiss Chat Settings unless it is pinned; `force` (its own
   // close button) always closes it.
@@ -902,19 +958,16 @@ const LocalChatArea = memo(function LocalChatArea({
         event as CustomEvent<{ chatId?: string; section?: "advanced-parameters" | "memory-recall" | `agent:${string}` }>
       ).detail;
       if (detail?.chatId !== useChatStore.getState().activeChatId || !detail.section) return;
-      const section = detail.section;
-      // Drawer already open: a repeat request for the same section must still scroll,
-      // so reset the section and set it again on the next frame.
+      // Drawer already open: scroll to the section again.
       if (useFloatingWindowStore.getState().open[CHAT_SETTINGS_WINDOW_ID]) {
-        setSettingsInitialSection(null);
-        window.requestAnimationFrame(() => setSettingsInitialSection(section));
+        requestSettingsSectionAgain(detail.section);
         return;
       }
-      handleOpenSettingsPanel(undefined, { initialSection: section });
+      handleOpenSettingsPanel(undefined, { initialSection: detail.section });
     };
     window.addEventListener(CHAT_SETTINGS_SECTION_OPEN_REQUEST_EVENT, openSection);
     return () => window.removeEventListener(CHAT_SETTINGS_SECTION_OPEN_REQUEST_EVENT, openSection);
-  }, [handleOpenSettingsPanel]);
+  }, [handleOpenSettingsPanel, requestSettingsSectionAgain]);
 
   // "Export a range" in Chat Branches: close Chat Settings (unless pinned) so the messages can be picked.
   useEffect(() => {
@@ -1265,10 +1318,34 @@ const LocalChatArea = memo(function LocalChatArea({
   // Build character lookup map from the active chat's characters only. Library
   // panels can load the whole catalog; the chat surface should not.
   const characterMapRef = useRef<CharacterMap>(new Map());
+  const gameCardIds = useMemo(() => {
+    if (!isGameChat) return [];
+    const metadata = parseChatMetadata(chat?.metadata);
+    const config = metadata.gameSetupConfig as { partyCharacterIds?: unknown; gmCharacterId?: unknown } | undefined;
+    const partyIds = metadata.gamePartyCharacterIds ?? config?.partyCharacterIds;
+    return Array.from(
+      new Set([
+        ...chatCharIds,
+        ...(Array.isArray(partyIds)
+          ? partyIds.filter((id): id is string => typeof id === "string" && !!id.trim())
+          : []),
+        ...(typeof config?.gmCharacterId === "string" ? [config.gmCharacterId] : []),
+      ]),
+    );
+  }, [chat?.metadata, chatCharIds, isGameChat]);
+  const gameChatCards = useCardsByIds(gameCardIds, !!chat?.id && chat.id === activeChatId && isGameChat);
+  const gameCards = useMemo(
+    () => mergeCardsById(gameLibraryCharacters as CharacterRow[] | undefined, gameChatCards),
+    [gameLibraryCharacters, gameChatCards],
+  );
+  const personaCards = useCardsByIds(chatPersonaId ? [chatPersonaId] : []);
+  const personaCard = personaCards[0];
+
   const characterMap: CharacterMap = useMemo(() => {
     const map: CharacterMap = new Map();
     for (const char of chatCharacterRows) {
-      map.set(char.id, toCharacterMapValue(char));
+      const avatar = chatWardrobeAvatar(chat?.metadata, "character", char.id, cardWardrobe(char.data));
+      map.set(char.id, withWardrobeAvatar(toCharacterMapValue(char), avatar));
     }
     const convoMeta = parseChatMetadata(chat?.metadata);
     const archivedSnapshots = convoMeta.archivedCharacterSnapshots as Record<string, unknown> | undefined;
@@ -1367,9 +1444,9 @@ const LocalChatArea = memo(function LocalChatArea({
   }));
 
   const gameCharacters = useMemo(() => {
-    if (!isGameChat || !gameLibraryCharacters) return [];
+    if (!isGameChat || !gameCards) return [];
     return (
-      gameLibraryCharacters as Array<{ id: string; data: string; comment?: string | null; avatarPath: string | null }>
+      gameCards as Array<{ id: string; data: string; comment?: string | null; avatarPath: string | null }>
     ).flatMap((c) => {
       if (c.id === PROFESSOR_MARI_ID) return [];
       try {
@@ -1396,7 +1473,7 @@ const LocalChatArea = memo(function LocalChatArea({
         return [{ id: c.id, name: "Unknown" }];
       }
     });
-  }, [gameLibraryCharacters, isGameChat]);
+  }, [gameCards, isGameChat]);
 
   // Chat persona info (for user message styling: name, avatar, colors)
   const personaInfo = useMemo(() => {
@@ -1414,9 +1491,10 @@ const LocalChatArea = memo(function LocalChatArea({
             extensions.conversationStatus === "offline"
               ? extensions.conversationStatus
               : undefined;
-          return {
+          const info = {
             id: row.id,
             source: "character" as const,
+            library: row.library,
             name: typeof data?.name === "string" && data.name.trim() ? data.name : "Unknown",
             convoDisplayName: typeof extensions.convoDisplayName === "string" ? extensions.convoDisplayName : undefined,
             phoneticName: typeof extensions.phoneticName === "string" ? extensions.phoneticName : undefined,
@@ -1438,6 +1516,10 @@ const LocalChatArea = memo(function LocalChatArea({
             conversationActivity:
               typeof extensions.conversationActivity === "string" ? extensions.conversationActivity : undefined,
           };
+          return personaWithWardrobeAvatar(
+            info,
+            chatWardrobeAvatar(chat.metadata, "character", row.id, extensions.wardrobe),
+          );
         } catch {
           return undefined;
         }
@@ -1446,42 +1528,38 @@ const LocalChatArea = memo(function LocalChatArea({
     }
     const persona = chatPersona;
     if (!persona) return undefined;
-    return {
-      id: persona.id,
-      source: "persona" as const,
-      name: persona.name,
-      convoDisplayName: persona.convoDisplayName || undefined,
-      phoneticName: persona.phoneticName || undefined,
-      description: persona.description,
-      personality: persona.personality || undefined,
-      scenario: persona.scenario || undefined,
-      backstory: persona.backstory || undefined,
-      appearance: persona.appearance || undefined,
-      avatarUrl: persona.avatarPath || undefined,
-      avatarCrop: persona.avatarCrop ?? null,
-      combatIcon: parseCombatIconChoice(persona.personaStats?.combatIcon),
-      nameAliases: persona.nameAliases?.length ? persona.nameAliases : undefined,
-      nameColor: persona.nameColor || undefined,
-      dialogueColor: persona.dialogueColor || undefined,
-      boxColor: persona.boxColor || undefined,
-    };
-  }, [chat, chatPersona, identityCharacterRow]);
+    return personaWithWardrobeAvatar(
+      {
+        id: persona.id,
+        source: "persona" as const,
+        library: personaCard?.library,
+        name: persona.name,
+        convoDisplayName: persona.convoDisplayName || undefined,
+        phoneticName: persona.phoneticName || undefined,
+        description: persona.description,
+        personality: persona.personality || undefined,
+        scenario: persona.scenario || undefined,
+        backstory: persona.backstory || undefined,
+        appearance: persona.appearance || undefined,
+        avatarUrl: persona.avatarPath || undefined,
+        avatarCrop: persona.avatarCrop ?? null,
+        combatIcon: parseCombatIconChoice(persona.personaStats?.combatIcon),
+        nameAliases: persona.nameAliases?.length ? persona.nameAliases : undefined,
+        nameColor: persona.nameColor || undefined,
+        dialogueColor: persona.dialogueColor || undefined,
+        boxColor: persona.boxColor || undefined,
+      },
+      chatWardrobeAvatar(chat?.metadata, "persona", persona.id, persona.wardrobe),
+    );
+  }, [chat, chatPersona, identityCharacterRow, personaCard?.library]);
 
   // What each sprite owner wears in this chat (#10076), so the overlay shows that folder's sprites even before
   // the Expression Engine runs (and while a reply loads). Same rule as the server's Expression Engine list.
   const spriteWardrobeLinks = useMemo(() => {
     const links: Record<string, WardrobeSpriteLink> = {};
-    const wardrobeOf = (data: unknown) => {
-      try {
-        const parsed = typeof data === "string" ? JSON.parse(data) : data;
-        return (parsed as { extensions?: { wardrobe?: unknown } } | null)?.extensions?.wardrobe;
-      } catch {
-        return undefined;
-      }
-    };
     const metadata = chat?.metadata;
     for (const row of [...chatCharacterRows, ...(identityCharacterRow ? [identityCharacterRow] : [])]) {
-      const link = chatWardrobeSpriteLink(metadata, "character", row.id, wardrobeOf(row.data));
+      const link = chatWardrobeSpriteLink(metadata, "character", row.id, cardWardrobe(row.data));
       if (link) links[row.id] = link;
     }
     if (chatPersona) {
@@ -3821,7 +3899,7 @@ const LocalChatArea = memo(function LocalChatArea({
 
         await ttsService.speakSequence(
           parts.flatMap(({ message, requests }) =>
-            withTTSVoiceRequestCacheKeys(requests, cfg, message.id, audioConnectionId),
+            applyActiveTTSTakes(withTTSVoiceRequestCacheKeys(requests, cfg, message.id, audioConnectionId)),
           ),
           lastMsg.id,
           {

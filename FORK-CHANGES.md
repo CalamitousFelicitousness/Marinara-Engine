@@ -539,6 +539,10 @@ format 12), so `name-conflicts.ts` matches each kind against its own library,
 and both importers treat an overwrite target in the other library as absent and
 create instead. `characters/import-name-conflicts` pins the separation.
 
+A persona overwrite runs inside upstream's wardrobe-picture rollback (cd49cea5fa) in
+`importPersona`. That catch deletes only the files the import wrote, under fresh ids,
+never pictures the persona being replaced still uses.
+
 Upstream-hot files touched: `routes/import.routes.ts` (the lookup route, the
 conflict on the inspect response, a ninth argument on `importCharacterBuffer`,
 and the per-file targets on both character routes), `services/import/marinara.importer.ts`,
@@ -719,9 +723,11 @@ caps. An agent retry replaces saved traces that include a re-run agent and keeps
 are never traced.
 
 Upstream added its own source tracking (`parameterSources` as plain strings) for the connection
-editor's **Effective** line. The fork keeps its typed trace, and `routes/generate/parameter-preview-route.ts`
-(`POST /generate/parameters`) is rebuilt on `resolveGenerationParameterRuntime`, mapping each trace
-layer onto upstream's `generationParameters.source.*` labels.
+editor's **Effective** line. The fork keeps its typed trace, and the `POST /generate/parameters`
+resolver in `services/generation/parameter-preview.ts` is rebuilt on `resolveGenerationParameterRuntime`,
+mapping each trace layer onto upstream's `generationParameters.source.*` labels. Upstream moved that
+resolver out of `routes/generate/parameter-preview-route.ts` (e959d95428); the route is upstream's
+unchanged. Professor Mari's `chat.effective` (#10221) reads the same resolver.
 
 Upstream then built a second resolver, `resolveGenerationParameters`, so agent and package calls
 could send the connection's saved parameters (#7131, `services/generation/agent-generation-parameters.ts`).
@@ -738,6 +744,7 @@ Patches to upstream files: `packages/shared/src/types/chat.ts`, `packages/shared
 `packages/server/src/services/llm/connection-fallback-provider.ts`, the OpenAI, Anthropic, and
 Google providers, `packages/server/src/services/generation/generation-parameters.ts`,
 `packages/server/src/services/generation/provider-generation-runtime.ts`,
+`packages/server/src/services/generation/parameter-preview.ts`,
 `packages/server/src/services/agents/agent-progress.ts` (the original body is now
 `observeAgentCall`), `packages/server/src/routes/generate.routes.ts`,
 `packages/server/src/routes/generate/multi-swipe-candidates.ts`,
@@ -985,6 +992,10 @@ upstream rewrites it constantly. Re-check these after every sync:
   changes; with candidate 1 alone holding them, browsing to another candidate undid every
   `{{setvar}}` the shared prompt ran. The candidate indices come from the run summary, keyed by
   message id. Covered by `scripts/regressions/chat/multi-swipe-chat-variables.regression.ts`.
+- Candidates carry candidate 1's saved `lorebookTimingChanges` through `sharedSwipeExtra`, read
+  from candidate 1's saved swipe so a stale reroll's `null` comes through too. Upstream records
+  lorebook timing per swipe (#10245) and replays it on swipe change; without the copy, browsing to
+  candidate 2..N undid the turn's sticky, cooldown and delay state. Same lane.
 - Every fork use of the abort signal reads `generationSignal`, which also carries the multiplayer
   room's cancellation. `abortController.signal` still compiles, so a revert would be silent.
 
@@ -1052,7 +1063,21 @@ rendered `PlayerStats.customTrackerFields` but they could only be added by hand,
 ride inside the existing `personaStats` JSON blob rather than a new `personas` column, because
 every stage on that column already passes unknown keys through: `normalizePersonaStats` and its
 siblings are spread-first, `personaStatsSchema` is `.passthrough()`, and `mari-db.service.ts`
-already lists `personaStats` among its structured fields.
+already lists `personaStats` among its structured fields. Their editor block sits in `PersonaStats`
+in `components/cards/CardStatsSection.tsx`, since upstream folded the persona editor into one card
+editor (73a1a442dd), and saves through the card route as `extensions.personaStats.fields`.
+
+The persona half reads the chat's player card from either library (`chatPlayerCardId`:
+`personaCharacterId` before `personaId`). A Personas card brings its `personaStats` bars and fields;
+a Characters card played as the player brings its `trackerCustomFieldDefaults` and, with RPG Stats
+on, its pools, read the way the character half reads a cast card. A card moved to the other library
+keeps its id in the chat and reads as its new library.
+
+Upstream's Character Tracker **Default custom fields** (#10303) coexist with presets. Presets seed
+the chat's cast with values, stats and persona rows at chat creation, character-add and Apply; the
+Default custom fields add empty named fields only to characters the tracker sees for the first
+time, such as discovered NPCs, plus a prompt line asking for them. A later Apply can duplicate a
+field name that differs only in case or spacing.
 
 Application runs from `services/tracker/tracker-preset.service.ts`, kept out of `chats.routes.ts`
 on purpose. That file is upstream-owned and actively edited, and `buildRoleplayTrackerDefaultCharacters`
@@ -1072,11 +1097,12 @@ New files only, apart from four small patches: `packages/shared/src/types/chat.t
 existing dedup rule, plus `mergeTrackerNamedEntries`), `packages/server/src/routes/chats.routes.ts`,
 `packages/server/src/db/file-backed-store.ts` (table registration only, no `STORAGE_VERSION` bump
 since new tables are additive), `packages/client/src/components/panels/SettingsPanel.tsx` (one mount),
-and `packages/client/src/components/personas/PersonaEditor.tsx`.
+and `packages/client/src/components/cards/CardStatsSection.tsx`.
 
 Covered by `scripts/regressions/roleplay/tracker-presets.regression.ts`, which runs the routes and the
 service against real storage and pins the additive merge, idempotent re-apply, chat override
-versus global fallback, persona seeding, and the cleared pointer on delete.
+versus global fallback, persona seeding, a Characters card played as the player, and the cleared
+pointer on delete.
 
 **Adopt tracker rows automatically.** An app setting (`trackerAutoAdoptFields`) that removes the
 preset from the loop entirely: new Roleplay chats are seeded from a learned row list
@@ -1502,18 +1528,20 @@ Two behaviour changes fall out of unifying:
 - Featured custom-field values now honour the readable density (`twoLinePreview` at expanded width)
   instead of always scrolling one line on hover. The featured card's own extras already used that
   expression; its custom fields had simply never been given it.
-- Hiding a field is now cleared through a per-field function rather than a value lookup. `mood` is
-  `string` while `appearance`, `outfit` and `thoughts` are `string | null`, and a computed-key spread
-  (`{ ...character, [field]: value }`) widens, so the compiler would not have caught `mood: null`.
-  Each literal key is checked.
+- Hiding a field keeps its value (upstream #10269): `toggleFieldHidden` sets only the hidden flag and
+  the lock, and the server leaves hidden fields out of prompts (`compactPresentCharactersForHiddenFields`).
+  The fork-only `CollapsedCharacterRow.tsx` applies the cards' rule to mood, showing a hidden one only
+  in hide mode; `CharacterTrackerPanel.tsx`, an upstream file, passes it `characterIndex` for the
+  hidden-field key. The row also honours the Character Tracker field switches (#10303).
 
 Net line count is roughly flat -- 342 lines leave the two cards, 331 arrive in the two shared files.
 The win is that each behaviour exists once, not that there is less code.
 
 `scripts/regressions/characters/character-card-sections.regression.ts` pins the de-duplication: both cards mount
 the shared tail, neither mounts `CharacterTrackerExtras` or renders field rows itself, neither
-re-declares a handler, and the per-field clearers keep their types. Verified non-vacuous by
-reintroducing the original bug, which fails the lane on the extras assertion.
+re-declares a handler, and hiding never calls `onUpdate`. Verified non-vacuous by reintroducing the
+original bug, which fails the lane on the extras assertion. `roleplay/tracker-character-collapse`
+pins the collapsed row's hidden-mood rule.
 
 Both card files are upstream-edited, so a merge can revert the call sites. The two new files are
 fork-only and cannot collide.
@@ -1704,6 +1732,60 @@ and on the server `routes/chats.routes.ts`, `routes/chat-insights.routes.ts`,
 `scripts/regressions/chat-global-search.regression.ts`.
 
 Covered by `chat/chat-branch-promote`, `chat/chat-branch-preview` and `chat-global-search`.
+
+### Sync with upstream, 2026-12-07
+
+395 upstream commits, merge base `a81b2274b5`, through `272e6cede7`. v2.5.3 and storage format 12 on
+both sides. 100 overlapping files, 34 conflicts.
+
+- **One card editor (#10276, #10315, #10323).** `PersonaEditor.tsx` is gone upstream; the persona
+  Tracker Custom Fields block moved into `PersonaStats` in `CardStatsSection.tsx` (see "Tracker
+  presets"). Preset seeding reads the player from either library (#10211, #10219).
+- **Parameter preview (e959d95428).** The fork's resolver moved with upstream's into
+  `services/generation/parameter-preview.ts`; see "Peek Prompt shows where each sampling parameter
+  came from".
+- **TTS script editor and takes (#10351).** `playMessageTTS` and `TTSScriptModal` pass the resolved
+  `audioConnectionId`, the synthesis `policy` and `concurrency`, and `hasCachedAudio` checks under the
+  connection's identity; without them every new take rolled back as evicted. The takes key prefix is
+  `chat-voice-line-v3:`, matching `tts-dialogue.ts`. `buildMessageTTSVoiceRequests` keeps the options
+  object with `fastFirstChunk`.
+- **Full endpoint URLs and Own speech server (#10204).** `openAiVoiceUrl` lives in
+  `services/tts/tts-endpoints.ts` and is re-exported from `tts.routes.ts`; `openai.provider.ts` and
+  `audio-connection-catalog.ts` build their URLs with it. Upstream's #10193 cases moved to
+  `tts/tts-provider-registry`; `tts-audio-connection-source` stays deleted.
+- **Local voice servers.** Upstream's exemption of OpenAI-compatible voice from
+  `TTS_LOCAL_URLS_ENABLED` (c0ce56a1cf) is not taken: `url-policy.ts` stays the one policy.
+  `tts-local-voice-server` asserts that `false` refuses openai and ElevenLabs on a LAN address while
+  loopback still speaks.
+- **Connection editor (#10254).** The Advanced grid's media gate also admits audio
+  (`!isMediaGenerationProvider || isAudioProvider`), so audio keeps Max requests per minute;
+  `connections-panel-controls` pins it.
+- **Voice job.** Upstream's new `useMigrateVoiceJob()` call in `useJobsHasAttention` (#10353) is
+  dropped with the rest of the Voice job migration (see the 2026-11-18 sync).
+- **Hidden tracker fields (#10269)** keep their value; see "Character cards share one section tail
+  and one set of mutations".
+- **Multiswipe.** Candidates carry candidate 1's `lorebookTimingChanges` (#10245); see the
+  Multiswipe section. `generate.routes.ts` keeps the fork's `mainChatOptions` capture before
+  upstream's `replyStart` (#10327).
+- **Game setup.** Upstream's audio "Add account" button lives in `GameAudioSetupSection.tsx`, where
+  the fork moved the wizard's audio step.
+- **Kept out.** `assembler.ts` drops upstream's choice-variable loop (the fork resolves them in
+  `buildPresetVariables`). The chat transcript export takes upstream's `personaPromptFields` and
+  drops `groupScenarioOverrideText`, which `buildChatMacroContext` derives.
+- **Music tiles (#10205).** The Add window maps every `GENERATIVE_AUDIO_SOURCES` entry to a Music
+  tile, so the fork's NanoGPT gets one; `MUSIC_SERVICE_NAMES` in `create-connection/shared.tsx` names
+  it, where upstream's two-way ternary labelled it "Own music server". `connection-add-adaptive`
+  lists the fork's four tiles.
+- **Lanes.** `capability-gm-verbs` counts 21 (one fork migration call, two map routes gone upstream).
+  `mari/chat-app-data` seeds the chat's Top P as `chatParameterOverrides`, since the fork reads no
+  sampler values from `chatParameters`.
+
+Patches in upstream files from this sync: `CardStatsSection.tsx`, `CharacterTrackerPanel.tsx`,
+`parameter-preview.ts`, `ChatMessage.tsx`, `TTSScriptModal.tsx`, `tts-audio-takes.ts`, `ChatArea.tsx`,
+`tts-roleplay-speaker-extractor.ts`, `ConnectionEditor.tsx`, `ConnectionDefaults.tsx`,
+`create-connection/shared.tsx`, `marinara.importer.ts`, `chats.routes.ts`, `generate.routes.ts`, and
+the lanes `tts-script-and-takes`, `tts-local-voice-server`, `connections-panel-controls`,
+`connection-add-adaptive`, `mari/chat-app-data`.
 
 ### Sync with upstream, 2026-12-03
 

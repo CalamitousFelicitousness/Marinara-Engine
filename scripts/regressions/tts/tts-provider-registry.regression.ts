@@ -15,6 +15,7 @@ import {
   nanoGptVoicesForModel,
   parseNanoGptModelOptions,
 } from "../../../packages/server/src/services/tts/nanogpt-catalog.ts";
+import { openAiVoiceUrl } from "../../../packages/server/src/services/tts/tts-endpoints.ts";
 import { ttsConfigSchema, type TTSConfig } from "../../../packages/shared/src/types/tts.js";
 
 const config = (overrides: Partial<TTSConfig> = {}): TTSConfig =>
@@ -296,6 +297,35 @@ for (const [source, expected] of [
     voice: "alloy",
   });
   assert.equal(request.url, expected, `${source}: a trailing slash must not survive into the URL`);
+}
+
+// ── #10193: an OpenAI-compatible address may be the whole /audio/speech endpoint, query string included ──
+{
+  const speechUrl = (baseUrl: string) =>
+    createTTSProvider(config({ source: "openai", baseUrl })).buildSpeechRequest({ text: "Hello.", voice: "alloy" })
+      .url;
+  const fullEndpoint = "http://127.0.0.1:8880/c/v1/audio/speech/?api-version=2";
+  assert.equal(speechUrl(fullEndpoint), "http://127.0.0.1:8880/c/v1/audio/speech?api-version=2", "used as typed");
+  assert.equal(
+    speechUrl("http://127.0.0.1:8880/c/v1?api-version=3"),
+    "http://127.0.0.1:8880/c/v1/audio/speech?api-version=3",
+    "a root gets the speech path before its query string",
+  );
+  assert.equal(
+    openAiVoiceUrl(fullEndpoint, "/audio/voices"),
+    "http://127.0.0.1:8880/c/v1/audio/voices?api-version=2",
+    "the voice list asks the same server",
+  );
+  assert.equal(
+    openAiVoiceUrl(fullEndpoint, "/models"),
+    "http://127.0.0.1:8880/c/v1/models?api-version=2",
+    "so does the audio connection's model list",
+  );
+  // CodeQL js/polynomial-redos: a long run of slashes inside the address is trimmed in linear time.
+  const slashRun = `http://127.0.0.1${"/".repeat(100_000)}v1`;
+  const started = performance.now();
+  assert.equal(openAiVoiceUrl(`${slashRun}/?k=1`, "/audio/speech"), `${slashRun}/audio/speech?k=1`);
+  assert.ok(performance.now() - started < 1000, "a run of slashes is trimmed in linear time");
 }
 
 // ── The NanoGPT catalog: model family drives the voice list ──

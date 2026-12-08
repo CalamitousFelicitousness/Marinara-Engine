@@ -97,7 +97,6 @@ import {
   isSnapZone,
   normalizeFloatRect,
   type FloatDock,
-  type DockSide,
   type FloatDocks,
   type FloatRect,
   type SnapZone,
@@ -138,6 +137,7 @@ export const CHARACTER_LIBRARY_SORT_OPTIONS = [
   "tokens-asc",
 ] as const;
 export type CharacterLibrarySort = (typeof CHARACTER_LIBRARY_SORT_OPTIONS)[number];
+export type ConnectionsPanelTab = "accounts" | "jobs" | "builtin";
 export type CardLibraryKind = "characters" | "personas" | "lorebooks";
 export type BotBrowserKind = "cards" | "lorebooks";
 /** A Card Browser card to open: `source` is the provider id ("chub"), `id` its card id there, `name` for a search. */
@@ -761,6 +761,13 @@ export interface UIState {
   /** Transient: the initial cross-device settings fetch has settled. */
   settingsSyncReady: boolean;
   showHomeBrowserAddressBar: boolean;
+  compactAppHeader: boolean;
+  /** All installed apps start pinned; only explicit hides need to be saved. */
+  hiddenHomeTabIds: string[];
+  homeTabOrder: string[];
+  setHomeTabOrder: (ids: string[]) => void;
+  toggleHomeTabPin: (id: string) => void;
+  setCompactAppHeader: (compact: boolean) => void;
   sidebarOpen: boolean;
   /** Transient: a fight on a board hides the chat list while its screen is up. `sidebarOpen` stays the
    *  player's own choice; what is drawn is `selectSidebarShown`. Opening or closing the list clears it. */
@@ -1403,6 +1410,8 @@ export interface UIState {
   showCostBadges: boolean;
   /** The Connections list and quick picker group Models by Connection or by the user's folders. */
   connectionsGroupBy: "connection" | "folder";
+  connectionsPanelTab: ConnectionsPanelTab;
+  setConnectionsPanelTab: (tab: ConnectionsPanelTab) => void;
   connectionPanelSort: ConnectionPanelSort;
   setConnectionPanelSort: (sort: ConnectionPanelSort) => void;
   /** The Chat Settings "drag to place it" tip was dismissed on this device. */
@@ -1544,8 +1553,8 @@ export interface UIState {
   /** Publishes (or clears, with null) where window `id` is docked, for AppShell to make room (#10004). */
   setFloatDock: (id: string, dock: FloatDock | null) => void;
   setTopbarNeed: (width: number) => void;
-  /** "float" lifts a panel out of the sidebar into its window (at `rect`, the sidebar's own, the first time). */
-  setPanelPresentation: (id: FloatPanelId, presentation: PanelPresentation, rect?: FloatRect | null) => void;
+  /** "float" lifts a panel out of the sidebar into its window, free (not docked at a side). */
+  setPanelPresentation: (id: FloatPanelId, presentation: PanelPresentation) => void;
   setPanelFloatOpen: (id: FloatPanelId, open: boolean) => void;
   setPanelFloatPlace: (id: FloatPanelId, rect: FloatRect | null, zone: SnapZone | null) => void;
   setPanelFloatDockWidth: (id: FloatPanelId, width: number | null) => void;
@@ -1566,7 +1575,7 @@ export interface UIState {
    */
   returnPanelAside: () => void;
   /** Settings' setPanelPresentation. */
-  setSettingsPresentation: (presentation: PanelPresentation, rect?: FloatRect | null) => void;
+  setSettingsPresentation: (presentation: PanelPresentation) => void;
   /** Settings' setPanelFloatOpen. */
   setSettingsFloatOpen: (open: boolean) => void;
   /** Window `id` was (or stopped being) the last part of the app pressed or focused; in use, it comes to the front. */
@@ -1633,6 +1642,11 @@ export interface UIState {
   closeToolDetail: () => void;
   openPersonaDetail: (id: string, options?: { preservePersonaLibrary?: boolean; initialTab?: string }) => void;
   closePersonaDetail: () => void;
+  /**
+   * The open card editor follows the card's library (#10015, D4c): a card filed in the other library swaps to that
+   * library's editor in place, with no history entry, so Back doesn't return to an editor that can't hold it.
+   */
+  routeCardEditorToLibrary: (id: string, library: "character" | "persona") => void;
   openRegexDetail: (
     id: string,
     options?: {
@@ -2076,6 +2090,9 @@ export function pickSyncedSettings(state: UIState) {
   return {
     libraryManualOrders: state.libraryManualOrders,
     showHomeBrowserAddressBar: state.showHomeBrowserAddressBar,
+    compactAppHeader: state.compactAppHeader,
+    hiddenHomeTabIds: state.hiddenHomeTabIds,
+    homeTabOrder: state.homeTabOrder,
     sidebarOpen: state.sidebarOpen,
     sidebarWidth: state.sidebarWidth,
     rightPanelWidth: state.rightPanelWidth,
@@ -2252,6 +2269,7 @@ export function pickSyncedSettings(state: UIState) {
     connectionsCollapsed: state.connectionsCollapsed,
     showCostBadges: state.showCostBadges,
     connectionsGroupBy: state.connectionsGroupBy,
+    connectionsPanelTab: state.connectionsPanelTab,
     connectionPanelSort: state.connectionPanelSort,
     chatSettingsMoveTipDismissed: state.chatSettingsMoveTipDismissed,
     chatWindowIntroDismissed: state.chatWindowIntroDismissed,
@@ -2348,12 +2366,6 @@ export const SIDEBAR_PANEL_FLOAT: PanelFloat = Object.freeze({
   zone: null,
   dockWidth: null,
 });
-
-/** The side the sidebar panel was on, from its rectangle: the first float docks there. */
-function sidebarDockSide(rect: FloatRect): DockSide {
-  const width = typeof window === "undefined" ? 0 : window.innerWidth;
-  return width > 0 && rect.left + rect.width / 2 < width / 2 ? "left" : "right";
-}
 
 /** Floating panels need a computer-sized screen, like Prof. Mari's (#10004). */
 export const PANEL_FLOAT_MEDIA = "(min-width: 1024px)";
@@ -2487,6 +2499,57 @@ export function selectOneSidebarOpen(state: Pick<UIState, "sidebarOpen" | "sideb
   return state.rightPanelOpen || selectSidebarShown(state);
 }
 
+/**
+ * Whether the Home surface (Home page or an open Home browser experience) is visible and uncovered.
+ * Shared by TopBar and HomeBrowserHub so the compact header host and its app menu stay in lockstep.
+ */
+export function selectIsHomeSurfaceVisible(
+  state: Pick<
+    UIState,
+    | "sidebarOpen"
+    | "sidebarHiddenForFight"
+    | "rightPanelOpen"
+    | "characterDetailId"
+    | "lorebookDetailId"
+    | "presetDetailId"
+    | "profileDetailId"
+    | "connectionDetailId"
+    | "agentDetailId"
+    | "toolDetailId"
+    | "personaDetailId"
+    | "regexDetailId"
+    | "botBrowserOpen"
+    | "gameAssetsBrowserOpen"
+    | "characterLibraryOpen"
+    | "agentCatalogOpen"
+    | "noodleOpen"
+    | "spatialMapDetailChatId"
+  >,
+  activeChatId: string | null,
+  mobileOverlayMode: boolean,
+): boolean {
+  const isMobileOverlayActive = mobileOverlayMode && (selectSidebarShown(state) || state.rightPanelOpen);
+  return (
+    !activeChatId &&
+    !isMobileOverlayActive &&
+    !state.characterDetailId &&
+    !state.lorebookDetailId &&
+    !state.presetDetailId &&
+    !state.profileDetailId &&
+    !state.connectionDetailId &&
+    !state.agentDetailId &&
+    !state.toolDetailId &&
+    !state.personaDetailId &&
+    !state.regexDetailId &&
+    !state.botBrowserOpen &&
+    !state.gameAssetsBrowserOpen &&
+    !state.characterLibraryOpen &&
+    !state.agentCatalogOpen &&
+    !state.noodleOpen &&
+    !state.spatialMapDetailChatId
+  );
+}
+
 /** The one sidebar's width: both stored widths are kept equal, the panel's first as it always was. */
 export function selectSharedSidebarWidth(state: Pick<UIState, "sidebarWidth" | "rightPanelWidth">) {
   return Math.max(
@@ -2579,6 +2642,9 @@ export function pickPersistedUIState(current: UIState) {
   return {
     connectionTestFailures: state.connectionTestFailures,
     showHomeBrowserAddressBar: state.showHomeBrowserAddressBar,
+    compactAppHeader: state.compactAppHeader,
+    hiddenHomeTabIds: state.hiddenHomeTabIds,
+    homeTabOrder: state.homeTabOrder,
     sidebarOpen: state.sidebarOpen,
     sidebarWidth: state.sidebarWidth,
     // A floating panel never reopens as the sidebar: after a narrow-screen fallback it would come back docked.
@@ -2825,6 +2891,7 @@ export function pickPersistedUIState(current: UIState) {
     recentModelPicks: state.recentModelPicks,
     showCostBadges: state.showCostBadges,
     connectionsGroupBy: state.connectionsGroupBy,
+    connectionsPanelTab: state.connectionsPanelTab,
     connectionPanelSort: state.connectionPanelSort,
     chatSettingsMoveTipDismissed: state.chatSettingsMoveTipDismissed,
     chatWindowIntroDismissed: state.chatWindowIntroDismissed,
@@ -2877,6 +2944,17 @@ export const useUIStore = create<UIState>()(
       return {
         settingsSyncReady: false,
         showHomeBrowserAddressBar: true,
+        compactAppHeader: false,
+        hiddenHomeTabIds: [],
+        homeTabOrder: [],
+        setHomeTabOrder: (ids) => set({ homeTabOrder: normalizePanelStringArray(ids) }),
+        toggleHomeTabPin: (id) =>
+          set((state) => ({
+            hiddenHomeTabIds: state.hiddenHomeTabIds.includes(id)
+              ? state.hiddenHomeTabIds.filter((hiddenId) => hiddenId !== id)
+              : normalizePanelStringArray([...state.hiddenHomeTabIds, id]),
+          })),
+        setCompactAppHeader: (compactAppHeader) => set({ compactAppHeader }),
         sidebarOpen: true,
         sidebarHiddenForFight: false,
         sidebarWidth: 320,
@@ -3218,6 +3296,7 @@ export const useUIStore = create<UIState>()(
         recentModelPicks: [],
         showCostBadges: true,
         connectionsGroupBy: "connection",
+        connectionsPanelTab: "accounts" as ConnectionsPanelTab,
         connectionPanelSort: "name-asc",
         chatSettingsMoveTipDismissed: false,
         chatWindowIntroDismissed: false,
@@ -3355,13 +3434,23 @@ export const useUIStore = create<UIState>()(
           }),
         // Device pages live inside the Connections panel, not on the connection editor surface, so they open here.
         openConnectionsPanelPage: (key) =>
-          set(() => {
+          set((state) => {
             dismissChatFloatingUiForMobilePanel(true);
+            const baseKey = key.split("#")[0];
+            const nextTab: ConnectionsPanelTab =
+              baseKey === "jobs"
+                ? "jobs"
+                : baseKey?.startsWith("device:")
+                  ? "builtin"
+                  : baseKey === "other"
+                    ? "accounts"
+                    : state.connectionsPanelTab;
             return {
               rightPanelOpen: true,
               rightPanel: "connections" as Panel,
               sidebarOpen: false,
               sidebarHiddenForFight: false,
+              connectionsPanelTab: nextTab,
               connectionsPanelPage: key,
             };
           }),
@@ -3469,20 +3558,14 @@ export const useUIStore = create<UIState>()(
               dockWidth: typeof width === "number" && Number.isFinite(width) ? Math.round(width) : null,
             },
           })),
-        setPanelPresentation: (id, presentation, rect) =>
+        setPanelPresentation: (id, presentation) =>
           set((s) => {
-            const place = selectPanelFloat(s, id);
             if (presentation === "float") {
               const fromSidebar = selectPanelInSidebar(s, id);
               return {
-                // The first float docks where the sidebar was, at its width, so nothing jumps; dragged out, it
-                // becomes a window of its own size (no free place saved yet). Later ones open where it was left.
-                ...patchPanelFloat(s, id, {
-                  presentation: "float",
-                  ...(rect &&
-                    !place.rect &&
-                    !place.zone && { zone: sidebarDockSide(rect), dockWidth: Math.round(rect.width) }),
-                }),
+                // #10224: it pops out as a free window, where it was last left free or at its start place
+                // (PanelFloatHosts). Docked at a side, where the sidebar was, it looked as if nothing happened.
+                ...patchPanelFloat(s, id, { presentation: "float", zone: null }),
                 panelFloatOpen: { ...s.panelFloatOpen, [id]: true },
                 ...(fromSidebar &&
                   (id === "chats" ? { sidebarOpen: false } : { rightPanelOpen: false, sidebarOpen: false })),
@@ -3543,7 +3626,7 @@ export const useUIStore = create<UIState>()(
             };
           }),
         returnPanelAside: () => set((s) => (s.panelAside ? asideReturned(s) : s)),
-        setSettingsPresentation: (presentation, rect) => get().setPanelPresentation("settings", presentation, rect),
+        setSettingsPresentation: (presentation) => get().setPanelPresentation("settings", presentation),
         setSettingsFloatOpen: (open) => get().setPanelFloatOpen("settings", open),
         setFloatInUse: (id, inUse) =>
           set((s) => {
@@ -3716,6 +3799,27 @@ export const useUIStore = create<UIState>()(
             };
           }),
         closePersonaDetail: () => set((s) => leaveMainSurface(s, { personaDetailId: null })),
+        routeCardEditorToLibrary: (id, library) =>
+          set((s) => {
+            const open = library === "persona" ? s.characterDetailId : s.personaDetailId;
+            if (open !== id) return {};
+            const libraryFollows = s.characterLibraryOpen;
+            return library === "persona"
+              ? {
+                  characterDetailId: null,
+                  characterDetailInitialTab: null,
+                  personaDetailId: id,
+                  personaDetailInitialTab: null,
+                  ...(libraryFollows ? { cardLibraryKind: "personas" as const, personaLibrarySelectedId: id } : {}),
+                }
+              : {
+                  personaDetailId: null,
+                  personaDetailInitialTab: null,
+                  characterDetailId: id,
+                  characterDetailInitialTab: null,
+                  ...(libraryFollows ? { cardLibraryKind: "characters" as const, characterLibrarySelectedId: id } : {}),
+                };
+          }),
         openRegexDetail: (id, options) =>
           set((s) => ({
             ...enterMainSurface(s, { regexDetailId: id }),
@@ -4145,6 +4249,7 @@ export const useUIStore = create<UIState>()(
           );
           set({
             sidebarSide: "right" as SidebarSide,
+            compactAppHeader: false,
             trackerPanelEnabled: true,
             trackerPanelOpen: false,
             trackerPanelOpenByChatId: {},
@@ -4341,6 +4446,8 @@ export const useUIStore = create<UIState>()(
           set((state) => ({ recentModelPicks: addRecentModelPick(state.recentModelPicks, pick) })),
         setShowCostBadges: (v) => set({ showCostBadges: v }),
         setConnectionsGroupBy: (v) => set({ connectionsGroupBy: v }),
+        setConnectionsPanelTab: (tab) =>
+          set({ connectionsPanelTab: tab === "jobs" || tab === "builtin" ? tab : "accounts" }),
         setConnectionPanelSort: (sort) =>
           set({ connectionPanelSort: sort === "custom" ? sort : normalizeBasicPanelSort(sort) }),
         dismissChatSettingsMoveTip: () => set({ chatSettingsMoveTipDismissed: true }),
@@ -4904,6 +5011,10 @@ export const useUIStore = create<UIState>()(
           persisted.connectionPanelSort === "custom"
             ? "custom"
             : normalizeBasicPanelSort(persisted.connectionPanelSort);
+        persisted.connectionsPanelTab =
+          persisted.connectionsPanelTab === "jobs" || persisted.connectionsPanelTab === "builtin"
+            ? persisted.connectionsPanelTab
+            : "accounts";
         normalizePersistedMainSurface(persisted);
         if (Array.isArray(persisted.recentUserActivities)) {
           persisted.recentUserActivities = persisted.recentUserActivities
@@ -5123,6 +5234,8 @@ export const useUIStore = create<UIState>()(
           chatWidgetPreset: normalizeChatWidgetPreset(persisted.chatWidgetPreset),
           roleplayChatPosition: normalizeRoleplayChatPosition(persisted.roleplayChatPosition),
           sidebarSide: normalizeSidebarSide(persisted.sidebarSide),
+          hiddenHomeTabIds: normalizePanelStringArray(persisted.hiddenHomeTabIds),
+          homeTabOrder: normalizePanelStringArray(persisted.homeTabOrder),
           // One sidebar: a chat list saved open beside a panel (the old two-sidebar layout) gives the panel its place.
           ...(persisted.rightPanelOpen === true && persisted.sidebarOpen === true ? { sidebarOpen: false } : {}),
           roleplayChatWidthPercent: normalizeRoleplayChatWidthPercent(persisted.roleplayChatWidthPercent),

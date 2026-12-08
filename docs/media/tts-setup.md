@@ -46,7 +46,7 @@ Pricing differs in kind, not just amount. Some models bill per second, so a long
 ## Step 1: Add an audio connection
 
 1. Click **Connections** in the top bar, then **Add**. The **Add account** window opens.
-2. Under **Voice**, pick **ElevenLabs** or **PocketTTS**. OpenAI, xAI and NanoGPT voices are set up through their own service tiles.
+2. Under **Voice**, pick **ElevenLabs**, **PocketTTS** or **Own speech server** (see [Your own speech server](#your-own-speech-server)). OpenAI, xAI and NanoGPT voices are set up through their own service tiles.
 3. Enter the key or address and click **Test voice**. A passing test adds the connection.
 
 If you keep several engines, pick the one you want for **Voice** on the **Jobs** page. That is the engine chats and games speak with unless a game pins its own.
@@ -65,7 +65,7 @@ Pick the source, then paste your provider key into **API Key**. To keep an exist
 
 **You will not see a Base URL field for ElevenLabs, NanoGPT, or xAI Voice.** Those services publish one address, so there is nothing to decide. If you do need to reach one through a proxy or a self-hosted gateway, open **Custom endpoint** underneath the source tiles. A connection whose saved address is not the published one opens with that disclosure already expanded, and offers a reset.
 
-OpenAI-compatible and PocketTTS keep the field visible, because the address is the setting that matters for them.
+OpenAI-compatible and PocketTTS keep the field visible, because the address is the setting that matters for them. For OpenAI-compatible, the address can be the server's `/v1` address or its full speech URL ending in `/audio/speech`.
 
 The **Model** field offers a list for ElevenLabs and NanoGPT, which publish one, and is free text elsewhere. **Test connection** checks that the endpoint answers; **Test voice** speaks a sentence through this connection.
 
@@ -100,6 +100,20 @@ Marinara talks to NanoGPT's OpenAI-compatible endpoint, which returns audio dire
 ### PocketTTS is a separate program
 
 PocketTTS is not built into Marinara. Install [the official PocketTTS server](https://github.com/kyutai-labs/pocket-tts) separately and start it with `uvx pocket-tts serve`. Marinara does not download or manage it. The official server uses `http://localhost:8000`. Leave **Address** on that unless you changed the host or port. Marinara detects the official multipart `/tts` API. Custom URLs for the [OpenAI-compatible PocketTTS wrapper](https://github.com/teddybear082/pocket-tts-openai_streaming_server) still work.
+
+### Your own speech server
+
+Use **Own speech server** for a speech server you run that accepts OpenAI's speech format, such as Kokoro or AllTalk. Marinara does not install or start it.
+
+1. Click **Connections** in the top bar, then click **Add**.
+2. Click **Voice** in the type chips, then click **Own speech server**. It has the tag **Self-hosted**.
+3. Type the address in **Server address**. It can be the server's `/v1` address, such as `http://localhost:8880/v1`, or its full speech URL ending in `/audio/speech`.
+4. If the server needs a key, paste it into **API key (optional)**. Click **Connect**.
+5. Where Marinara lists what the server can be used for, tick **Voice**, then click **Done**.
+
+An address that ends in `/audio/speech` is used for speech as you typed it. Any other address gets `/audio/speech` added to its path. A query string, such as `?api-version=2`, stays on every request. The voice list and the model list come from the same server.
+
+If it did not work: an error that says "TTS provider unreachable" means Marinara could not reach the server. Check that the server is running and that **Server address** has the right host and port.
 
 ## Step 3: Choose a voice
 
@@ -288,8 +302,8 @@ These sections are for advanced setups.
 
 ### Game music and sound effects on a compatible audio server
 
-1. In **Connections**, open your **Music & Sound Effects** connection and choose **Custom compatible server** as its service.
-2. Enter the address, key and model for your music or sound-effect server.
+1. In **Connections**, click **Add**, then click **Music** in the type chips, then **Own music server**. Type the **Server address** and key, then click **Connect**. The connection's model editor opens. To change an existing **Music & Sound Effects** connection instead, open it with **Edit model** and choose **Custom compatible server** as its service.
+2. Check the address and key, and enter the model for your music or sound-effect server.
 3. Set **Generation API format** and enter the endpoint paths your server provides. A blank path leaves that capability unavailable.
 4. Turn on **Music generation**, **Sound-effect generation**, or both.
 5. Pick this connection for **Music** or **Sound effects** on the **Jobs** page, or pick it in Game setup or the game's audio settings. Speech stays on the **Voice** job.

@@ -4,7 +4,7 @@ import {
   maskConnectionHeaderSecrets,
   resolveConnectionHeaderPlaceholders,
 } from "../utils/stored-secrets.js";
-import { ttsCatalogHeaders } from "../services/tts/tts-endpoints.js";
+import { openAiVoiceUrl, ttsCatalogHeaders } from "../services/tts/tts-endpoints.js";
 import { z } from "zod";
 import { partialInput, PROVIDERS } from "@marinara-engine/shared";
 import { migrateGenerativeAudioConnections } from "../services/connections/generative-audio-connection-migration.js";
@@ -66,9 +66,11 @@ import {
   normalizeCustomRequestHeaders,
   OUTSIDE_READS_SETTINGS_KEY,
   rankModelMoveCandidates,
+  mayRefreshConnectionMaxContext,
   normalizeVideoGenerationProfile,
   updateConnectionAccountSchema,
   speaksOpenAIChat,
+  chatRequestBaseUrl,
   type AtlasCloudVideoModelSchemaResponse,
   type ConnectionTestAuthErrorCode,
 } from "@marinara-engine/shared";
@@ -503,6 +505,8 @@ export function buildConnectionTestCatalogUrl(
   if (provider === "audio" && (audioSource || "elevenlabs") === "elevenlabs") {
     return `${normalizedBaseUrl.replace(/\/v\d+$/, "")}/v1/models`;
   }
+  // An OpenAI-compatible voice address may be the whole `/audio/speech` endpoint (#10193).
+  if (provider === "audio" && audioSource === "openai") return openAiVoiceUrl(normalizedBaseUrl, modelsEndpoint);
   return `${normalizedBaseUrl}${modelsEndpoint}`;
 }
 
@@ -549,7 +553,7 @@ const accessCheckSchema = z.object({
 
 function normalizeConnectionTestBaseUrl(baseUrl: string, provider: string): string {
   if (provider === "google") return normalizeGoogleGenerativeLanguageBaseUrl(baseUrl);
-  if (provider !== "image_generation") return baseUrl.replace(/\/+$/, "");
+  if (provider !== "image_generation") return chatRequestBaseUrl(provider, baseUrl);
   try {
     return normalizeLoopbackUrl(baseUrl).replace(/\/+$/, "");
   } catch {
@@ -732,8 +736,12 @@ export async function connectionsRoutes(app: FastifyInstance) {
         candidates.slice(index, index + 3).map(async (candidate) => {
           const connection = await storage.getWithKey(candidate.id);
           if (!connection) return;
+          // A context size the user set is never replaced (nor an unrecorded one that is not a fallback).
+          if (!mayRefreshConnectionMaxContext(connection.maxContext, connection.maxContextSource)) return;
           const maxContext = await fetchLocalContextLimit(connection);
-          if (maxContext === null || maxContext === connection.maxContext) return;
+          // The same value still gets recorded as the server's, so later refreshes may keep correcting it.
+          if (maxContext === null) return;
+          if (maxContext === connection.maxContext && connection.maxContextSource === "server") return;
           if (await storage.updateContextIfUnchanged(connection, maxContext)) {
             updated.push(connection.id);
           }
@@ -1444,7 +1452,7 @@ export async function connectionsRoutes(app: FastifyInstance) {
       if (conn.provider === "image_generation" && imageSource === "codex_chatgpt") {
         return { models: [{ id: CODEX_IMAGE_MODEL, name: "GPT Image 2" }] };
       }
-      baseUrl = normalizeConnectionTestBaseUrl(baseUrl, conn.provider);
+      baseUrl = normalizeConnectionTestBaseUrl(baseUrl, decisionVendor ?? conn.provider);
       const lowerBase = baseUrl.toLowerCase();
       const sanitizeProviderBody = (body: string): string => {
         if (body.includes("<html") || body.includes("<!DOCTYPE")) {
@@ -1815,7 +1823,12 @@ export async function connectionsRoutes(app: FastifyInstance) {
       const modelsUrl =
         conn.provider === "google_vertex"
           ? buildGoogleVertexModelUrl(baseUrl, conn.model, "models")
-          : `${baseUrl}${provider?.modelsEndpoint || "/models"}`;
+          : buildConnectionTestCatalogUrl(
+              baseUrl,
+              conn.provider,
+              provider?.modelsEndpoint || "/models",
+              conn.audioSource,
+            );
 
       const res = await safeFetch(modelsUrl, {
         headers: requestHeadersWithDefaultUserAgent(headers),
@@ -1857,11 +1870,14 @@ export async function connectionsRoutes(app: FastifyInstance) {
       const cause = err instanceof Error ? err.cause : undefined;
       const code = isRecord(cause) && typeof cause.code === "string" ? cause.code : undefined;
       const detail = err instanceof Error ? err.message : "Unknown error";
+      const blocked = detail.startsWith("Refused to fetch");
+      const rawFlagName = blocked && err instanceof Error ? (err as { flagName?: unknown }).flagName : undefined;
+      const blockedFlag = typeof rawFlagName === "string" ? rawFlagName : undefined;
       return reply.status(502).send({
         error: `Failed to fetch models: ${detail}${code && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}. The connection is made from the Marinara server; check that the provider is reachable there.`,
         // Nothing answered: the live check reads this instead of guessing from the text.
         // A policy refusal ("Refused to fetch ...") never left the server, so it is not "no answer".
-        ...(detail.startsWith("Refused to fetch") ? { blocked: true } : { unreachable: true }),
+        ...(blocked ? { blocked: true, ...(blockedFlag ? { blockedFlag } : {}) } : { unreachable: true }),
       });
     }
   };
@@ -1962,15 +1978,17 @@ export async function connectionsRoutes(app: FastifyInstance) {
     };
     const discovered = await discoverConnectionModels(conn, sink as unknown as FastifyReply);
     if ((discovered as unknown) === sink) {
-      const body = sink.body as { error?: unknown; unreachable?: boolean; blocked?: boolean } | undefined;
+      const body = sink.body as
+        { error?: unknown; unreachable?: boolean; blocked?: boolean; blockedFlag?: unknown } | undefined;
       const error = String(body?.error ?? "Model list request failed");
       const unreachable = body?.unreachable === true;
       const blocked = body?.blocked === true;
+      const blockedFlag = typeof body?.blockedFlag === "string" ? body.blockedFlag : undefined;
       // The provider's own status is inside the message ("Provider returned 429: ..."); a network failure has none.
       const providerStatus = Number(/returned (\d{3})/.exec(error)?.[1]) || undefined;
       const status = providerStatus ?? (Number(unreachable || blocked ? 0 : sink.code) || undefined);
       const transient = providerStatus === 429 || (providerStatus ?? 0) >= 500;
-      return { ok: false as const, status, error, unreachable, blocked, transient };
+      return { ok: false as const, status, error, unreachable, blocked, blockedFlag, transient };
     }
     return { ok: true as const, ...(discovered as Exclude<typeof discovered, FastifyReply>) };
   };
@@ -2035,6 +2053,7 @@ export async function connectionsRoutes(app: FastifyInstance) {
       error: "No answer in time",
       unreachable: true,
       blocked: false,
+      blockedFlag: undefined as string | undefined,
       transient: false,
     };
     const discovered = await Promise.race([
@@ -2055,6 +2074,7 @@ export async function connectionsRoutes(app: FastifyInstance) {
         // Any HTTP answer means the address is right; no answer means nothing listens there.
         reachable: !discovered.unreachable,
         blocked: discovered.blocked || undefined,
+        blockedFlag: discovered.blocked ? discovered.blockedFlag : undefined,
         transient: discovered.transient || undefined,
         keyOk: apiKey && rejected ? false : null,
         modelCount: null,
@@ -2066,7 +2086,8 @@ export async function connectionsRoutes(app: FastifyInstance) {
     // OpenRouter and NanoGPT list models for any key, so their key has its own check.
     // A model list only proves the key at the provider's own address; a proxy or custom server may ignore keys.
     const defaultUrl = (PROVIDERS[provider as keyof typeof PROVIDERS].defaultBaseUrl || "").replace(/\/+$/, "");
-    let keyOk: boolean | null = apiKey && defaultUrl && baseUrl.replace(/\/+$/, "") === defaultUrl ? true : null;
+    let keyOk: boolean | null =
+      apiKey && defaultUrl && chatRequestBaseUrl(provider, baseUrl) === defaultUrl ? true : null;
     let status: number | null = null;
     const keyCheck = apiKey ? buildKeyCheck(provider, normalizeConnectionTestBaseUrl(baseUrl, provider)) : null;
     if (keyCheck) {
@@ -2580,7 +2601,7 @@ export async function connectionsRoutes(app: FastifyInstance) {
 
     const { PROVIDERS } = await import("@marinara-engine/shared");
     const providerDef = PROVIDERS[conn.provider as keyof typeof PROVIDERS];
-    const baseUrl = (conn.baseUrl || providerDef?.defaultBaseUrl || "").replace(/\/+$/, "");
+    const baseUrl = chatRequestBaseUrl(conn.provider, conn.baseUrl || providerDef?.defaultBaseUrl || "");
 
     // Local subscription/session providers manage their own endpoint, so skip
     // the baseUrl precondition. Every HTTP provider still requires one.

@@ -53,6 +53,10 @@ for (const member of ["replace", "toggle", "remove"]) {
 // The collapsed row reads the character; nothing writes presentCharacters, and
 // no server file learns the metadata key.
 assert.ok(!row.includes("presentCharacters"), "the collapsed row must not touch tracker data");
+// Hiding keeps the value, so a hidden mood shows in the row only in hide mode, as on the cards.
+assert.match(row, /characterTrackerLockKey\(character, characterIndex, "mood"\)/u);
+assert.match(row, /fieldOn\("mood"\) && \(!moodHidden \|\| hideMode\)/u);
+assert.match(panel, /<CollapsedCharacterRow\s+character=\{character\}\s+characterIndex=\{characterIndex\}/u);
 assert.ok(
   !readFileSync(new URL("../../../packages/server/src/routes/generate.routes.ts", import.meta.url), "utf8").includes(
     "trackerCollapsedCharacterKeys",

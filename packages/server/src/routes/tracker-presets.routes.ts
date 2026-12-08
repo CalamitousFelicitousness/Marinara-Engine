@@ -88,6 +88,7 @@ export async function trackerPresetsRoutes(app: FastifyInstance) {
       mode: chat.mode,
       characterIds: readChatCharacterIds(chat.characterIds),
       personaId: chat.personaId ?? null,
+      personaCharacterId: chat.personaCharacterId ?? null,
       chatPresetId: readChatTrackerPresetId(chat.metadata),
       ...(preset ? { preset } : {}),
       includeCharacters: input.characters,

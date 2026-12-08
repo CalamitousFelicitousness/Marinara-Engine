@@ -1,3 +1,5 @@
+import { withChatPersona, mergeCardsById } from "../../lib/chat-cards";
+import { useCardsByIds } from "../../hooks/use-chat-cards";
 import { ChatButtonLayoutSettings } from "./ChatButtonLayoutSettings";
 // ──────────────────────────────────────────────
 // Chat: Settings Drawer — per-chat configuration
@@ -72,6 +74,7 @@ import { FunctionCallingSection } from "./sections/FunctionCallingSection";
 import { GameExtraPromptSection } from "./sections/GameExtraPromptSection";
 import { ImpersonateSection } from "./sections/ImpersonateSection";
 import { LorebooksSection } from "./sections/LorebooksSection";
+import { PresetVariablesSection } from "./sections/PresetVariablesSection";
 import { PromptPresetSection } from "./sections/PromptPresetSection";
 import { SceneInstructionsSection } from "./sections/SceneInstructionsSection";
 import { TranslationSection } from "./sections/TranslationSection";
@@ -92,6 +95,9 @@ import {
   parseGamePresetStorySettings,
   applyGamePresetStorySettings,
   resolveGameViolenceLevel,
+  isStockMarinaraUniversalPreset,
+  chatPlayerCardId,
+  lorebookLinkedToCards,
 } from "@marinara-engine/shared";
 import { cn } from "../../lib/utils";
 import { showConfirmDialog } from "../../lib/app-dialogs";
@@ -254,10 +260,9 @@ interface ChatSettingsDrawerProps {
   /** The Avatars drawer's controls, in chats whose stage can show avatars. */
   avatarLayout?: AvatarLayoutControls;
   onOpenScheduleEditor?: (characterId: string, options?: { initialDay?: string | null }) => void;
+  /** Optional host-managed handler for the Preset Variables modal (used by ChatCommonOverlays). */
+  onOpenChoiceModal?: (presetId: string | null) => void;
 }
-
-const MARINARA_UNIVERSAL_PRESET_NAME = "Marinara's Universal Preset";
-const MARINARA_UNIVERSAL_PRESET_AUTHOR = "Marinara";
 
 // Opening Chat settings read every card's onboarding JSON again; cache it per card object (the
 // query cache keeps a card's identity until it changes), checked against the same data string.
@@ -288,6 +293,7 @@ export function ChatSettingsDrawer({
   onSpriteVisualSettingsChange,
   avatarLayout,
   onOpenScheduleEditor,
+  onOpenChoiceModal,
 }: ChatSettingsDrawerProps) {
   const { t: localizeUi } = useUiTranslation();
   const { t } = useTranslation();
@@ -319,7 +325,7 @@ export function ChatSettingsDrawer({
   const setTrackerPanelEnabled = useUIStore((s) => s.setTrackerPanelEnabled);
   const resetView = useFloatingWindowStore((s) => s.resetView);
 
-  const { data: allCharacters } = useCharacters({ includeBuiltIn: true });
+  const { data: libraryCharacters } = useCharacters({ includeBuiltIn: true });
   const { data: lorebooks } = useLorebooks();
   const { data: presets } = usePresets();
   const { data: defaultPromptPreset } = useDefaultPreset();
@@ -366,12 +372,9 @@ export function ChatSettingsDrawer({
   const { data: currentPromptPresetFull } = usePresetFull(isRoleplayMode ? (chat.promptPresetId ?? null) : null);
   const promptPresetOptionsLoaded = Array.isArray(presets);
   const promptPresetOptions = useMemo(() => (presets ?? []) as PromptPreset[], [presets]);
+  // Found by its key: the built-in preset can be renamed.
   const marinaraUniversalPromptPreset = useMemo(
-    () =>
-      promptPresetOptions.find(
-        (preset) =>
-          preset.name === MARINARA_UNIVERSAL_PRESET_NAME && preset.author === MARINARA_UNIVERSAL_PRESET_AUTHOR,
-      ) ?? null,
+    () => promptPresetOptions.find(isStockMarinaraUniversalPreset) ?? null,
     [promptPresetOptions],
   );
   const fallbackPromptPreset = useMemo(() => {
@@ -429,21 +432,22 @@ export function ChatSettingsDrawer({
   const { data: allPersonas } = usePersonas();
   const { data: agentConfigs } = useAgentConfigs();
   const { data: allChats } = useChats({ refetchOnMount: false });
-  // The chat's own persona is looked up by id below; after its card moved to Characters (#10015) it is no longer in
-  // the persona list, so it is read on its own and added for this chat's lookups (pickers use `allPersonas`).
-  const movedPersonaId =
-    allPersonas && chat.personaId && !allPersonas.some((persona) => persona.id === chat.personaId)
-      ? chat.personaId
-      : null;
-  const { data: movedPersona } = usePersona(movedPersonaId, { inChat: true });
-  const personas = useMemo(
-    () => (movedPersona ? [...(allPersonas ?? []), movedPersona] : (allPersonas ?? [])),
-    [allPersonas, movedPersona],
-  );
+  // The player card from either library (#10015, D5). Only a player in Personas reads as a persona with this chat's
+  // field alternatives: a card moved to Characters must not come back into the Personas list.
+  const playerId = chatPlayerCardId(chat);
+  const personaPlayerId = playerId && allPersonas?.some((persona) => persona.id === playerId) ? playerId : null;
+  const { data: chatPersona } = usePersona(personaPlayerId, { inChat: true });
+  const personas = useMemo(() => withChatPersona(allPersonas, chatPersona), [allPersonas, chatPersona]);
 
   const chatCharIds: string[] = useMemo(
     () => getChatCharacterIds({ characterIds: chat.characterIds }),
     [chat.characterIds],
+  );
+
+  const chatCards = useCardsByIds(chatCharIds, open);
+  const allCharacters = useMemo(
+    () => mergeCardsById(libraryCharacters as Array<{ id: string; data: unknown }> | undefined, chatCards),
+    [libraryCharacters, chatCards],
   );
 
   // Creator-notes card CSS: the current per-chat mode (default "chat"), and
@@ -790,7 +794,7 @@ export function ChatSettingsDrawer({
     [onboardingCardQuestionTargets],
   );
 
-  const chatCharacterCount = allCharacters == null ? chatCharIds.length : chatCharacters.length;
+  const chatCharacterCount = libraryCharacters == null ? chatCharIds.length : chatCharacters.length;
 
   // Memoize character name parsing — avoids repeated JSON.parse per render
   const charInfoMap = useMemo(() => {
@@ -1079,16 +1083,14 @@ export function ChatSettingsDrawer({
         ) &&
         (lorebook.isGlobal ||
           activeLorebookIds.includes(lorebook.id) ||
-          lorebook.characterIds?.some((id) => chatCharIds.includes(id)) ||
-          (lorebook.characterId && chatCharIds.includes(lorebook.characterId)) ||
-          (chat.personaId && lorebook.personaIds?.includes(chat.personaId)) ||
-          (lorebook.personaId && lorebook.personaId === chat.personaId) ||
+          // Linked to the cast or the player by either link list, like the server's scope (#10015, D5).
+          lorebookLinkedToCards(lorebook, [...chatCharIds, playerId]) ||
           (lorebook.chatId && lorebook.chatId === chat.id)),
     );
   }, [
     activeLorebookIds,
     chat.id,
-    chat.personaId,
+    playerId,
     chatCharIds,
     gameLorebookKeeperEnabled,
     gameLorebookKeeperLorebookId,
@@ -1102,13 +1104,24 @@ export function ChatSettingsDrawer({
     hasScopedOrGlobalLorebooks &&
     !currentPromptPresetHasLorebookMarker;
 
-  const [choiceModalPresetId, setChoiceModalPresetId] = useState<string | null>(null);
+  const [localChoiceModalPresetId, setLocalChoiceModalPresetId] = useState<string | null>(null);
+  const setChoiceModalPresetId = onOpenChoiceModal ?? setLocalChoiceModalPresetId;
+  const activeChatIdRef = useRef(chat.id);
+  const presetLookupSeqRef = useRef(0);
+  useEffect(() => {
+    activeChatIdRef.current = chat.id;
+    presetLookupSeqRef.current += 1;
+    setLocalChoiceModalPresetId(null);
+  }, [chat.id]);
   const setPreset = useCallback(
     (presetId: string | null) => {
+      const targetChatId = chat.id;
+      const lookupSeq = (presetLookupSeqRef.current += 1);
       updateChat.mutate(
-        { id: chat.id, promptPresetId: presetId },
+        { id: targetChatId, promptPresetId: presetId },
         {
           onSuccess: async () => {
+            if (activeChatIdRef.current !== targetChatId || presetLookupSeqRef.current !== lookupSeq) return;
             if (!presetId || !isRoleplayMode) {
               setChoiceModalPresetId(null);
               return;
@@ -1116,25 +1129,21 @@ export function ChatSettingsDrawer({
 
             try {
               const presetFull = await api.get<{ choiceBlocks?: unknown[] }>(`/prompts/${presetId}/full`);
+              if (activeChatIdRef.current !== targetChatId || presetLookupSeqRef.current !== lookupSeq) return;
               if ((presetFull.choiceBlocks?.length ?? 0) > 0) {
                 setChoiceModalPresetId(presetId);
               } else {
                 setChoiceModalPresetId(null);
               }
             } catch {
+              if (activeChatIdRef.current !== targetChatId || presetLookupSeqRef.current !== lookupSeq) return;
               setChoiceModalPresetId(null);
             }
           },
         },
       );
     },
-    [chat.id, isRoleplayMode, updateChat],
-  );
-  const assignEditablePresetCopy = useCallback(
-    (presetId: string) => {
-      updateChat.mutate({ id: chat.id, promptPresetId: presetId });
-    },
-    [chat.id, updateChat],
+    [chat.id, isRoleplayMode, setChoiceModalPresetId, updateChat],
   );
 
   const setConnection = (connectionId: string | null) => {
@@ -1294,7 +1303,7 @@ export function ChatSettingsDrawer({
       setOnboardingTemplateId(null);
       if (!personaId) return;
       try {
-        await updateChat.mutateAsync({ id: chat.id, personaId, personaCharacterId: null });
+        await updateChat.mutateAsync({ id: chat.id, playerCardId: personaId });
       } catch {
         toast.error(localizeUi("ui.characters.onboarding.selectFailed"));
         setShowPersonaPicker(true);
@@ -1504,6 +1513,7 @@ export function ChatSettingsDrawer({
     showPersonaPicker,
     setShowPersonaPicker,
     colorPersonaInlineNames,
+    personaPublicFaceEnabled: metadata.personaPublicFaceEnabled === true,
     toggleInlineResourceEditor,
     renderInlineCardEditor,
   };
@@ -1875,7 +1885,6 @@ export function ChatSettingsDrawer({
                     <QuickPresetSectionsEditor
                       presetId={chat.promptPresetId}
                       parentChatHasLorebook={activeLorebooks.length > 0}
-                      onEditableCopyCreated={assignEditablePresetCopy}
                     />
                   </Suspense>
                 ) : null
@@ -1887,6 +1896,18 @@ export function ChatSettingsDrawer({
               onPromptPresetChange={setPreset}
             />
           )}
+
+          {/* Pop-outable Preset Variables section (#10344) */}
+          {modeSettingsSurfaces.promptSettingsSurface === "roleplay" &&
+            !!chat.promptPresetId &&
+            currentPromptPresetHasVariables && (
+              <PresetVariablesSection
+                key={`preset-variables:${chat.id}:${chat.promptPresetId}`}
+                chatId={chat.id}
+                presetId={chat.promptPresetId}
+                existingChoices={metadata.presetChoices ?? {}}
+              />
+            )}
 
           {/* Conversation/Game prompt preset */}
           {modeSettingsSurfaces.promptSettingsSurface === "conversation" && (
@@ -2363,15 +2384,17 @@ export function ChatSettingsDrawer({
         </div>
       </FloatingWindow>
 
-      {/* Choice selection modal for preset variables */}
-      <ChoiceSelectionModal
-        open={isRoleplayMode && !!choiceModalPresetId}
-        onClose={() => setChoiceModalPresetId(null)}
-        presetId={choiceModalPresetId}
-        chatId={chat.id}
-        existingChoices={metadata.presetChoices ?? {}}
-        chatFloatingPanel
-      />
+      {/* Choice selection modal fallback when hosted outside ChatCommonOverlays (e.g. multiplayer) */}
+      {!onOpenChoiceModal && (
+        <ChoiceSelectionModal
+          open={isRoleplayMode && !!localChoiceModalPresetId}
+          onClose={() => setLocalChoiceModalPresetId(null)}
+          presetId={localChoiceModalPresetId}
+          chatId={chat.id}
+          existingChoices={metadata.presetChoices ?? {}}
+          chatFloatingPanel
+        />
+      )}
 
       {/* Create a persona from a card's onboarding questions (#7796). Persona
           questions only: `cards` is empty on purpose, so opening this window in a

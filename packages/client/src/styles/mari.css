@@ -298,6 +298,13 @@ html[data-marinara-effects-paused="true"] .mari-workspace-glow-band::after {
   animation: mari-edge-waver 6s ease-in-out infinite alternate;
 }
 
+/* The omnibar as a modal (her window, or search; GlobalOmnibar sets the flag) covers the bar on a phone and dims and
+   blurs it on a computer, so the line holds still under it: its waver repainted the page beneath her window 60 times
+   a second while she worked (#10139). Her companion and floating windows leave the bar in view, and there it moves. */
+html[data-marinara-omnibar-modal="true"] .mari-topbar-edge-glow[data-state="working"] {
+  animation-play-state: paused;
+}
+
 .mari-topbar-edge-glow[data-state="approval"] {
   opacity: 0.6;
 }
@@ -5526,10 +5533,10 @@ html[data-marinara-effects-paused="true"] .mari-workspace-portrait img {
    the overlay around her lets presses through to the app. */
 [data-component="GlobalOmnibar"][data-pane="mari"][data-mari-float] > .mari-float-panel {
   position: fixed;
-  left: var(--mari-float-left, 12px);
-  top: var(--mari-float-top, 12px);
-  width: var(--mari-float-width, 44rem);
-  height: var(--mari-float-height, 48rem);
+  left: 12px;
+  top: 12px;
+  width: 44rem;
+  height: 48rem;
   max-width: none;
   max-height: none;
   border-radius: 1rem;
@@ -5609,10 +5616,10 @@ html[data-marinara-effects-paused="true"] .mari-workspace-portrait img {
    panel so they sit on its border like theirs; the panel clips its rounded corners. Above her, under nothing. */
 [data-mari-float] > .mari-float-frame {
   position: fixed;
-  left: var(--mari-float-left, 12px);
-  top: var(--mari-float-top, 12px);
-  width: var(--mari-float-width, 44rem);
-  height: var(--mari-float-height, 48rem);
+  left: 12px;
+  top: 12px;
+  width: 44rem;
+  height: 48rem;
   pointer-events: none;
 }
 .mari-float-frame > .mari-window__resize-handle {
@@ -5629,10 +5636,10 @@ html[data-marinara-effects-paused="true"] .mari-workspace-portrait img {
    --mari-float-* rect), so the first zone grows out of her and not out of the screen corner. */
 .mari-float-zone-preview {
   z-index: -1;
-  left: var(--mari-snap-zone-left, var(--mari-float-left, 0));
-  top: var(--mari-snap-zone-top, var(--mari-float-top, 0));
-  width: var(--mari-snap-zone-width, var(--mari-float-width, 0));
-  height: var(--mari-snap-zone-height, var(--mari-float-height, 0));
+  left: var(--mari-snap-zone-left, 0);
+  top: var(--mari-snap-zone-top, 0);
+  width: var(--mari-snap-zone-width, 0);
+  height: var(--mari-snap-zone-height, 0);
 }
 
 @media (prefers-reduced-motion: reduce) {

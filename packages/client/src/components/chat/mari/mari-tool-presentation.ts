@@ -11,6 +11,7 @@ import {
 
 import { isWorkspaceTraceItem } from "../../../lib/mari-referenced-resources";
 import { isLookStep } from "../../../lib/mari-work-timeline";
+import { translate } from "../../../localization/i18n";
 import { toMessageExtra } from "./mari-chat-helpers";
 
 /**
@@ -816,8 +817,12 @@ function summarizeShellCommand(command: string) {
  * different name first.
  */
 function appDataSubject(tool: WorkspaceToolCall, input: Record<string, unknown> | null): string | null {
-  // A list's first record is not its subject; a list or search is only "about" what she searched for.
-  const single = typeof input?.action === "string" && /\.get(Entry)?$/u.test(input.action);
+  // A list's first record is not its subject; a list or search is only "about" what she searched for. A read of
+  // part of a card (character.wardrobe.get, character.alternatives.get) lists outfits or chats, not the card, so
+  // only a read of a whole record (character.get, lorebook.getEntry or its aliases lorebook.entry.get and
+  // lorebook.entries.get) takes its name from the output.
+  const single =
+    typeof input?.action === "string" && /^[^.]+\.(?:get|getEntry|entry\.get|entries\.get)$/u.test(input.action);
   const named = single && tool.output?.match(/"(?:name|title)"\s*:\s*"((?:[^"\\]|\\.){1,80})"/u)?.[1];
   if (named) return named.replace(/\\(.)/gu, "$1");
   const asked = input?.query ?? input?.name ?? input?.search;
@@ -916,6 +921,8 @@ export function inferToolPresentation(tool: WorkspaceToolCall): ToolPresentation
       "chat.get": "Reading chat",
       // UX-17: was the raw action, "Read chat diagnose".
       "chat.diagnose": "Checking the last reply",
+      // #10220: was the raw action, "Reading chat effective".
+      "chat.effective": translate("mari.workCard.step.chatEffective"),
       "chat.messages": "Reading recent messages",
       "chat.updateMessage": "Fixing a reply",
       "character.get": "Reading character",

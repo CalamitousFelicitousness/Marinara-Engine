@@ -38,6 +38,7 @@ import {
   useUIStore,
   type UIState,
 } from "../../stores/ui.store";
+import { zapInto, zapReducedMotion } from "../../lib/zap-home";
 import { floatDockSpace, writeFloatZonePreview } from "./FloatZonePreview";
 import { WindowResizeGrip, isWindowResizeCorner } from "./WindowResizeGrip";
 
@@ -269,16 +270,39 @@ export const readFloatView = (): FloatView => ({
   top: document.querySelector('[data-component="TopBar"]')?.getBoundingClientRect().bottom ?? 0,
 });
 
+/**
+ * The panel and the resize frame, which are drawn where the host's rectangle says. The rectangle is written on these
+ * inline, not as custom properties on the host: a custom property is inherited by everything under the host, so each
+ * move restyled the whole window (Prof. Mari's thread, in Firefox) and the drag slowed as the thread grew.
+ */
+const DRAWN_BOXES =
+  ":scope > .mari-snap-float__panel, :scope > .mari-float-panel, :scope > .mari-snap-float__frame, :scope > .mari-float-frame";
+
+/**
+ * The boxes each host's rectangle was written on. A box can stop matching `DRAWN_BOXES` before it is cleared (Prof.
+ * Mari's panel loses `mari-float-panel` in the same commit that stops her floating), so clearing goes by this list.
+ */
+const writtenBoxes = new WeakMap<HTMLElement, Set<HTMLElement>>();
+
 function writeRect(host: HTMLElement | null, rect: FloatRect) {
   if (!host) return;
-  host.style.setProperty("--mari-float-left", `${rect.left}px`);
-  host.style.setProperty("--mari-float-top", `${rect.top}px`);
-  host.style.setProperty("--mari-float-width", `${rect.width}px`);
-  host.style.setProperty("--mari-float-height", `${rect.height}px`);
+  const written = writtenBoxes.get(host) ?? new Set<HTMLElement>();
+  writtenBoxes.set(host, written);
+  for (const box of host.querySelectorAll<HTMLElement>(DRAWN_BOXES)) {
+    written.add(box);
+    box.style.left = `${rect.left}px`;
+    box.style.top = `${rect.top}px`;
+    box.style.width = `${rect.width}px`;
+    box.style.height = `${rect.height}px`;
+  }
 }
 
 function clearRect(host: HTMLElement | null) {
-  for (const name of ["left", "top", "width", "height"]) host?.style.removeProperty(`--mari-float-${name}`);
+  if (!host) return;
+  for (const box of writtenBoxes.get(host) ?? []) {
+    for (const name of ["left", "top", "width", "height"]) box.style.removeProperty(name);
+  }
+  writtenBoxes.delete(host);
 }
 
 /** Where a snapping window is: its free rectangle, the zone it snapped to, and its side dock's width. */
@@ -294,7 +318,7 @@ export interface SnapFloatOptions {
   limits: FloatLimits;
   /** Floating and shown: only then is its rectangle written and its dock reserved. */
   active: boolean;
-  /** The element its rectangle is written on, as `--mari-float-left/top/width/height`. */
+  /** The element whose panel and resize frame (its direct children) are drawn at its rectangle. */
   hostRef: RefObject<HTMLElement | null>;
   /** Its place as the store holds it (subscribed, so a change redraws it). */
   place: SnapFloatPlace;
@@ -340,6 +364,11 @@ export interface SnapFloatOptions {
   presence?: {
     exiting: boolean;
     onExited: () => void;
+    /**
+     * Its top-bar button while it is on screen (#10240): closed, the window zaps into it (lib/zap-home) instead of
+     * sliding or fading out. Read when it starts to close.
+     */
+    home?: () => HTMLElement | null;
   };
 }
 
@@ -612,11 +641,16 @@ export function useSnapFloat({
     const done = () => presenceRef.current?.onExited();
     if (!panel || prefersReducedMotion()) return done();
     const docked = zone === "left" || zone === "right";
-    const exit = panel.animate([awayFrame(zone, outside)], {
-      duration: docked ? DOCK_SLIDE_MS : FREE_OUT_MS,
-      easing: docked ? DOCK_SLIDE_EASE : "cubic-bezier(0.4, 0, 1, 1)",
-      fill: "forwards",
-    });
+    // #10240: with its button on screen, it zaps into it, docked or free; the room a dock gave back opens meanwhile.
+    // Reduce Ambient Animations & Effects keeps the plain exit.
+    const home = zapReducedMotion() ? null : (presenceRef.current?.home?.() ?? null);
+    const exit = home
+      ? zapInto(panel, home, layoutBox(panel))
+      : panel.animate([awayFrame(zone, outside)], {
+          duration: docked ? DOCK_SLIDE_MS : FREE_OUT_MS,
+          easing: docked ? DOCK_SLIDE_EASE : "cubic-bezier(0.4, 0, 1, 1)",
+          fill: "forwards",
+        });
     exitRef.current = exit;
     // Cancelled (reopened mid-exit): it stays. Finished, it is gone, and the next opening starts from away again.
     exit.finished.then(

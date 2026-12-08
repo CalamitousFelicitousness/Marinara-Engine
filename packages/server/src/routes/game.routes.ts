@@ -4141,6 +4141,16 @@ type GameLorebookKeeperRunResult =
   | { status: "failed"; lorebookId: string | null; error: string; rawJson?: string }
   | { status: "skipped"; reason: string };
 
+/** A Game chat's own cards: its cast and its stored party, which may hold cards from either library. */
+function gameChatCardIds(chat: { characterIds?: unknown }, meta: Record<string, unknown>): string[] {
+  const party = Array.isArray(meta.gamePartyCharacterIds)
+    ? (meta.gamePartyCharacterIds as unknown[]).filter(
+        (id): id is string => typeof id === "string" && id.trim().length > 0,
+      )
+    : [];
+  return Array.from(new Set([...parseChatCharacterIds(chat.characterIds), ...party]));
+}
+
 function parseChatCharacterIds(value: unknown): string[] {
   if (Array.isArray(value)) return value.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
   if (typeof value !== "string" || !value.trim()) return [];
@@ -4320,7 +4330,8 @@ async function resolveGameLorebookKeeperPartyNames(
       );
   if (partyIds.length === 0) return [];
 
-  const characterRows = await createCharactersStorage(app.db).list();
+  // By id: a party member moved to the persona library keeps its name here (#10015, D4c).
+  const characterRows = await createCharactersStorage(app.db).getByIds(partyIds.filter((id) => !isPartyNpcId(id)));
   const characterNameById = new Map<string, string>();
   for (const row of characterRows as Array<{ id: string; data?: unknown }>) {
     const data = parseStoredJson<Record<string, unknown>>(row.data);
@@ -4811,7 +4822,7 @@ function normalizeJournalMatch(value: string): string {
   return value.toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-type SceneAssetNpcCandidate = {
+export type SceneAssetNpcCandidate = {
   name: string;
   description: string;
   gender?: string | null;
@@ -4819,8 +4830,10 @@ type SceneAssetNpcCandidate = {
   avatarUrl?: string | null;
 };
 
-type SceneAssetNpcAvatarEntry = SceneAssetNpcCandidate & {
+export type SceneAssetNpcAvatarEntry = SceneAssetNpcCandidate & {
   avatarUrl: string;
+  /** Where the scene is; a new or blank journal entry takes it as the NPC's location. */
+  location?: string | null;
 };
 
 const NARRATION_NPC_SPEECH_VERB_PATTERN =
@@ -4877,6 +4890,19 @@ function buildNpcAvatarUrl(chatId: string, name: string): string | null {
 
 function optionalTrimmedString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** A Character Tracker row's field: top-level, or a custom field of that name (where the packaged tracker keeps it). */
+function trackerRowField(row: Record<string, unknown> | null | undefined, key: string): string | null {
+  if (!row) return null;
+  const direct = optionalTrimmedString(row[key]);
+  if (direct) return direct.slice(0, 80);
+  const custom = row.customFields;
+  if (!custom || typeof custom !== "object" || Array.isArray(custom)) return null;
+  for (const [name, value] of Object.entries(custom as Record<string, unknown>)) {
+    if (name.trim().toLowerCase() === key) return optionalTrimmedString(value)?.slice(0, 80) ?? null;
+  }
+  return null;
 }
 
 function normalizePortraitAppearancePart(value: string): string {
@@ -5126,7 +5152,48 @@ function buildSceneAssetNpcCandidates(
   return [...candidates.values()];
 }
 
-function upsertGameNpcAvatarEntries(currentNpcs: GameNpc[], avatarEntries: SceneAssetNpcAvatarEntry[]): GameNpc[] {
+/**
+ * What generate-assets saves for each portrait it made. A request often has only a name (a portrait asked for from
+ * the narration), so who the NPC is comes from the saved NPC, else the Character Tracker's row for them. The scene's
+ * location goes to an NPC new to the list or one in the scene now, never to a known NPC redrawn from elsewhere.
+ */
+export function buildGeneratedNpcAvatarEntries(args: {
+  generatedAvatars: Array<{ name: string; avatarUrl: string }>;
+  requested: Array<{ name: string; description?: string | null; gender?: string | null; pronouns?: string | null }>;
+  currentNpcs: GameNpc[];
+  presentCharacters: Array<Record<string, unknown>>;
+  sceneLocation: unknown;
+}): SceneAssetNpcAvatarEntry[] {
+  return args.generatedAvatars.map((generatedAvatar) => {
+    const candidate = args.requested.find(
+      (npc) => normalizeJournalMatch(npc.name) === normalizeJournalMatch(generatedAvatar.name),
+    );
+    const metadataNpc = findNpcRecordByName(args.currentNpcs, generatedAvatar.name);
+    const presentCharacter = findRecordByName(args.presentCharacters, generatedAvatar.name);
+    return {
+      ...generatedAvatar,
+      description:
+        candidate?.description?.trim() ||
+        metadataNpc?.description ||
+        optionalTrimmedString(presentCharacter?.appearance) ||
+        "",
+      gender:
+        optionalTrimmedString(candidate?.gender) ??
+        optionalTrimmedString(metadataNpc?.gender) ??
+        trackerRowField(presentCharacter, "gender"),
+      pronouns:
+        optionalTrimmedString(candidate?.pronouns) ??
+        optionalTrimmedString(metadataNpc?.pronouns) ??
+        trackerRowField(presentCharacter, "pronouns"),
+      location: presentCharacter || !metadataNpc ? optionalTrimmedString(args.sceneLocation) : null,
+    };
+  });
+}
+
+export function upsertGameNpcAvatarEntries(
+  currentNpcs: GameNpc[],
+  avatarEntries: SceneAssetNpcAvatarEntry[],
+): GameNpc[] {
   if (avatarEntries.length === 0) return currentNpcs;
 
   const sanitizedCurrentNpcs = sanitizeGameNpcAvatarUrls(currentNpcs);
@@ -5154,6 +5221,10 @@ function upsertGameNpcAvatarEntries(currentNpcs: GameNpc[], avatarEntries: Scene
       if (!nextNpc.pronouns && entry.pronouns) {
         nextNpc = { ...nextNpc, pronouns: entry.pronouns };
       }
+      const entryLocation = entry.location?.trim();
+      if (entryLocation && !nextNpc.location?.trim()) {
+        nextNpc = { ...nextNpc, location: entryLocation };
+      }
 
       if (nextNpc !== existing) {
         nextNpcs[existingIndex] = nextNpc;
@@ -5162,18 +5233,20 @@ function upsertGameNpcAvatarEntries(currentNpcs: GameNpc[], avatarEntries: Scene
       continue;
     }
 
+    // A full entry, like the ones setup makes: a portrait is often how an NPC met mid-session first
+    // reaches the journal, and nothing else comes back later to fill a bare one in.
     nextNpcs.push({
-      id: buildGameNpcId(entry.name),
+      id: randomUUID(),
       name: entry.name,
       emoji: "👤",
       description: entry.description,
-      location: "",
+      ...(entry.description ? { descriptionSource: "narration" as const } : {}),
+      gender: entry.gender ?? null,
+      pronouns: entry.pronouns ?? null,
+      location: entry.location?.trim() || "",
       reputation: 0,
       notes: [],
       avatarUrl: entry.avatarUrl,
-      gender: entry.gender,
-      pronouns: entry.pronouns,
-      descriptionSource: entry.description ? "narration" : undefined,
     });
     changed = true;
   }
@@ -7128,6 +7201,14 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
       gameSystemPrompt,
       gameSpecialInstructions,
     };
+    // Only a card from Personas plays a Game (#10015, D5): the picker offers only those, so a card from Characters
+    // here is a stale or hand-made setup. A missing card is no player, as before.
+    if (setupConfig.personaId) {
+      const playerCard = await createCharactersStorage(app.db).getById(setupConfig.personaId);
+      if (playerCard && playerCard.library !== "persona") {
+        return rejectGenerationOutput(reply, 400, { error: "Only a card from Personas can be the Game player." });
+      }
+    }
     const chats = createChatsStorage(app.db);
     const connectionStorage = createConnectionsStorage(app.db);
 
@@ -10039,7 +10120,9 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
 
     const requestedName = input.characterName.trim();
     const requestedLookup = normalizeCharacterLookupName(requestedName);
-    const allCharacters = await chars.list();
+    const chatCharacterIds = parseChatCharacterIds(chat.characterIds);
+    // The library plus the chat's own cards: a cast card moved to Personas is still recognised (#10015, D4c).
+    const allCharacters = await chars.listIncluding(chatCharacterIds);
     const parsedCharacters = allCharacters.flatMap((row) => {
       try {
         const data = (typeof row.data === "string" ? JSON.parse(row.data) : row.data) as Record<string, any>;
@@ -10051,15 +10134,6 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
       }
     });
 
-    let chatCharacterIds: string[] = [];
-    try {
-      chatCharacterIds =
-        typeof chat.characterIds === "string"
-          ? ((JSON.parse(chat.characterIds) as string[]) ?? [])
-          : ((chat.characterIds as string[]) ?? []);
-    } catch {
-      chatCharacterIds = [];
-    }
     // An Experience's companions (1.347): one the party takes in joins with their sheet. While the
     // Experience has companions, only they (and the player's own library characters) may join.
     const companions = await gameCompanions(app.db, chat.id, meta);
@@ -10433,7 +10507,8 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
       throw new Error("There are no party members to remove");
     }
 
-    const allCharacters = await chars.list();
+    // By id: a party member moved to the persona library is still in the party (#10015, D4c).
+    const allCharacters = await chars.getByIds(currentPartyIds);
     const charactersById = new Map(
       allCharacters.flatMap((row) => {
         try {
@@ -10923,12 +10998,28 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
       throw new Error("Failed to parse map from AI response");
     }
 
-    const meta = parseMeta(chat.metadata);
-    const existingMaps = getGameMapsFromMeta(meta);
-    const mapWithId = ensureGameMapId(map, existingMaps);
-    const mapMeta = withActiveGameMapMeta({ ...meta, gameMaps: existingMaps }, mapWithId);
-    const hydratedMeta = await buildHydratedGameMeta(chatId, mapMeta);
-    await chats.updateMetadata(chatId, hydratedMeta);
+    // #10341: the model call above can take a while, and the chat may be saved in the meantime (a Chat
+    // Settings change, a move on another map). Add the map to the chat's metadata as it is NOW, inside the
+    // per-chat metadata queue, instead of writing back the copy read before the call.
+    let mapWithId: GameMap = map;
+    const saved = await chats.patchMetadata(chatId, async (current) => {
+      const existingMaps = getGameMapsFromMeta(current);
+      mapWithId = ensureGameMapId(map, existingMaps);
+      const hydrated = await buildHydratedGameMeta(
+        chatId,
+        withActiveGameMapMeta({ ...current, gameMaps: existingMaps }, mapWithId),
+      );
+      // Only the keys adding a map and hydrating can change, so the rest of the chat stays as it is now.
+      return {
+        gameMap: hydrated.gameMap,
+        gameMaps: hydrated.gameMaps,
+        activeGameMapId: hydrated.activeGameMapId,
+        gameJournal: hydrated.gameJournal,
+        gameNpcs: hydrated.gameNpcs,
+      };
+    });
+    if (!saved) throw new Error("Chat not found");
+    const hydratedMeta = parseMeta(saved.metadata);
 
     return {
       map: (hydratedMeta.gameMap as GameMap) ?? mapWithId,
@@ -10942,59 +11033,70 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
     const { chatId, position, mapId } = gameRouteMapMoveSchema.parse(req.body);
     const chats = createChatsStorage(app.db);
 
-    const chat = await chats.getById(chatId);
-    if (!chat) throw new Error("Chat not found");
+    // #10341: read, change and write the map inside the per-chat metadata queue, so a save that lands in
+    // between (Chat Settings, a map being generated) is not overwritten with an older copy of the chat.
+    let movedMap: GameMap | null = null;
+    const saved = await chats.patchMetadata(chatId, async (current) => {
+      const maps = getGameMapsFromMeta(current);
+      const targetMapId =
+        mapId ?? (current.activeGameMapId as string | null) ?? getGameMapId(current.gameMap as GameMap);
+      const map =
+        maps.find((entry, index) => getGameMapId(entry, index) === targetMapId) ?? (current.gameMap as GameMap | null);
+      if (!map) throw new Error("No map exists for this game");
 
-    const meta = parseMeta(chat.metadata);
-    const maps = getGameMapsFromMeta(meta);
-    const targetMapId = mapId ?? (meta.activeGameMapId as string | null) ?? getGameMapId(meta.gameMap as GameMap);
-    const map =
-      maps.find((entry, index) => getGameMapId(entry, index) === targetMapId) ?? (meta.gameMap as GameMap | null);
-    if (!map) throw new Error("No map exists for this game");
+      const updatedMap = { ...map, partyPosition: position };
 
-    const updatedMap = { ...map, partyPosition: position };
-
-    if (map.type === "grid" && typeof position === "object" && "x" in position) {
-      const cells = [...(map.cells || [])];
-      const cellIdx = cells.findIndex((c) => c.x === position.x && c.y === position.y);
-      if (cellIdx !== -1) {
-        cells[cellIdx] = { ...cells[cellIdx]!, discovered: true };
-        updatedMap.cells = cells;
+      if (map.type === "grid" && typeof position === "object" && "x" in position) {
+        const cells = [...(map.cells || [])];
+        const cellIdx = cells.findIndex((c) => c.x === position.x && c.y === position.y);
+        if (cellIdx !== -1) {
+          cells[cellIdx] = { ...cells[cellIdx]!, discovered: true };
+          updatedMap.cells = cells;
+        }
+      } else if (map.type === "node" && typeof position === "string") {
+        const nodes = [...(map.nodes || [])];
+        const nodeIdx = nodes.findIndex((n) => n.id === position);
+        if (nodeIdx !== -1) {
+          nodes[nodeIdx] = { ...nodes[nodeIdx]!, discovered: true };
+          updatedMap.nodes = nodes;
+        }
       }
-    } else if (map.type === "node" && typeof position === "string") {
-      const nodes = [...(map.nodes || [])];
-      const nodeIdx = nodes.findIndex((n) => n.id === position);
-      if (nodeIdx !== -1) {
-        nodes[nodeIdx] = { ...nodes[nodeIdx]!, discovered: true };
-        updatedMap.nodes = nodes;
-      }
-    }
 
-    // Resolve the destination's label so hydration's location-derived reconciliation
-    // (syncGameMapMetaPartyPosition + reconcileJournal) runs against the explicit move
-    // instead of the stale snapshot location.
-    const explicitLocation =
-      typeof position === "string"
-        ? (updatedMap.nodes?.find((node) => node.id === position)?.label ?? position)
-        : (updatedMap.cells?.find((cell) => cell.x === position.x && cell.y === position.y)?.label ?? null);
+      // Resolve the destination's label so hydration's location-derived reconciliation
+      // (syncGameMapMetaPartyPosition + reconcileJournal) runs against the explicit move
+      // instead of the stale snapshot location.
+      const explicitLocation =
+        typeof position === "string"
+          ? (updatedMap.nodes?.find((node) => node.id === position)?.label ?? position)
+          : (updatedMap.cells?.find((cell) => cell.x === position.x && cell.y === position.y)?.label ?? null);
 
-    const hydratedMeta = await buildHydratedGameMeta(chatId, withActiveGameMapMeta(meta, updatedMap), {
-      explicitLocation,
+      const hydratedMeta = await buildHydratedGameMeta(chatId, withActiveGameMapMeta(current, updatedMap), {
+        explicitLocation,
+      });
+      // syncGameMapMetaPartyPosition matches by label across all maps, so a label collision
+      // could leave hydratedMeta.gameMap pointing at a different map than the one the client
+      // clicked within. Anchor finalMap to the hydrated copy of the target map (falling back
+      // to updatedMap) and re-apply the exact chosen position so the response stays consistent
+      // with the user's click.
+      const hydratedMaps = getGameMapsFromMeta(hydratedMeta);
+      const hydratedTargetMap =
+        hydratedMaps.find((entry, index) => getGameMapId(entry, index) === targetMapId) ?? updatedMap;
+      const finalMap: GameMap = { ...hydratedTargetMap, partyPosition: position };
+      movedMap = finalMap;
+      const moved = withActiveGameMapMeta(hydratedMeta, finalMap);
+      return {
+        gameMap: moved.gameMap,
+        gameMaps: moved.gameMaps,
+        activeGameMapId: moved.activeGameMapId,
+        gameJournal: moved.gameJournal,
+        gameNpcs: moved.gameNpcs,
+      };
     });
-    // syncGameMapMetaPartyPosition matches by label across all maps, so a label collision
-    // could leave hydratedMeta.gameMap pointing at a different map than the one the client
-    // clicked within. Anchor finalMap to the hydrated copy of the target map (falling back
-    // to updatedMap) and re-apply the exact chosen position so the response stays consistent
-    // with the user's click.
-    const hydratedMaps = getGameMapsFromMeta(hydratedMeta);
-    const hydratedTargetMap =
-      hydratedMaps.find((entry, index) => getGameMapId(entry, index) === targetMapId) ?? updatedMap;
-    const finalMap: GameMap = { ...hydratedTargetMap, partyPosition: position };
-    const finalMeta = withActiveGameMapMeta(hydratedMeta, finalMap);
-    await chats.updateMetadata(chatId, finalMeta);
+    if (!saved) throw new Error("Chat not found");
+    const finalMeta = parseMeta(saved.metadata);
 
     return {
-      map: (finalMeta.gameMap as GameMap) ?? finalMap,
+      map: (finalMeta.gameMap as GameMap) ?? movedMap,
       maps: getGameMapsFromMeta(finalMeta),
       activeGameMapId: (finalMeta.activeGameMapId as string | null) ?? getGameMapId(finalMeta.gameMap as GameMap),
     };
@@ -15757,7 +15859,8 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
       const sessionNumber = currentGameSessionNumber(meta);
       if (input.forceIllustration === true || isIllustrationAllowed(meta, approxTurnNumber, sessionNumber)) {
         const charStore = createCharactersStorage(app.db);
-        const allChars = await charStore.list();
+        // The library plus the chat's own cards, so a party member moved to Personas keeps its references.
+        const allChars = await charStore.listIncluding(gameChatCardIds(chat, meta));
         const illustrationCharacterAssets = emptyIllustrationCharacterAssetMaps();
         const resolveAppearance = createIllustrationAppearanceResolver({
           db: app.db,
@@ -16208,7 +16311,8 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
           logger.info("[game/generate-assets] illustration skipped: cooldown active");
         } else {
           const charStore = createCharactersStorage(app.db);
-          const allChars = await charStore.list();
+          // The library plus the chat's own cards, so a party member moved to Personas keeps its references.
+          const allChars = await charStore.listIncluding(gameChatCardIds(chat, meta));
           const illustrationCharacterAssets = emptyIllustrationCharacterAssetMaps();
           const resolveAppearance = createIllustrationAppearanceResolver({
             db: app.db,
@@ -16521,22 +16625,16 @@ export async function gameRoutes(app: FastifyInstance, options: GameRouteOptions
 
         // Persist avatar URLs to NPC list in metadata
         if (generatedNpcAvatars.length > 0) {
-          const avatarEntries: SceneAssetNpcAvatarEntry[] = generatedNpcAvatars.map((generatedAvatar) => ({
-            ...generatedAvatar,
-            ...(() => {
-              const candidate = input.npcsNeedingAvatars?.find(
-                (npc) => normalizeJournalMatch(npc.name) === normalizeJournalMatch(generatedAvatar.name),
-              );
-              const metadataNpc = findNpcRecordByName(currentNpcs, generatedAvatar.name);
-              return {
-                description: candidate?.description?.trim() || metadataNpc?.description || "",
-                gender: candidate?.gender ?? metadataNpc?.gender,
-                pronouns: candidate?.pronouns ?? metadataNpc?.pronouns,
-              };
-            })(),
-          }));
           await chats.patchMetadata(input.chatId, (freshMeta) => {
             const freshNpcs = Array.isArray(freshMeta.gameNpcs) ? (freshMeta.gameNpcs as GameNpc[]) : [];
+            // Built on the NPC list as it is now: one saved while the portraits were drawn is not new.
+            const avatarEntries = buildGeneratedNpcAvatarEntries({
+              generatedAvatars: generatedNpcAvatars,
+              requested: input.npcsNeedingAvatars ?? [],
+              currentNpcs: freshNpcs,
+              presentCharacters,
+              sceneLocation: latestState?.location,
+            });
             const nextNpcs = upsertGameNpcAvatarEntries(freshNpcs, avatarEntries);
             return nextNpcs !== freshNpcs ? { gameNpcs: nextNpcs } : {};
           });

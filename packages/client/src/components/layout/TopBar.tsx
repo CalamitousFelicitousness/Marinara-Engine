@@ -32,13 +32,22 @@ import { createPortal } from "react-dom";
 import { preloadRightPanel } from "./right-panel-panels";
 import { iconPullFor } from "./PanelFloatHost";
 import { useTranslation } from "react-i18next";
-import { selectPanelInSidebar, selectSidebarShown, useUIStore } from "../../stores/ui.store";
+import {
+  isFloatPanel,
+  selectIsHomeSurfaceVisible,
+  selectPanelFloat,
+  selectPanelInSidebar,
+  selectSidebarShown,
+  useUIStore,
+} from "../../stores/ui.store";
+import { zapSidebarHome } from "../../lib/zap-home";
 import { useChatStore } from "../../stores/chat.store";
 import { cn } from "../../lib/utils";
 import { SpotifyMiniPlayer } from "../spotify/SpotifyMiniPlayer";
 import { YouTubePlayer } from "../chat/YouTubePlayer";
 import { LocalMusicPlayer } from "../chat/LocalMusicPlayer";
 import { useInstalledCapabilityPackages } from "../../hooks/use-capability-packages";
+import { useMariAppearancePack } from "../../hooks/use-mari-appearance-pack";
 import { usePullToOpenOmnibar } from "../../hooks/use-pull-to-open-omnibar";
 import { useMariEdgeGlow } from "../../hooks/use-mari-presence";
 import type { MariEdgeGlow } from "../../lib/mari-presence-seen";
@@ -114,7 +123,9 @@ const SPOTIFY_TOPBAR_MIN_WIDTH = 320;
 const SPOTIFY_TOPBAR_MIN_WIDTH_WITH_VOLUME = 416;
 const SPOTIFY_TOPBAR_LAYOUT_BUFFER = 32;
 const PHONE_TOPBAR_QUERY = "(max-width: 639px)";
+const COMPACT_OVERFLOW_TOPBAR_QUERY = "(max-width: 767px)";
 const PHONE_OVERFLOW_HIDDEN_CLASS = "max-sm:hidden";
+const COMPACT_OVERFLOW_HIDDEN_CLASS = "max-md:hidden";
 // UX-16: a touch screen gets 44 px top-bar buttons, the minimum touch target.
 const TOPBAR_COARSE_TARGET_CLASS = "[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11";
 const TOPBAR_BUTTON_CLASS = `mari-topbar-action relative flex h-8 w-8 items-center justify-center rounded-lg p-0 transition-all hover:bg-[var(--accent)] active:scale-95 ${TOPBAR_COARSE_TARGET_CLASS}`;
@@ -129,6 +140,9 @@ const HOME_LONG_PRESS_MS = 550;
 
 export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boolean }) {
   const localize = useLocalizedUiText();
+  const { t } = useTranslation();
+  const { poses: mariPoses } = useMariAppearancePack();
+  const compactAppHeader = useUIStore((s) => s.compactAppHeader);
   const mariEdgeGlow = useMariEdgeGlow();
   const { contributions } = usePersonalExtensionContributions();
   const sidebarOpen = useUIStore(selectSidebarShown);
@@ -160,8 +174,6 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
   const toolDetailId = useUIStore((s) => s.toolDetailId);
   const personaDetailId = useUIStore((s) => s.personaDetailId);
   const regexDetailId = useUIStore((s) => s.regexDetailId);
-  const botBrowserOpen = useUIStore((s) => s.botBrowserOpen);
-  const gameAssetsBrowserOpen = useUIStore((s) => s.gameAssetsBrowserOpen);
   const characterLibraryOpen = useUIStore((s) => s.characterLibraryOpen);
   const cardLibraryKind = useUIStore((s) => s.cardLibraryKind);
   const headerRef = useRef<HTMLElement | null>(null);
@@ -199,27 +211,12 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
       Boolean(personaDetailId) ||
       (characterLibraryOpen && cardLibraryKind === "personas"),
   };
-  const isMobileOverlayActive = mobileTopbarNavigation && (sidebarOpen || rightPanelOpen);
-  // Lit only on Home's own page: in an experience tab (Otome Hearth, another agent's), Home still takes you back.
-  const isHomeActive =
-    homeTab === "home" &&
-    !activeChatId &&
-    !isMobileOverlayActive &&
-    !characterDetailId &&
-    !lorebookDetailId &&
-    !presetDetailId &&
-    !profileDetailId &&
-    !connectionDetailId &&
-    !agentDetailId &&
-    !toolDetailId &&
-    !personaDetailId &&
-    !regexDetailId &&
-    !botBrowserOpen &&
-    !gameAssetsBrowserOpen &&
-    !characterLibraryOpen;
+  const isHomeSurface = useUIStore((s) => selectIsHomeSurfaceVisible(s, activeChatId, mobileTopbarNavigation));
+  const isHomeActive = homeTab === "home" && isHomeSurface;
 
   const isTopbarHovered = (key: string) => hoveredTopbarKey === key;
-  const phoneTopbar = usePhoneTopbar();
+  const phoneTopbar = usePhoneTopbar(compactAppHeader ? COMPACT_OVERFLOW_TOPBAR_QUERY : PHONE_TOPBAR_QUERY);
+  const overflowHiddenClass = compactAppHeader ? COMPACT_OVERFLOW_HIDDEN_CLASS : PHONE_OVERFLOW_HIDDEN_CLASS;
 
   const prepareMobileTopbarNavigation = useCallback(() => {
     if (!mobileTopbarNavigation) return;
@@ -234,7 +231,13 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
     (event?: ReactMouseEvent<HTMLElement>) => {
       event?.currentTarget.focus({ preventScroll: true });
       prepareMobileTopbarNavigation();
-      toggleSidebar();
+      // #10240: closing the chat list in the sidebar, it zaps into this button.
+      if (
+        selectPanelInSidebar(useUIStore.getState(), "chats") &&
+        selectPanelFloat(useUIStore.getState(), "chats").presentation !== "float"
+      )
+        zapSidebarHome("chats", toggleSidebar);
+      else toggleSidebar();
     },
     [prepareMobileTopbarNavigation, toggleSidebar],
   );
@@ -271,13 +274,25 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
     [handleOmnibarClick],
   );
 
-  const pull = usePullToOpenOmnibar({ onPullStart: clearHomeLongPress, onOpen: handlePullOpen });
+  const pull = usePullToOpenOmnibar({
+    onPullStart: clearHomeLongPress,
+    onOpen: handlePullOpen,
+    nativeHeaderRef: compactAppHeader ? headerRef : undefined,
+  });
 
   const handleRightPanelClick = useCallback(
     (panel: Parameters<typeof toggleRightPanel>[0], event?: ReactMouseEvent<HTMLElement>) => {
       event?.currentTarget.focus({ preventScroll: true });
       prepareMobileTopbarNavigation();
-      toggleRightPanel(panel);
+      // #10240: closing the panel shown in the sidebar, it zaps into this button (a floating one closes its window).
+      const ui = useUIStore.getState();
+      if (
+        ui.rightPanelOpen &&
+        ui.rightPanel === panel &&
+        !(isFloatPanel(panel) && selectPanelFloat(ui, panel).presentation === "float")
+      )
+        zapSidebarHome(panel, () => toggleRightPanel(panel));
+      else toggleRightPanel(panel);
     },
     [prepareMobileTopbarNavigation, toggleRightPanel],
   );
@@ -460,8 +475,8 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
       className={cn(
         // Chats is the first of the panel buttons, since it opens in the same sidebar.
         TOPBAR_PANEL_BUTTON_CLASS,
-        // On a phone, Chats is the first row of the menu instead (overflowItems), beside the other panels.
-        PHONE_OVERFLOW_HIDDEN_CLASS,
+        // On a phone (or compact header below md), Chats is the first row of the menu instead (overflowItems), beside the other panels.
+        overflowHiddenClass,
         // Hover lights the button like the other icons; only the open Chats wears the gradient.
         chatsActive
           ? cn(TOPBAR_ACTIVE_BUTTON_CLASS, "mari-topbar-chat-gradient-icon")
@@ -493,6 +508,7 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
       onPointerCancel={clearHomeLongPress}
       onPointerLeave={clearHomeLongPress}
       aria-pressed={isHomeActive}
+      data-topbar-pull-control={compactAppHeader ? "" : undefined}
       data-topbar-hover-key="home"
       className={cn(
         TOPBAR_BUTTON_CLASS,
@@ -507,7 +523,19 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
       title={localize("Home")}
       aria-label={localize("Home")}
     >
-      <Home size={15} className={TOPBAR_ACCENT_ICON_CLASS} />
+      {compactAppHeader ? (
+        <img
+          src="/logo-splash.gif"
+          alt=""
+          draggable={false}
+          className={cn(
+            "h-8 w-8 object-contain",
+            isHomeActive && "drop-shadow-[0_0_4px_color-mix(in_srgb,var(--marinara-app-accent-solid)_40%,transparent)]",
+          )}
+        />
+      ) : (
+        <Home size={15} className={TOPBAR_ACCENT_ICON_CLASS} />
+      )}
       {isHomeActive && (
         <span className="mari-topbar-active-underline absolute -bottom-0.5 left-1/2 h-0.5 w-3 -translate-x-1/2 rounded-full" />
       )}
@@ -519,7 +547,8 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
       ref={headerRef}
       data-component="TopBar"
       data-sidebar-side={sidebarOnLeft ? "left" : undefined}
-      {...pull.handlers}
+      {...(compactAppHeader ? { [pull.zoneAttribute]: "" } : pull.handlers)}
+      data-compact-app-header={compactAppHeader ? "" : undefined}
       onPointerLeave={clearTopbarHover}
       onPointerOver={handleTopbarPointerOver}
       className={cn(
@@ -548,10 +577,43 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
       >
         <div
           ref={leftControlsRef}
-          className="mari-topbar-left-controls mari-rgb-icon-scope flex shrink-0 items-center gap-2"
+          className={cn(
+            "mari-topbar-left-controls mari-rgb-icon-scope flex shrink-0 items-center gap-2",
+            compactAppHeader && sidebarOnLeft && "flex-row-reverse",
+          )}
         >
           {homeButton}
+          {compactAppHeader ? (
+            <button
+              type="button"
+              data-component="TopBar.Professor"
+              data-topbar-pull-control=""
+              onClick={() => requestProfessorMariOpen()}
+              aria-label={t("home.browser.professorTab")}
+              title={t("home.browser.professorTab")}
+              className={TOPBAR_BUTTON_CLASS}
+            >
+              <img
+                src={mariPoses.profile}
+                width={20}
+                height={20}
+                alt=""
+                draggable={false}
+                className="h-5 w-5 rounded-sm object-cover"
+              />
+              <span className="mari-compact-professor-label text-xs font-semibold whitespace-nowrap">
+                {t("home.browser.professorTab")}
+              </span>
+            </button>
+          ) : null}
         </div>
+        {compactAppHeader ? (
+          <div
+            id="compact-home-tabs"
+            data-component="TopBar.HomeTabs"
+            className={cn("relative min-w-0 flex-1 items-center", isHomeSurface ? "flex" : "hidden")}
+          />
+        ) : null}
         {musicDjInstalled ? (
           <>
             {spotifyDesktopViewport && <SpotifyMiniPlayer forceFloating={spotifyUseFloatingFallback} />}
@@ -579,7 +641,7 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
           data-topbar-hover-key="characters"
           className={cn(
             TOPBAR_PANEL_BUTTON_CLASS,
-            PHONE_OVERFLOW_HIDDEN_CLASS,
+            overflowHiddenClass,
             isCharactersPanelActive
               ? TOPBAR_ACTIVE_BUTTON_CLASS
               : cn(
@@ -613,7 +675,7 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
               className={cn(
                 TOPBAR_PANEL_BUTTON_CLASS,
                 "mari-topbar-panel-icon",
-                PHONE_OVERFLOW_HIDDEN_CLASS,
+                overflowHiddenClass,
                 gradientClass,
                 isHovered && cn(TOPBAR_FORCE_HOVER_CLASS, "mari-topbar-panel-icon--hovered"),
                 isActive && cn(TOPBAR_ACTIVE_BUTTON_CLASS, "mari-topbar-panel-icon--active"),
@@ -643,7 +705,7 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
           aria-pressed={settingsInSidebar}
           className={cn(
             TOPBAR_PANEL_BUTTON_CLASS,
-            PHONE_OVERFLOW_HIDDEN_CLASS,
+            overflowHiddenClass,
             settingsInSidebar
               ? cn(TOPBAR_ACTIVE_BUTTON_CLASS, "text-gray-300")
               : cn(
@@ -659,9 +721,14 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
           )}
         </button>
 
-        <PersonalExtensionTopbarButtons className={PHONE_OVERFLOW_HIDDEN_CLASS} />
+        <PersonalExtensionTopbarButtons className={overflowHiddenClass} />
         <PersonalExtensionContributionsMenu />
-        <TopbarMoreMenu items={overflowItems} headerRef={headerRef} phoneTopbar={phoneTopbar} />
+        <TopbarMoreMenu
+          items={overflowItems}
+          headerRef={headerRef}
+          phoneTopbar={phoneTopbar}
+          compactAppHeader={compactAppHeader}
+        />
       </nav>
     </header>
   );
@@ -688,21 +755,24 @@ export function TopBar({ mobileTopbarNavigation }: { mobileTopbarNavigation: boo
   );
 }
 
-function subscribePhoneTopbar(onChange: () => void) {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
-  const query = window.matchMedia(PHONE_TOPBAR_QUERY);
-  query.addEventListener("change", onChange);
-  return () => query.removeEventListener("change", onChange);
-}
-
-function readPhoneTopbar() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia(PHONE_TOPBAR_QUERY).matches
-    : false;
-}
-
-function usePhoneTopbar() {
-  return useSyncExternalStore(subscribePhoneTopbar, readPhoneTopbar, () => false);
+function usePhoneTopbar(query: string) {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+      const mql = window.matchMedia(query);
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    },
+    [query],
+  );
+  const getSnapshot = useCallback(
+    () =>
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia(query).matches
+        : false,
+    [query],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, () => false);
 }
 
 type TopbarOverflowItem = {
@@ -719,10 +789,12 @@ function TopbarMoreMenu({
   items,
   headerRef,
   phoneTopbar,
+  compactAppHeader,
 }: {
   items: TopbarOverflowItem[];
   headerRef: RefObject<HTMLElement | null>;
   phoneTopbar: boolean;
+  compactAppHeader: boolean;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -887,7 +959,7 @@ function TopbarMoreMenu({
         title={label}
         className={cn(
           TOPBAR_PANEL_BUTTON_CLASS,
-          "ml-auto sm:hidden",
+          compactAppHeader ? "ml-auto md:hidden" : "ml-auto sm:hidden",
           open
             ? TOPBAR_ACTIVE_BUTTON_CLASS
             : "text-[var(--muted-foreground)] hover:text-[var(--marinara-chat-chrome-button-text-hover)]",

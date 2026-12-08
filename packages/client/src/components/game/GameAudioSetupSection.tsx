@@ -14,6 +14,7 @@
 import { Music, Mic, Volume2 } from "lucide-react";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import type { AudioPurpose, GameAudioPurpose } from "@marinara-engine/shared";
+import { openAddConnection } from "../../lib/add-connection";
 import { audioConnectionSupportsPurpose, matchesAudioGenerationConnectionId } from "../../lib/connection-filters";
 import { cn } from "../../lib/utils";
 import { SettingsSwitchTrack } from "../panels/settings/SettingControls";
@@ -302,9 +303,19 @@ export function GameAudioSetupSection({
         onToggle={() => onEnableGameMusicChange(!enableGameMusic)}
       />
 
-      {speechConnections.length === 0 && generationConnections.length === 0 ? (
-        <p className="mt-2 text-[0.55rem] text-amber-700 dark:text-amber-400/80">
-          {localizeUi("ui.game.gamesetupwizard.noAudioConnectionsFoundAddOneInSettings")}
+      {generationConnections.length === 0 ? (
+        <p className="mt-2 flex flex-wrap items-center gap-x-1.5 text-[0.55rem] text-amber-700 dark:text-amber-400/80">
+          {speechConnections.length === 0
+            ? localizeUi("ui.game.gamesetupwizard.noAudioConnectionsFoundAddOneInSettings")
+            : localizeUi("connections.audioGeneration.setupEmpty")}
+          {/* Add account opens over the wizard on its Music filter. */}
+          <button
+            type="button"
+            onClick={() => openAddConnection({ kind: "music" })}
+            className="font-medium text-[var(--primary)] hover:underline focus-visible:underline focus-visible:outline-none max-sm:min-h-11"
+          >
+            {localizeUi("connections.add.title")}
+          </button>
         </p>
       ) : null}
     </div>

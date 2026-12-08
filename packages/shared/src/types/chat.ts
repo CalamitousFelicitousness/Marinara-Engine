@@ -563,6 +563,8 @@ export interface ChatMetadata {
   groupSpeakerNamesInHistory?: boolean;
   /** Roleplay individual mode: add the other active characters' Public Faces to each responder's prompt (#9425). */
   groupPublicFacesEnabled?: boolean;
+  /** Roleplay: send the persona's Public Face, when it has one, in place of its card fields (#10252). */
+  personaPublicFaceEnabled?: boolean;
   /** Group individual mode response order: "sequential" or "smart" (agent-decided) */
   groupResponseOrder?: GroupResponseOrder;
   /** When true/omitted, individual group turns append a responding-character instruction to the prompt. */
@@ -1094,6 +1096,11 @@ export interface MessageExtra {
   generationInfo: GenerationInfo | null;
   /** User-uploaded or generated attachments associated with this message. */
   attachments?: MessageAttachment[] | null;
+  /**
+   * A user message saved as typed: Only Display and Both regex scripts apply as it is drawn. Messages sent before
+   * this flag existed lack it, because those scripts were written into their text when sent.
+   */
+  displayRegexAtRender?: boolean;
   /** Client-generated ID that correlates a submitted user turn with its durable row. */
   submissionId?: string | null;
   /** Persisted translated text for this message, if the user generated one. */

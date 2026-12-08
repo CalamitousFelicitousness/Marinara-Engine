@@ -20,7 +20,7 @@ import { safeFetch } from "../../utils/security.js";
 import { createAppSettingsStorage } from "../storage/app-settings.storage.js";
 import { createConnectionsStorage } from "../storage/connections.storage.js";
 import { resolveAudioConfig } from "./audio-config-resolution.js";
-import { configuredBaseUrl, optionalBearerHeaders } from "./tts-endpoints.js";
+import { configuredBaseUrl, openAiVoiceUrl, optionalBearerHeaders } from "./tts-endpoints.js";
 import { ttsUrlPolicy } from "./url-policy.js";
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -59,7 +59,7 @@ export async function fetchModelsForAudioConnection(db: DB, connectionId: string
 /** An OpenAI-compatible speech server's own `/models` list; empty when it has none or refuses. */
 async function fetchOpenAICompatibleModels(base: string, apiKey: string): Promise<TTSModelsResponse["models"]> {
   try {
-    const response = await safeFetch(`${base}/models`, {
+    const response = await safeFetch(openAiVoiceUrl(base, "/models"), {
       headers: optionalBearerHeaders(apiKey),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
       policy: ttsUrlPolicy(),
@@ -103,8 +103,9 @@ export async function testAudioConnection(db: DB, connectionId: string): Promise
   }
 
   const base = configuredBaseUrl(cfg);
+  const probeUrl = resolvedSource === "openai" ? openAiVoiceUrl(base, "/models") : `${base}/models`;
   try {
-    const response = await safeFetch(`${base}/models`, {
+    const response = await safeFetch(probeUrl, {
       headers: optionalBearerHeaders(cfg.apiKey),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
       policy: ttsUrlPolicy(),

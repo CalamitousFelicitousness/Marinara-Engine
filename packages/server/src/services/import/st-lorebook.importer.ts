@@ -12,7 +12,7 @@ import { lorebookEntries, lorebookFolders } from "../../db/schema/index.js";
 import { createChatsStorage } from "../storage/chats.storage.js";
 import { createLorebooksStorage } from "../storage/lorebooks.storage.js";
 import type { CreateLorebookEntryInput, LorebookCategory } from "@marinara-engine/shared";
-import { parseLorebookDecisionActivation } from "@marinara-engine/shared";
+import { lorebookCategorySchema, parseLorebookDecisionActivation } from "@marinara-engine/shared";
 import type { TimestampOverrides } from "./import-timestamps.js";
 import { resolveLorebookEntryRole } from "./lorebook-role.js";
 
@@ -472,7 +472,15 @@ export async function importSTLorebook(
       const existingEntryIds: string[] = [];
       const existingFolderIds: string[] = [];
       let createdLorebook = false;
-      const detectedCategory = detectCategory(entryList, wi.name);
+      // A Marinara export says its category; a card's own book is a Character lorebook unless it says otherwise.
+      const exportedCategory = lorebookCategorySchema.safeParse(
+        (wi as { extensions?: { marinaraCategory?: unknown } }).extensions?.marinaraCategory,
+      );
+      const detectedCategory: LorebookCategory = exportedCategory.success
+        ? exportedCategory.data
+        : options?.characterId
+          ? "character"
+          : detectCategory(entryList, wi.name);
 
       const lbName = options?.namePrefix
         ? `${options.namePrefix} — ${wi.name ?? "Lorebook"}`

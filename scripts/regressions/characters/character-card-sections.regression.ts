@@ -74,20 +74,22 @@ for (const handler of ["updateCustomField", "addCustomField", "removeCustomField
   }
 }
 
-// ── Hiding a field clears it against that field's own type ──
-// `mood` is `string`, the rest are `string | null`. A computed-key spread widens,
-// so a value lookup would let `mood: null` compile; literal keys are checked.
-assert.equal(
-  mutations.includes('mood: (character) => ({ ...character, mood: "" })'),
-  true,
-  "hiding mood clears it to an empty string, not null",
-);
-for (const field of ["appearance", "outfit", "thoughts"]) {
+// ── Hiding a field keeps its value ──
+// Hide sets the hidden flag and the lock only; the server drops hidden fields
+// from prompts, so unhiding brings the same text back.
+const toggleStart = mutations.indexOf("toggleFieldHidden(field) {");
+const toggleBody = mutations.slice(toggleStart, mutations.indexOf("\n      },", toggleStart));
+assert.equal(toggleStart >= 0, true, "the mutations hook owns toggleFieldHidden");
+assert.equal(toggleBody.includes("onUpdateHiddenFields?."), true, "hiding sets the hidden flag");
+assert.equal(toggleBody.includes("onUpdateFieldLocks?."), true, "hiding locks the field");
+assert.equal(toggleBody.includes("onUpdate("), false, "hiding does not rewrite the character");
+for (const [name, card] of cards) {
   assert.equal(
-    mutations.includes(`${field}: (character) => ({ ...character, ${field}: null })`),
+    card.includes("mutations.toggleFieldHidden("),
     true,
-    `hiding ${field} clears it to null`,
+    `${name} card hides fields through the shared hook`,
   );
+  assert.equal(card.includes("onUpdateHiddenFields"), false, `${name} card does not toggle hidden fields itself`);
 }
 
 // ── Custom-field entries keep order and stay editable as text ──

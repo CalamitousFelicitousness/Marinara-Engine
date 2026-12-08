@@ -33,6 +33,7 @@ import {
   TextSearch,
   Activity,
   PictureInPicture2,
+  FolderInput,
 } from "lucide-react";
 import { openActivityOverview, openGlobalSearch } from "../../lib/chat-insights";
 import {
@@ -56,14 +57,20 @@ import {
 import { useCharacterSummaries } from "../../hooks/use-characters";
 import { handleFolderRenameKeyDown, useFolderRenameGesture } from "../../hooks/use-folder-rename-gesture";
 import { useChatStore } from "../../stores/chat.store";
-import { confirmNonEmptyFolderDelete, showConfirmDialog } from "../../lib/app-dialogs";
+import {
+  confirmNonEmptyFolderDelete,
+  promptMoveToFolder,
+  promptNewFolderName,
+  showConfirmDialog,
+} from "../../lib/app-dialogs";
 import { isMobileShellViewport, selectSidebarShown, useUIStore, type UserStatus } from "../../stores/ui.store";
 import { cn, getAvatarCropStyle } from "../../lib/utils";
 import { chatBackgroundMetadataToUrl } from "../../lib/backgrounds";
 import { formatRelativeContact } from "../../lib/relative-time";
 import { ChatRowPeek } from "./ChatRowPeek";
 import { Fragment, lazy, Suspense, useState, useCallback, useContext, useMemo, useRef, useEffect } from "react";
-import { readSidebarPanelRect, sidebarPullFor, usePanelFloatAvailable } from "./PanelFloatHost";
+import { floatFromSidebar, sidebarPullFor, usePanelFloatAvailable } from "./PanelFloatHost";
+import { zapSidebarHome } from "../../lib/zap-home";
 import { PanelInWindowContext } from "./panel-layout";
 import { useTouchFolderDrag } from "../../hooks/use-touch-folder-drag";
 import { usePresenceClock } from "../../hooks/use-presence-clock";
@@ -194,14 +201,6 @@ function toSearchText(value: unknown): string {
   return typeof value === "string" ? value : value == null ? "" : String(value);
 }
 
-function getNextUnnamedFolderName(existingFolders: Array<{ name: string }>): string {
-  const names = new Set(existingFolders.map((folder) => folder.name.trim().toLowerCase()).filter(Boolean));
-  if (!names.has("unnamed")) return "unnamed";
-  let index = 2;
-  while (names.has(`unnamed ${index}`)) index += 1;
-  return `unnamed ${index}`;
-}
-
 const MODE_CONFIG: Record<
   string,
   {
@@ -287,13 +286,14 @@ export function ChatSidebar() {
   const floatAvailable = usePanelFloatAvailable();
   const floatLabel = localizeUi("ui.layout.panelFloat.float", { panel: localize("Chats") });
   const sidebarNavRef = useRef<HTMLElement>(null);
-  const closeSidebarFromKeyboard = useCallback(() => setSidebarOpen(false), [setSidebarOpen]);
+  // #10240: closed by hand (its X, Escape), the list zaps into the sidebar toggle.
+  const closeSidebarByHand = useCallback(() => zapSidebarHome("chats", () => setSidebarOpen(false)), [setSidebarOpen]);
   const sidebarKeyboard = usePanelKeyboardFocus({
     open: sidebarIsOpen,
     containerRef: sidebarNavRef,
     // On a phone Chats is a row of the top bar's More menu, so focus goes back to More.
     toggleSelector: '[data-component="TopBar"] [data-tour="sidebar-toggle"], [data-topbar-more]',
-    onClose: closeSidebarFromKeyboard,
+    onClose: closeSidebarByHand,
   });
   const chatModeShortcutRequest = useUIStore((s) => s.chatModeShortcutRequest);
   const setPendingNewChatMode = useChatStore((s) => s.setPendingNewChatMode);
@@ -348,7 +348,10 @@ export function ChatSidebar() {
     });
   }, []);
 
+  const multiSelectSessionRef = useRef(0);
+
   const exitMultiSelect = useCallback(() => {
+    multiSelectSessionRef.current += 1;
     setMultiSelectMode(false);
     setSelectedChatIds(new Set());
   }, []);
@@ -842,9 +845,11 @@ export function ChatSidebar() {
   const activeModeHasChats = modeChats.length > 0;
 
   // ── Folder handlers ──
-  const handleCreateFolder = useCallback(() => {
-    createFolderMut.mutate({ name: getNextUnnamedFolderName(modeFolders), mode: activeTab });
-  }, [activeTab, createFolderMut, modeFolders]);
+  const handleCreateFolder = useCallback(async () => {
+    const name = await promptNewFolderName(localizeUi);
+    if (!name) return;
+    createFolderMut.mutate({ name, mode: activeTab });
+  }, [activeTab, createFolderMut, localizeUi]);
 
   const handleToggleCollapse = useCallback(
     (folder: ChatFolder) => {
@@ -981,6 +986,40 @@ export function ChatSidebar() {
       );
     }
   }, [selectedChatIds, bulkExportChats, exitMultiSelect, localizeUi]);
+
+  const [movingSelected, setMovingSelected] = useState(false);
+
+  const handleMoveSelected = useCallback(async () => {
+    const ids = [...selectedChatIds];
+    if (ids.length === 0 || movingSelected) return;
+
+    const session = multiSelectSessionRef.current;
+    setMovingSelected(true);
+    try {
+      const targetFolderId = await promptMoveToFolder({
+        folders: modeFolders,
+        message: localizeUi("ui.folders.chooseFolderForItems", { count: ids.length }),
+      });
+      if (targetFolderId === undefined || multiSelectSessionRef.current !== session) return;
+
+      const results = await Promise.allSettled(
+        ids.map((chatId) => moveChatMut.mutateAsync({ chatId, folderId: targetFolderId })),
+      );
+      const failedIds = ids.filter((_, index) => results[index]?.status === "rejected");
+      if (failedIds.length > 0) {
+        if (multiSelectSessionRef.current === session) {
+          setSelectedChatIds(new Set(failedIds));
+        }
+        toast.error(localizeUi("ui.folders.moveFailed"));
+        return;
+      }
+      if (multiSelectSessionRef.current === session) {
+        exitMultiSelect();
+      }
+    } finally {
+      setMovingSelected(false);
+    }
+  }, [exitMultiSelect, localizeUi, modeFolders, moveChatMut, movingSelected, selectedChatIds]);
 
   // ── Opening a chat — the row click and the nested branch rows share one path ──
   const openChat = useCallback(
@@ -1544,9 +1583,8 @@ export function ChatSidebar() {
             {floatAvailable && (
               <button
                 type="button"
-                onClick={() =>
-                  useUIStore.getState().setPanelPresentation("chats", "float", readSidebarPanelRect("ChatSidebarPanel"))
-                }
+                data-tour="sidebar-float"
+                onClick={() => floatFromSidebar("chats")}
                 aria-pressed="false"
                 aria-label={floatLabel}
                 title={floatLabel}
@@ -1556,7 +1594,7 @@ export function ChatSidebar() {
               </button>
             )}
             <button
-              onClick={() => setSidebarOpen(false)}
+              onClick={closeSidebarByHand}
               className="mari-chrome-control mari-chrome-control--small mari-accent-animated shrink-0 p-1.5 active:scale-90 max-md:h-9 max-md:w-9 [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-9"
               title={localize("Close")}
               aria-label={localize("Close chats")}
@@ -1857,7 +1895,7 @@ export function ChatSidebar() {
           {activeModeHasChats && (
             <div className="flex items-center gap-1">
               <button
-                onClick={handleCreateFolder}
+                onClick={() => void handleCreateFolder()}
                 className="mari-chrome-control mari-chrome-control--small flex-1 justify-center text-[0.6875rem]"
               >
                 <FolderPlus size="0.75rem" />
@@ -1937,6 +1975,18 @@ export function ChatSidebar() {
       {multiSelectMode && (
         <SelectionActionBar
           selectedCount={selectedChatIds.size}
+          extraAction={
+            <button
+              type="button"
+              onClick={() => void handleMoveSelected()}
+              disabled={selectedChatIds.size === 0 || modeFolders.length === 0 || movingSelected}
+              className="mari-chrome-control flex-1 px-3 py-2 text-xs"
+              title={localizeUi("lorebook.editor.batch.move")}
+            >
+              <FolderInput size="0.75rem" />
+              {localizeUi("lorebook.editor.batch.move")}
+            </button>
+          }
           onExport={() => void handleBatchExport()}
           onDelete={handleBatchDelete}
           deleteTone="accent"

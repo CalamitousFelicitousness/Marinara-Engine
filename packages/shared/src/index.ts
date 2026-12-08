@@ -70,6 +70,7 @@ export * from "./types/localization.js";
 export * from "./types/personal-extension.js";
 export * from "./types/home-feed.js";
 export * from "./types/chat-insights.js";
+export * from "./types/storage-health.js";
 
 // Schemas
 export * from "./schemas/multiplayer.schema.js";
@@ -80,6 +81,7 @@ export * from "./schemas/chat.schema.js";
 export * from "./schemas/chat-preset.schema.js";
 export * from "./schemas/character.schema.js";
 export * from "./schemas/persona.schema.js";
+export * from "./schemas/persona-stats.schema.js";
 export * from "./schemas/lorebook.schema.js";
 export * from "./schemas/prompt.schema.js";
 export * from "./schemas/connection.schema.js";
@@ -190,6 +192,7 @@ export * from "./constants/settings-registry.js";
 export * from "./features/agents/agent-manifest.types.js";
 export * from "./features/agents/storyboard-agent-settings.js";
 export * from "./features/agents/tracker-portrait-rewrite-settings.js";
+export * from "./features/agents/tracker-character-fields.js";
 export * from "./features/agents/tracker-wardrobe-settings.js";
 export * from "./features/agents/writer-reference-settings.js";
 export {
@@ -216,6 +219,7 @@ export * from "./features/tactical-combat/index.js";
 // Utils
 export * from "./utils/macro-engine.js";
 export * from "./utils/chat-variables.js";
+export * from "./utils/lorebook-timing-changes.js";
 export * from "./utils/onboarding.js";
 export * from "./utils/ui-locales.js";
 export * from "./utils/xml-wrapper.js";
@@ -281,6 +285,7 @@ export * from "./utils/thinking-tags.js";
 export * from "./utils/combat-icon.js";
 export * from "./utils/rpg-stats.js";
 export * from "./utils/lorebook-folder-tree.js";
+export * from "./utils/entity-ref.js";
 export * from "./utils/character-description-split.js";
 export * from "./utils/character-duplicates.js";
 export * from "./utils/character-tag-edits.js";

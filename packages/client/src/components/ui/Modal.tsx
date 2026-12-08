@@ -32,7 +32,7 @@ import { isBrowserExtensionUi } from "../../lib/chat-floating-ui-events";
 import { registerModalOverlay, type ModalOverlayRegistration } from "../../lib/layer-stack";
 import { useLocalizedUiText } from "../../localization/use-localized-ui-text";
 import { useUIStore } from "../../stores/ui.store";
-import { useTranslation as useUiTranslation } from "react-i18next";
+import { useEngineTranslation as useUiTranslation } from "../../localization/use-engine-translation";
 
 interface ModalProps {
   open: boolean;
@@ -384,11 +384,12 @@ export function Modal({
 
   // overflow-clip: a phone sheet starts below the screen. Unclipped, it makes the page scrollable, and
   // WebKit scrolls the whole app up to show a field that takes focus before the sheet has slid in.
+  // A closed dialog fading out is no longer modal: keys such as an editor's Ctrl+S belong to the page again.
   return createPortal(
     <div
       ref={overlayRef}
       role="dialog"
-      aria-modal={modeless ? undefined : true}
+      aria-modal={modeless || !open ? undefined : true}
       aria-label={labelledBy ? undefined : localizedTitle}
       aria-labelledby={labelledBy}
       data-chat-floating-panel={chatFloatingPanel ? "true" : undefined}

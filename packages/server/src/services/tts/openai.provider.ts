@@ -21,6 +21,7 @@ import {
   normalizeNanoGptTtsModelId,
   openAiHeaders,
   openAiModelSupportsSpeechInstructions,
+  openAiVoiceUrl,
 } from "./tts-endpoints.js";
 import type { TTSSpeechInput, TTSProviderRequest } from "./tts-types.js";
 
@@ -33,7 +34,7 @@ export class OpenAITTSProvider extends BaseTTSProvider {
     const responseFormat = this.resolveAudioFormat();
 
     return {
-      url: `${this.baseUrl}/audio/speech`,
+      url: openAiVoiceUrl(this.baseUrl, "/audio/speech"),
       headers: openAiHeaders(this.cfg.apiKey),
       body: this.jsonBody({
         model,

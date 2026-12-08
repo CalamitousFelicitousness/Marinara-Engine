@@ -85,6 +85,7 @@ import {
   Mic,
   MicOff,
   Eraser,
+  AudioLines,
   Pause,
   Play,
   ChevronRight,
@@ -97,10 +98,13 @@ import {
   readMultiSwipePendingMarker,
   type Message,
   type QuoteFormat,
+  type TTSRoleplaySpeakerSegment,
 } from "@marinara-engine/shared";
 import type { GameTurnStoryboard, GameTurnStoryboardKeyframe } from "@marinara-engine/shared";
 import {
   Fragment,
+  Suspense,
+  lazy,
   memo,
   useState,
   useMemo,
@@ -144,9 +148,21 @@ import {
   getTTSPersonaVoice,
   resolveTTSMessagePersona,
   withTTSVoiceRequestCacheKeys,
+  type CachedTTSVoiceRequest,
   type TTSVoiceRequest,
 } from "../../lib/tts-dialogue";
-import { buildMessageTTSVoiceRequests } from "../../lib/tts-roleplay-speaker-extractor";
+import {
+  applyActiveTTSTakes,
+  clearLineTakes,
+  clearLineTakesForMessage,
+  collectAllTakeCacheRequests,
+} from "../../lib/tts-audio-takes";
+import {
+  buildExtractedRoleplayTTSVoiceRequestsWithOrigins,
+  buildMessageTTSVoiceRequests,
+  computeTTSSpeakerSegmentsCacheKey,
+  type TTSVoiceRequestSegmentOrigin,
+} from "../../lib/tts-roleplay-speaker-extractor";
 import { DIALOGUE_QUOTE_PATTERN_SOURCE, HTML_SAFE_DIALOGUE_QUOTE_PATTERN_SOURCE } from "../../lib/dialogue-quotes";
 import { resolveMessageRewriteVersions } from "../../lib/message-rewrite-versions";
 import { convertChatHtmlNewlines } from "../../lib/chat-html-newlines";
@@ -163,6 +179,7 @@ import {
 import { resolveMessageReasoningDisplay } from "../../lib/message-reasoning";
 import { CHARACTER_COLOR_CLASS, FALLBACK_DIALOGUE_CLASS } from "../../lib/chat-widget-colors";
 import type { CharacterMap, ExpressionAvatarResolver, MessageSelectionToggle, PersonaInfo } from "./chat-area.types";
+import { userMessageAvatar } from "./user-message-avatar";
 import {
   MESSAGE_SELECTION_CHECKBOX_CLASS,
   MESSAGE_SELECTION_CHECKBOX_SELECTED_CLASS,
@@ -184,6 +201,8 @@ import { RoleplayRulesetCheckCard } from "./RoleplayRulesetCheckCard";
 import { extractRoleplayRulesetRecords } from "../../lib/roleplay-ruleset-records";
 import { Spinner } from "../ui/Spinner";
 import { Popover } from "../ui/Popover";
+
+const TTSScriptModal = lazy(() => import("./TTSScriptModal").then((m) => ({ default: m.TTSScriptModal })));
 
 const MESSAGE_DOUBLE_TAP_MS = 320;
 const MESSAGE_DOUBLE_TAP_DISTANCE_PX = 26;
@@ -2611,7 +2630,7 @@ export const ChatMessage = memo(function ChatMessage({
   }, [editSavePending, editing, isUser, message.activeSwipeIndex]);
 
   // Apply regex scripts to AI output (assistant/narrator roles)
-  const { applyToAIOutput } = useApplyRegex();
+  const { applyToAIOutput, applyToUserDisplay } = useApplyRegex();
   // Per-chat scoped-regex mode — gates character-scoped scripts at display time.
   // Select the raw metadata (stable while tokens stream) and parse it in a memo so
   // we don't JSON-parse the whole chat metadata on every store tick during streaming.
@@ -2751,19 +2770,23 @@ export const ChatMessage = memo(function ChatMessage({
       // chunk (visible churn) and on every edit. Swipes keep distinct picks.
       const macroRandomSeed = `${message.id}:${message.activeSwipeIndex ?? 0}`;
       const resolveDisplayMacros = createMessageMacroResolver(displayMacroContext, { randomSeed: macroRandomSeed });
-      const text =
-        isUser || isSystem
-          ? content
-          : applyToAIOutput(content, {
-              depth: messageDepth,
-              resolveMacros: resolveDisplayMacros,
-              scopedMode: scopedRegexMode,
-              characterId: message.characterId,
-            });
+      const regexOptions = {
+        depth: messageDepth,
+        resolveMacros: resolveDisplayMacros,
+        scopedMode: scopedRegexMode,
+        characterId: message.characterId,
+      };
+      const text = isSystem
+        ? content
+        : isUser
+          ? applyToUserDisplay(content, message.extra, regexOptions)
+          : applyToAIOutput(content, regexOptions);
       return resolveDisplayMacros(text);
     },
     [
       applyToAIOutput,
+      applyToUserDisplay,
+      message.extra,
       displayMacroContext,
       isSystem,
       isUser,
@@ -2817,7 +2840,7 @@ export const ChatMessage = memo(function ChatMessage({
   );
   const soundCuePlaces = useMemo(() => roleplaySoundCuePlaces(spokenContent, extra), [extra, spokenContent]);
   // The visual novel's paragraphs, the cuts at sound cues, then the cache keys Auto-play gives the same lines.
-  const keyTTSVoiceRequests = useCallback(
+  const keyBaseTTSVoiceRequests = useCallback(
     (requests: TTSVoiceRequest[]) =>
       ttsConfig
         ? withTTSVoiceRequestCacheKeys(
@@ -2835,9 +2858,13 @@ export const ChatMessage = memo(function ChatMessage({
         : [],
     [followSpeechParagraphs, message.id, soundCuePlaces, spokenContent, ttsAudioConnectionId, ttsConfig, visualNovel],
   );
-  const ttsVoiceRequests = useMemo(() => {
+  const keyTTSVoiceRequests = useCallback(
+    (requests: TTSVoiceRequest[]) => applyActiveTTSTakes(keyBaseTTSVoiceRequests(requests)),
+    [keyBaseTTSVoiceRequests],
+  );
+  const baseTTSVoiceRequests = useMemo(() => {
     if (!ttsConfig) return [];
-    return keyTTSVoiceRequests(
+    return keyBaseTTSVoiceRequests(
       buildTTSVoiceRequests(spokenContent, ttsConfig, ttsSpeakerName, ttsFallbackId, resolveTTSCharacterId, {
         fastFirstChunk: ttsConfig.progressivePlayback,
         persona: message.role === "user" && !mappedUserPersona ? undefined : ttsPersona,
@@ -2847,7 +2874,7 @@ export const ChatMessage = memo(function ChatMessage({
   }, [
     spokenContent,
     ambiguousTTSSpeaker,
-    keyTTSVoiceRequests,
+    keyBaseTTSVoiceRequests,
     resolveTTSCharacterId,
     ttsConfig,
     ttsFallbackId,
@@ -2856,14 +2883,43 @@ export const ChatMessage = memo(function ChatMessage({
     mappedUserPersona,
     message.role,
   ]);
+  const buildBaseTTSRequestsWithOrigins = useCallback(
+    (
+      segments: readonly TTSRoleplaySpeakerSegment[],
+    ): { requests: CachedTTSVoiceRequest[]; origins: TTSVoiceRequestSegmentOrigin[] } => {
+      if (!ttsConfig) return { requests: [], origins: [] };
+      const entries = buildExtractedRoleplayTTSVoiceRequestsWithOrigins(
+        segments,
+        ttsConfig,
+        ttsSpeakerName,
+        ttsFallbackId,
+        resolveTTSCharacterId,
+        ttsPersona,
+        ambiguousTTSSpeaker,
+      );
+      return {
+        requests: keyBaseTTSVoiceRequests(entries.map((entry) => entry.request)),
+        origins: entries.map(({ segmentIndex, chunkIndex }) => ({ segmentIndex, chunkIndex })),
+      };
+    },
+    [
+      ambiguousTTSSpeaker,
+      keyBaseTTSVoiceRequests,
+      resolveTTSCharacterId,
+      ttsConfig,
+      ttsFallbackId,
+      ttsPersona,
+      ttsSpeakerName,
+    ],
+  );
   // With the Roleplay speaker extractor on, a reply is read the way Auto-play read it: split by the extractor, whose
   // kept answer brings back the clips Auto-play cached. Asking the extractor is a model call, so it waits for a tap.
   const usesTTSSpeakerExtractor =
     isRoleplay && message.role !== "user" && Boolean(ttsConfig?.roleplaySpeakerExtractorEnabled);
-  const buildExtractedTTSVoiceRequests = useCallback(
+  const fetchExtractedTTSVoiceRequests = useCallback(
     async (cachedOnly = false) => {
-      if (!ttsConfig) return { requests: [] };
-      const { requests, speakersCacheKey } = await buildMessageTTSVoiceRequests({
+      if (!ttsConfig) return { requests: [] as TTSVoiceRequest[] };
+      return buildMessageTTSVoiceRequests({
         text: spokenContent,
         config: ttsConfig,
         fallbackSpeaker: ttsSpeakerName,
@@ -2880,13 +2936,11 @@ export const ChatMessage = memo(function ChatMessage({
         },
         cachedOnly,
       });
-      return { requests: keyTTSVoiceRequests(requests), speakersCacheKey };
     },
     [
       ambiguousTTSSpeaker,
       characterMap,
       chatCharacterIds,
-      keyTTSVoiceRequests,
       message.characterId,
       personaInfo?.name,
       resolveTTSCharacterId,
@@ -2897,13 +2951,69 @@ export const ChatMessage = memo(function ChatMessage({
       ttsSpeakerName,
     ],
   );
+  const buildExtractedBaseTTSVoiceRequests = useCallback(
+    async (cachedOnly = false) => {
+      const { requests, speakersCacheKey } = await fetchExtractedTTSVoiceRequests(cachedOnly);
+      return { requests: keyBaseTTSVoiceRequests(requests), speakersCacheKey };
+    },
+    [fetchExtractedTTSVoiceRequests, keyBaseTTSVoiceRequests],
+  );
+  const buildExtractedTTSVoiceRequests = useCallback(
+    async (cachedOnly = false) => {
+      const { requests, speakersCacheKey } = await fetchExtractedTTSVoiceRequests(cachedOnly);
+      return { requests: keyTTSVoiceRequests(requests), speakersCacheKey };
+    },
+    [fetchExtractedTTSVoiceRequests, keyTTSVoiceRequests],
+  );
   // The extractor can give a line to a voiced character that the plain split leaves unvoiced, so a reply it reads
   // keeps Speak and Clear cached voice; a reply with nothing to voice goes back to idle.
-  const hasTTSContent = ttsVoiceRequests.length > 0 || (usesTTSSpeakerExtractor && spokenContent.trim().length > 0);
+  const hasTTSContent = baseTTSVoiceRequests.length > 0 || (usesTTSSpeakerExtractor && spokenContent.trim().length > 0);
   const [ttsState, setTTSState] = useState(ttsService.getState());
   const [ttsActiveId, setTTSActiveId] = useState<string | null>(ttsService.getActiveId());
   const [ttsProgress, setTTSProgress] = useState(ttsService.getProgress());
   const [clearingTTS, setClearingTTS] = useState(false);
+  const [showTTSScriptModal, setShowTTSScriptModal] = useState(false);
+  const [ttsScriptModalMounted, setTTSScriptModalMounted] = useState(false);
+  const openTTSScriptModal = useCallback(() => {
+    setTTSScriptModalMounted(true);
+    setShowTTSScriptModal(true);
+  }, []);
+  const ttsExtractorInfo = useMemo(() => {
+    if (!showTTSScriptModal || !usesTTSSpeakerExtractor || !ttsConfig) return null;
+    return computeTTSSpeakerSegmentsCacheKey({
+      text: spokenContent,
+      config: ttsConfig,
+      speakers: {
+        chatName: getChatDisplayName(useChatStore.getState().activeChat),
+        characters: (chatCharacterIds ?? []).flatMap((id) => characterMap?.get(id)?.name || []),
+        user: personaInfo?.name,
+        messageAuthor: message.characterId ? characterMap?.get(message.characterId)?.name : undefined,
+        debugMode: useUIStore.getState().debugMode,
+      },
+    });
+  }, [
+    characterMap,
+    chatCharacterIds,
+    message.characterId,
+    personaInfo?.name,
+    showTTSScriptModal,
+    spokenContent,
+    ttsConfig,
+    usesTTSSpeakerExtractor,
+  ]);
+  const ttsSpeakerSuggestions = useMemo(() => {
+    if (!showTTSScriptModal) return [];
+    const names = new Set<string>();
+    for (const id of chatCharacterIds ?? []) {
+      const name = characterMap?.get(id)?.name?.trim();
+      if (name) names.add(name);
+    }
+    if (ttsSpeakerName?.trim()) names.add(ttsSpeakerName.trim());
+    if (ttsPersona?.name?.trim()) names.add(ttsPersona.name.trim());
+    if (personaInfo?.name?.trim()) names.add(personaInfo.name.trim());
+    names.add("Narrator");
+    return [...names];
+  }, [characterMap, chatCharacterIds, personaInfo?.name, showTTSScriptModal, ttsPersona?.name, ttsSpeakerName]);
   useEffect(
     () =>
       ttsService.subscribe((state, id, progress) => {
@@ -2942,6 +3052,67 @@ export const ChatMessage = memo(function ChatMessage({
     [setTTSLineVolume],
   );
 
+  const playMessageTTS = useCallback(
+    async (
+      overrideRequests?: CachedTTSVoiceRequest[],
+      options?: { throwOnError?: boolean; onChunkReady?: (request: CachedTTSVoiceRequest, index: number) => void },
+    ) => {
+      if (!hasTTSContent && !overrideRequests?.length) return;
+      const standardRequests = overrideRequests ?? applyActiveTTSTakes(baseTTSVoiceRequests);
+      let spoken = standardRequests;
+      // The reading plays the reply's sound cues at their places, so it holds any still coming (#10011).
+      const releaseSounds = holdRoleplaySounds([message.id]);
+      try {
+        await ttsService.speakSequence(
+          overrideRequests
+            ? overrideRequests
+            : usesTTSSpeakerExtractor
+              ? buildExtractedTTSVoiceRequests().then(({ requests }) => (spoken = requests))
+              : standardRequests,
+          message.id,
+          {
+            chatId: message.chatId,
+            progressive: ttsConfig?.progressivePlayback,
+            concurrency: ttsConfig?.generationConcurrency,
+            policy: resolveTTSSynthesisPolicy(ttsConfig),
+            volume: ttsLinePlaybackVolume,
+            audioConnectionId: ttsAudioConnectionId ?? undefined,
+            throwOnError: options?.throwOnError,
+            onChunkReady: options?.onChunkReady
+              ? (_request, index) => {
+                  const target = spoken[index];
+                  if (target) options.onChunkReady?.(target, index);
+                }
+              : undefined,
+            onChunkStart: (_request, index) => notifyRoleplayTTSParagraph(message.chatId, message.id, spoken, index),
+            soundCues: (requests) =>
+              roleplayTTSSoundCues({
+                message: { id: message.id, extra },
+                text: spokenContent,
+                requests,
+                play: (path) => audioManager.playSfx(path),
+              }),
+          },
+        );
+      } finally {
+        releaseSounds();
+      }
+    },
+    [
+      baseTTSVoiceRequests,
+      buildExtractedTTSVoiceRequests,
+      extra,
+      hasTTSContent,
+      message.chatId,
+      message.id,
+      spokenContent,
+      ttsAudioConnectionId,
+      ttsConfig,
+      ttsLinePlaybackVolume,
+      usesTTSSpeakerExtractor,
+    ],
+  );
+
   const handleSpeak = useCallback(() => {
     // Read directly from the singleton so we never act on stale React state
     const liveState = ttsService.getState();
@@ -2953,48 +3124,9 @@ export const ChatMessage = memo(function ChatMessage({
     if (liveIsThis) {
       ttsService.stop();
     } else {
-      if (!hasTTSContent) return;
-      let spoken = ttsVoiceRequests;
-      // The reading plays the reply's sound cues at their places, so it holds any still coming (#10011).
-      const releaseSounds = holdRoleplaySounds([message.id]);
-      void ttsService
-        .speakSequence(
-          usesTTSSpeakerExtractor
-            ? buildExtractedTTSVoiceRequests().then(({ requests }) => (spoken = requests))
-            : ttsVoiceRequests,
-          message.id,
-          {
-            chatId: message.chatId,
-            progressive: ttsConfig?.progressivePlayback,
-            concurrency: ttsConfig?.generationConcurrency,
-            policy: resolveTTSSynthesisPolicy(ttsConfig),
-            volume: ttsLinePlaybackVolume,
-            audioConnectionId: ttsAudioConnectionId ?? undefined,
-            onChunkStart: (_request, index) => notifyRoleplayTTSParagraph(message.chatId, message.id, spoken, index),
-            soundCues: (requests) =>
-              roleplayTTSSoundCues({
-                message: { id: message.id, extra },
-                text: spokenContent,
-                requests,
-                play: (path) => audioManager.playSfx(path),
-              }),
-          },
-        )
-        .finally(releaseSounds);
+      void playMessageTTS();
     }
-  }, [
-    buildExtractedTTSVoiceRequests,
-    extra,
-    hasTTSContent,
-    message.chatId,
-    message.id,
-    spokenContent,
-    ttsAudioConnectionId,
-    ttsConfig,
-    ttsLinePlaybackVolume,
-    ttsVoiceRequests,
-    usesTTSSpeakerExtractor,
-  ]);
+  }, [message.id, playMessageTTS]);
 
   const handlePauseResumeTTS = useCallback(() => {
     if (ttsService.getActiveId() !== message.id) return;
@@ -3011,7 +3143,7 @@ export const ChatMessage = memo(function ChatMessage({
     }
   }, [message.id]);
 
-  // Drop this message's cached clips (primary keys and text aliases) so the
+  // Drop this message's cached clips (primary keys, text aliases, and all takes) so the
   // next Speak regenerates them instead of replaying audio synthesized by an
   // older provider or configuration. The speaker extractor's kept answer goes
   // too, so that Speak asks it again. Deliberately does NOT re-speak: awaiting
@@ -3023,18 +3155,21 @@ export const ChatMessage = memo(function ChatMessage({
     const liveActiveId = ttsService.getActiveId();
     const liveBusy =
       liveState === "loading" || liveState === "playing" || liveState === "paused" || liveState === "blocked";
-    if (liveBusy && liveActiveId !== message.id) return;
+    const liveIsOwn = liveActiveId === message.id || Boolean(liveActiveId?.startsWith(`${message.id}:line:`));
+    if (liveBusy && !liveIsOwn) return;
 
     ttsService.stop();
     setClearingTTS(true);
     void (async () => {
       try {
-        const extracted = usesTTSSpeakerExtractor ? await buildExtractedTTSVoiceRequests(true) : null;
+        const extracted = usesTTSSpeakerExtractor ? await buildExtractedBaseTTSVoiceRequests(true) : null;
+        const allBaseRequests = [...baseTTSVoiceRequests, ...(extracted?.requests ?? [])];
         await ttsService.clearCachedAudio([
-          ...ttsVoiceRequests,
-          ...(extracted?.requests ?? []),
+          ...collectAllTakeCacheRequests(allBaseRequests),
           ...(extracted?.speakersCacheKey ? [{ cacheKey: extracted.speakersCacheKey }] : []),
         ]);
+        clearLineTakes(allBaseRequests.map((request) => request.cacheKey));
+        await clearLineTakesForMessage(message.id);
       } catch (err) {
         console.warn("[TTS] Clearing the cached voice failed:", err);
         toast.error(localizeUi("ui.chat.chatmessage.clearCachedVoiceFailed"));
@@ -3043,12 +3178,12 @@ export const ChatMessage = memo(function ChatMessage({
       }
     })();
   }, [
-    buildExtractedTTSVoiceRequests,
+    baseTTSVoiceRequests,
+    buildExtractedBaseTTSVoiceRequests,
     clearingTTS,
     hasTTSContent,
     localizeUi,
     message.id,
-    ttsVoiceRequests,
     usesTTSSpeakerExtractor,
   ]);
 
@@ -3069,11 +3204,8 @@ export const ChatMessage = memo(function ChatMessage({
   }, [displayContent, message.id, onVisualNovelSpeechParagraph, ttsConfig, visualNovel, visualNovelSpeech]);
 
   const displayName = isUser ? userName : charName;
-  const avatarUrl = isUser
-    ? msgPersona
-      ? (msgPersona.avatarUrl ?? null)
-      : (personaInfo?.avatarUrl ?? null)
-    : (resolvedCharacterInfo?.avatarUrl ?? null);
+  const userAvatar = isUser ? userMessageAvatar(msgPersona, personaInfo) : null;
+  const avatarUrl = userAvatar ? userAvatar.url : (resolvedCharacterInfo?.avatarUrl ?? null);
   const personaExpressionId =
     isUser && typeof msgPersona?.personaId === "string" ? msgPersona.personaId : personaInfo?.id;
   const expressionAvatarUrl =
@@ -3083,11 +3215,7 @@ export const ChatMessage = memo(function ChatMessage({
         ? (expressionAvatarResolver?.(message, resolvedCharacterId) ?? null)
         : null;
   const displayAvatarUrl = expressionAvatarUrl ?? avatarUrl;
-  const personaAvatarCrop = isUser
-    ? msgPersona
-      ? (normalizeAvatarCrop(msgPersona.avatarCrop) ?? null)
-      : (personaInfo?.avatarCrop ?? null)
-    : null;
+  const personaAvatarCrop = userAvatar?.crop ?? null;
   const avatarCropStyle = expressionAvatarUrl
     ? {}
     : isUser
@@ -3207,10 +3335,17 @@ export const ChatMessage = memo(function ChatMessage({
         const expressionUrl = expressionAvatarResolver?.(message, id) ?? null;
         const url = expressionUrl ?? info?.avatarUrl ?? reference?.avatarUrl;
         if (!url) return null;
+        // The crop comes with its picture: a worn wardrobe picture (#10274) without a crop must not take the
+        // reference avatar's.
+        const crop = expressionUrl
+          ? null
+          : info?.avatarUrl
+            ? (info.avatarCrop ?? null)
+            : normalizeAvatarCrop(reference?.avatarCrop);
         return {
           id,
           url,
-          crop: expressionUrl ? null : (info?.avatarCrop ?? normalizeAvatarCrop(reference?.avatarCrop)),
+          crop,
           nameColor: info?.nameColor || fallbackPalette[index % fallbackPalette.length]!,
         };
       })
@@ -3307,11 +3442,13 @@ export const ChatMessage = memo(function ChatMessage({
     [fullText, isStreaming, visualNovel],
   );
 
+  // A live row's own content is empty; the live stream text it renders counts the paragraphs instead.
+  const rendersLiveStream = !!isStreaming && !!streamingContent;
   useEffect(() => {
-    if (visualNovel && onVisualNovelParagraphCount) {
+    if (visualNovel && onVisualNovelParagraphCount && !rendersLiveStream) {
       onVisualNovelParagraphCount(Math.max(1, vnParagraphs.length));
     }
-  }, [onVisualNovelParagraphCount, visualNovel, vnParagraphs.length]);
+  }, [onVisualNovelParagraphCount, rendersLiveStream, visualNovel, vnParagraphs.length]);
 
   const activeVnParagraphIndex =
     visualNovelParagraphIndex != null
@@ -4078,10 +4215,37 @@ export const ChatMessage = memo(function ChatMessage({
           title={localizeUi("ui.chat.chatmessage.clearCachedVoice")}
           disabled={!hasTTSContent || clearingTTS || (ttsBusy && !isSpeakingThis)}
         />
+        <ActionBtn
+          icon={<AudioLines size={MESSAGE_ACTION_ICON_SIZE} />}
+          onClick={openTTSScriptModal}
+          title={localizeUi("ui.chat.chatmessage.ttsScriptAndTakes")}
+          disabled={!hasTTSContent || clearingTTS}
+        />
         <TTSLineVolumeSlider volume={ttsLineVolume} onVolumeChange={handleTTSLineVolumeChange} dark />
       </MessageAudioMenu>
     </>
   );
+
+  const ttsScriptModal =
+    ttsScriptModalMounted && ttsConfig ? (
+      <Suspense fallback={null}>
+        <TTSScriptModal
+          open={showTTSScriptModal}
+          onClose={() => setShowTTSScriptModal(false)}
+          messageId={message.id}
+          chatId={message.chatId}
+          volume={ttsLinePlaybackVolume}
+          audioConnectionId={ttsAudioConnectionId ?? undefined}
+          policy={resolveTTSSynthesisPolicy(ttsConfig)}
+          usesSpeakerExtractor={usesTTSSpeakerExtractor}
+          baseVoiceRequests={baseTTSVoiceRequests}
+          buildBaseRequestsWithOrigins={buildBaseTTSRequestsWithOrigins}
+          extractorInfo={ttsExtractorInfo}
+          speakerSuggestions={ttsSpeakerSuggestions}
+          onPlayMessage={playMessageTTS}
+        />
+      </Suspense>
+    ) : null;
 
   const vnAvatarCropStyle = expressionAvatarUrl ? {} : avatarCropStyle;
 
@@ -4160,6 +4324,7 @@ export const ChatMessage = memo(function ChatMessage({
             {ttsEnabled && <div className="mt-2 flex flex-wrap items-center gap-2">{roleplayTtsControls}</div>}
           </div>
         </div>
+        {ttsScriptModal}
         {imageLightbox && (
           <ChatImageLightbox
             image={imageLightbox.image}
@@ -4863,6 +5028,7 @@ export const ChatMessage = memo(function ChatMessage({
             onClose={() => setShowGenerationReplay(false)}
           />
         )}
+        {ttsScriptModal}
 
         {imageLightbox && (
           <ChatImageLightbox
@@ -5082,6 +5248,12 @@ export const ChatMessage = memo(function ChatMessage({
                 onClick={handleClearCachedVoice}
                 title={localizeUi("ui.chat.chatmessage.clearCachedVoice")}
                 disabled={!hasTTSContent || clearingTTS || (ttsBusy && !isSpeakingThis)}
+              />
+              <ActionBtn
+                icon={<AudioLines size={MESSAGE_ACTION_ICON_SIZE} />}
+                onClick={openTTSScriptModal}
+                title={localizeUi("ui.chat.chatmessage.ttsScriptAndTakes")}
+                disabled={!hasTTSContent || clearingTTS}
               />
               <TTSLineVolumeSlider volume={ttsLineVolume} onVolumeChange={handleTTSLineVolumeChange} />
             </MessageAudioMenu>
@@ -5405,6 +5577,7 @@ export const ChatMessage = memo(function ChatMessage({
           onClose={() => setShowGenerationReplay(false)}
         />
       )}
+      {ttsScriptModal}
 
       {imageLightbox && (
         <ChatImageLightbox

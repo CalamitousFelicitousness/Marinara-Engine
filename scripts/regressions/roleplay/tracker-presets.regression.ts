@@ -385,6 +385,81 @@ try {
   );
   assert.equal(seededPlayer.customTrackerFields![1]!.value, "wary");
 
+  // ── A Characters card played as the player brings its own layer ──
+  // The chat files it under personaCharacterId, and Apply reads it as the
+  // character half reads a cast card: tracker fields and enabled RPG pools.
+  const played = await characters.create({
+    name: "Wanderer",
+    description: "",
+    personality: "",
+    scenario: "",
+    first_mes: "",
+    mes_example: "",
+    creator_notes: "",
+    system_prompt: "",
+    post_history_instructions: "",
+    tags: [],
+    creator: "",
+    character_version: "1.0",
+    alternate_greetings: [],
+    character_book: null,
+    extensions: {
+      talkativeness: 0.5,
+      fav: false,
+      world: "",
+      depth_prompt: { prompt: "", depth: 4 },
+      backstory: "",
+      appearance: "",
+      trackerCustomFieldDefaults: [{ name: "Mood", value: "curious" }],
+      rpgStats: {
+        enabled: true,
+        attributes: [],
+        hp: { value: 40, max: 40 },
+        pools: [{ name: "Grit", value: 40, max: 50, color: "#ef4444" }],
+      },
+    },
+  } as never);
+  assert.ok(played);
+  assert.equal(played.library, "character", "fixture card must sit in the Characters library");
+
+  const playedChat = await chats.create({
+    name: "Played card chat",
+    mode: "roleplay",
+    characterIds: [],
+    groupId: null,
+    personaId: null,
+    personaCharacterId: played.id,
+    promptPresetId: null,
+    connectionId: null,
+  });
+  assert.ok(playedChat);
+
+  const playedApply = await app.inject({
+    method: "POST",
+    url: "/api/tracker-presets/apply",
+    payload: { chatId: playedChat.id, presetId: preset.id },
+  });
+  assert.equal(playedApply.statusCode, 200);
+  assert.equal(playedApply.json().persona, true);
+
+  const playedSnapshot = await gameStates.getLatest(playedChat.id);
+  const playedBars = JSON.parse(String(playedSnapshot?.personaStats ?? "[]")) as Array<{ name: string; value: number }>;
+  assert.deepEqual(
+    playedBars.map((bar) => bar.name),
+    ["Satiety", "Grit"],
+    "the played card's RPG pools follow the preset's bars",
+  );
+  assert.equal(playedBars[1]!.value, 40, "the played card's starting value survives");
+  const playedPlayer = JSON.parse(String(playedSnapshot?.playerStats ?? "{}")) as {
+    customTrackerFields?: Array<{ name: string; value: string }>;
+  };
+  assert.deepEqual(
+    (playedPlayer.customTrackerFields ?? []).map((field) => field.name),
+    ["Chore", "Mood"],
+    "the played card's tracker fields reach PlayerStats.customTrackerFields",
+  );
+  assert.equal(playedPlayer.customTrackerFields![1]!.value, "curious");
+
   // ── Non-roleplay modes are untouched ──
   const convo = await chats.create({
     name: "Convo",

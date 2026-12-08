@@ -14,6 +14,22 @@ export interface ChatMessage {
   content: string;
   /** Internal context-fitting hint: prompt data is preserved before chat history. */
   contextKind?: "prompt" | "history" | "injection";
+  /**
+   * Internal context-fitting hint: another speaker's history reply that individual group scoping sends with the user
+   * role. It is never taken for the person's newest message.
+   */
+  scopedToUserRole?: boolean;
+  /**
+   * Internal context-fitting hint: where other speakers' scoped replies sit in this message after strict formatting
+   * merged them into the person's turn (start offset and current text), so fitting can shorten them and keep the
+   * person's own words whole.
+   */
+  scopedParts?: Array<{ start: number; text: string }>;
+  /**
+   * Internal context-fitting hint: this user message holds the person's own turn, though formatting merged other
+   * content into it (a post-history section or another speaker's reply) and it is no longer plain history.
+   */
+  holdsPersonTurn?: boolean;
   /** For tool result messages */
   tool_call_id?: string;
   /** For assistant messages with tool calls */
@@ -82,6 +98,11 @@ export interface ChatOptions {
   maxContext?: number;
   /** Managed context must fail visibly instead of silently trimming scene history or instructions. */
   preserveContext?: boolean;
+  /**
+   * A chat send: context fitting never cuts the newest user message, and a prompt that cannot fit with it whole stops
+   * with an error instead of going out without it.
+   */
+  keepLatestUserTurn?: boolean;
   topP?: number;
   topK?: number;
   minP?: number;
@@ -295,6 +316,15 @@ export interface ImageAnimation {
   frameDurationMs?: number;
 }
 
+/**
+ * What a reference picture is for NovelAI V5 Precise Reference:
+ * - `identity`: who the character is (avatar, Character Sheet, a Form's picture). "Prefer same outfit" off, so the
+ *   prompt dresses them.
+ * - `outfit`: the worn outfit on the character. "Prefer same outfit" on.
+ * - `outfit-only`: only the clothes, worn by someone else in the picture. Sent as NovelAI's Outfit type.
+ */
+export type NovelAiReferenceRole = "identity" | "outfit" | "outfit-only";
+
 export interface ImageGenRequest {
   prompt: string;
   /** OpenAI GPT Image generation quality. Ignored by unsupported services and models. */
@@ -324,6 +354,11 @@ export interface ImageGenRequest {
    * for callers whose prompt names the outfit. Default true keeps the reference's outfit, as V4.5 does.
    */
   preferReferenceOutfit?: boolean;
+  /**
+   * NovelAI V5 Precise Reference: what each picture in `referenceImages` is (same index), which picks its type and
+   * "Prefer same outfit". A missing entry is sent as today (Character & Style, outfit on).
+   */
+  referenceRoles?: Array<NovelAiReferenceRole | null | undefined>;
   /** The reference image already is the requested canvas (an in-place edit such as a blink picture), so
    *  providers must keep its framing rather than compose a new picture around it. */
   referenceIsCanvas?: boolean;

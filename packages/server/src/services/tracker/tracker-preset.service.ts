@@ -17,6 +17,7 @@
 import type { FastifyInstance } from "fastify";
 import {
   characterTrackerCustomFieldDefaultsToRecord,
+  chatPlayerCardId,
   comparableTrackerName,
   isGamePartyNpcId,
   mergeTrackerNamedEntries,
@@ -47,11 +48,7 @@ import { createCharactersStorage } from "../storage/characters.storage.js";
 import { createChatsStorage } from "../storage/chats.storage.js";
 import { createGameStateStorage } from "../storage/game-state.storage.js";
 import { createTrackerPresetsStorage } from "../storage/tracker-presets.storage.js";
-import {
-  isManualTrackerCharacterId,
-  parseTrackerCastCharacterId,
-  resolveActivePersonaCandidate,
-} from "../../routes/generate/generate-route-utils.js";
+import { isManualTrackerCharacterId, parseTrackerCastCharacterId } from "../../routes/generate/generate-route-utils.js";
 
 export interface TrackerPresetApplyResult {
   applied: boolean;
@@ -225,6 +222,38 @@ async function readCardTrackerDefaults(app: FastifyInstance, characterId: string
   };
 }
 
+/**
+ * The player card's own rows, read by the card's library: a Personas card from its `personaStats`, a Characters
+ * card the way the character half reads one. The player is one card id from either library (`chatPlayerCardId`).
+ */
+async function readPlayerTrackerDefaults(
+  app: FastifyInstance,
+  chatId: string,
+  playerCardId: string | null,
+): Promise<{ bars: CharacterStat[]; fields: CustomTrackerField[] }> {
+  const storage = createCharactersStorage(app.db);
+  const card = playerCardId ? await storage.getById(playerCardId) : null;
+  if (!card) return { bars: [], fields: [] };
+  if (card.library !== "persona") {
+    const defaults = await readCardTrackerDefaults(app, card.id);
+    return {
+      bars: defaults?.stats ?? [],
+      fields: Object.entries(defaults?.fields ?? {}).map(([name, value]) => ({ name, value })),
+    };
+  }
+  // Card-level persona defaults ride inside the personaStats JSON blob, whose
+  // normalizers preserve unknown keys, so no personas column was added.
+  const persona = await storage.getPersona(card.id, chatId);
+  const config = persona ? normalizePersonaStats(persona.data.extensions.personaStats) : undefined;
+  return {
+    bars: Array.isArray(config?.bars) ? (config.bars as CharacterStat[]) : [],
+    fields: normalizeCharacterTrackerCustomFieldDefaults(config?.fields).map((field) => ({
+      name: field.name,
+      value: field.value,
+    })),
+  };
+}
+
 /** Append rows the base does not already name, preserving the base's order and values. */
 function appendUnnamedRows<T extends { name: string }>(base: readonly T[], extra: readonly T[]): T[] {
   const known = new Set(base.map((row) => comparableTrackerName(row.name)).filter(Boolean));
@@ -296,7 +325,9 @@ export async function applyTrackerPresetToChat(
     chatId: string;
     mode?: string | null;
     characterIds: readonly string[];
+    /** The chat's two player fields; `personaCharacterId` wins, as in `chatPlayerCardId`. */
     personaId?: string | null;
+    personaCharacterId?: string | null;
     /** `null` = chat opted out, `undefined` = inherit the global selection. */
     chatPresetId?: string | null;
     /** Bypass resolution, e.g. when the caller applies a specific preset by id. */
@@ -406,26 +437,18 @@ export async function applyTrackerPresetToChat(
   let touchedPersona = false;
 
   if (includePersona && hasPersonaPayload) {
-    // Card-level persona defaults ride inside the personaStats JSON blob, whose
-    // normalizers preserve unknown keys, so no personas column was added.
-    const charactersStore = createCharactersStorage(app.db);
-    const personas = await charactersStore.listPersonas();
-    const persona = resolveActivePersonaCandidate(personas, options.personaId ?? null, "roleplay");
-    const personaConfig = persona ? normalizePersonaStats(persona.data.extensions.personaStats) : undefined;
+    const player = await readPlayerTrackerDefaults(app, options.chatId, chatPlayerCardId(options));
 
-    const cardBars = Array.isArray(personaConfig?.bars) ? (personaConfig.bars as CharacterStat[]) : [];
-    const cardFields = normalizeCharacterTrackerCustomFieldDefaults(personaConfig?.fields);
-
-    nextPersonaStats = mergeTrackerNamedEntries(mergeTrackerNamedEntries(presetPersonaStats, cardBars), personaStats);
+    nextPersonaStats = mergeTrackerNamedEntries(
+      mergeTrackerNamedEntries(presetPersonaStats, player.bars),
+      personaStats,
+    );
 
     const existingCustomFields = Array.isArray(playerStats?.customTrackerFields)
       ? (playerStats.customTrackerFields as CustomTrackerField[])
       : [];
     const mergedCustomFields = mergeTrackerNamedEntries<CustomTrackerField>(
-      mergeTrackerNamedEntries<CustomTrackerField>(
-        presetPersonaFields,
-        cardFields.map((field) => ({ name: field.name, value: field.value })),
-      ),
+      mergeTrackerNamedEntries<CustomTrackerField>(presetPersonaFields, player.fields),
       existingCustomFields,
     );
 

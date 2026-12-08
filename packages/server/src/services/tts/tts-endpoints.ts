@@ -48,6 +48,21 @@ export function pocketTtsV1BaseUrl(baseUrl: string): string {
   return baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
 }
 
+/**
+ * A request URL on an OpenAI-compatible voice server (#10193). Its address may be the API root (`…/v1`) or the whole
+ * `/audio/speech` endpoint: that ending comes off, `path` goes on, and the query string stays. So `/audio/speech`
+ * gives a whole endpoint back as typed, and the voice and model lists ask the same server.
+ */
+export function openAiVoiceUrl(address: string, path: string): string {
+  const queryAt = address.search(/[?#]/u);
+  const root = queryAt < 0 ? address : address.slice(0, queryAt);
+  const query = queryAt < 0 ? "" : address.slice(queryAt);
+  // A loop, not /\/+$/: that regex backtracks quadratically on a long run of slashes (CodeQL js/polynomial-redos).
+  let end = root.length;
+  while (end > 0 && root.charCodeAt(end - 1) === 47) end--;
+  return `${root.slice(0, end).replace(/\/audio\/speech$/iu, "")}${path}${query}`;
+}
+
 export function elevenLabsHeaders(apiKey: string): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (apiKey) headers["xi-api-key"] = apiKey;

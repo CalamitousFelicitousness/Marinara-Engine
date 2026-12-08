@@ -21,7 +21,7 @@ import {
 import { toast } from "sonner";
 import { useUIStore, type ConversationMessageStyle } from "../../stores/ui.store";
 import { cn, copyToClipboard, getAvatarCropStyle } from "../../lib/utils";
-import { normalizeAvatarCrop, readMultiSwipePendingMarker } from "@marinara-engine/shared";
+import { readMultiSwipePendingMarker } from "@marinara-engine/shared";
 import { resolveMessageMacros } from "../../lib/chat-macros";
 import { readChatVariables } from "../../lib/state-editor/chat-variables-editor-source";
 import { useTranslate } from "../../hooks/use-translate";
@@ -32,6 +32,7 @@ import { api, ApiError } from "../../lib/api-client";
 import { chatKeys } from "../../hooks/use-chats";
 import { useChatGalleryFilenameIndex } from "../../hooks/use-characters";
 import type { CharacterMap, MessageSelectionToggle, PersonaInfo } from "./chat-area.types";
+import { userMessageAvatar } from "./user-message-avatar";
 import { MESSAGE_SELECTION_SURFACE_CLASS } from "./message-selection-styles";
 import { GenerationReplayDetailsModal, hasGenerationReplayDetails } from "./GenerationReplayDetailsModal";
 import { GenerationFallbackMarker } from "./GenerationFallbackMarker";
@@ -216,7 +217,7 @@ export const ConversationMessage = memo(function ConversationMessage({
   const presetVariables = useMessagePresetVariables(`${message.id}:${message.activeSwipeIndex ?? 0}`);
   const scopedRegexMode = useMemo(() => parseChatMetadata(activeChatMetadata).scopedRegexMode, [activeChatMetadata]);
   const chatVariables = useMemo(() => readChatVariables(activeChatMetadata), [activeChatMetadata]);
-  const { applyToAIOutput } = useApplyRegex();
+  const { applyToAIOutput, applyToUserDisplay } = useApplyRegex();
 
   // ── Translation ──
   const { translate, translations, translationSources, translating } = useTranslate();
@@ -316,20 +317,9 @@ export const ConversationMessage = memo(function ConversationMessage({
   const galleryIndex = useChatGalleryFilenameIndex(chatCharacterIds);
 
   const msgPersona = isUser && extra.personaSnapshot ? extra.personaSnapshot : null;
-  const avatarUrl = isUser
-    ? plainUserMessages
-      ? null
-      : msgPersona
-        ? (msgPersona.avatarUrl ?? null)
-        : (personaInfo?.avatarUrl ?? null)
-    : (resolvedCharacterInfo?.avatarUrl ?? null);
-  const personaAvatarCrop = isUser
-    ? plainUserMessages
-      ? null
-      : msgPersona
-        ? (normalizeAvatarCrop(msgPersona.avatarCrop) ?? null)
-        : (personaInfo?.avatarCrop ?? null)
-    : null;
+  const userAvatar = isUser && !plainUserMessages ? userMessageAvatar(msgPersona, personaInfo) : null;
+  const avatarUrl = isUser ? (userAvatar?.url ?? null) : (resolvedCharacterInfo?.avatarUrl ?? null);
+  const personaAvatarCrop = userAvatar?.crop ?? null;
   const avatarCropStyle = isUser
     ? getAvatarCropStyle(personaAvatarCrop)
     : getAvatarCropStyle(resolvedCharacterInfo?.avatarCrop);
@@ -446,9 +436,19 @@ export const ConversationMessage = memo(function ConversationMessage({
         }),
       );
     }
-    return formatTextQuotes(resolveDisplayMacros(message.content), quoteFormat);
+    const userText = isUser
+      ? applyToUserDisplay(message.content, message.extra, {
+          depth: messageDepth,
+          resolveMacros: resolveDisplayMacros,
+          scopedMode: scopedRegexMode,
+          characterId: message.characterId,
+        })
+      : message.content;
+    return formatTextQuotes(resolveDisplayMacros(userText), quoteFormat);
   }, [
     applyToAIOutput,
+    applyToUserDisplay,
+    message.extra,
     isSystem,
     isUser,
     macroContext,
@@ -476,10 +476,20 @@ export const ConversationMessage = memo(function ConversationMessage({
           }),
         );
       }
-      return formatTextQuotes(resolveDisplayMacros(part), quoteFormat);
+      const userPart = isUser
+        ? applyToUserDisplay(part, message.extra, {
+            depth: messageDepth,
+            resolveMacros: resolveDisplayMacros,
+            scopedMode: scopedRegexMode,
+            characterId: message.characterId,
+          })
+        : part;
+      return formatTextQuotes(resolveDisplayMacros(userPart), quoteFormat);
     });
   }, [
     applyToAIOutput,
+    applyToUserDisplay,
+    message.extra,
     contentParts,
     isSystem,
     isUser,

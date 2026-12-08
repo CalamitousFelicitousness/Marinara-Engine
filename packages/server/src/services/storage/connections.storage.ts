@@ -336,7 +336,7 @@ async function moveAcrossServices(
       model,
       // An automatic name (the old id) becomes the new model's name; a typed name stays.
       name: row.name.trim() === row.model ? (entry?.name ?? model) : row.name,
-      ...(context ? { maxContext: context } : {}),
+      ...(context ? { maxContext: context, maxContextSource: "catalog" } : {}),
       ...(maxOutput && row.maxTokensOverride && row.maxTokensOverride > maxOutput
         ? { maxTokensOverride: maxOutput }
         : {}),
@@ -893,6 +893,7 @@ export function createConnectionsStorage(db: DB) {
         imagePath: input.imagePath ?? null,
         icon: input.icon ?? null,
         maxContext: input.maxContext ?? 128000,
+        maxContextSource: input.maxContext === undefined ? "" : (input.maxContextSource ?? ""),
         isDefault: String(takesMainDefaults(input.provider) && (input.isDefault ?? false)),
         fallbackForMain: String(providerCategory === "language" && (input.fallbackForMain ?? false)),
         useForRandom: String(takesMainDefaults(input.provider) && (input.useForRandom ?? false)),
@@ -1046,7 +1047,10 @@ export function createConnectionsStorage(db: DB) {
           Object.entries(current).some(([key, value]) => value !== expected[key as keyof typeof expected])
         )
           return false;
-        await tx.update(apiConnections).set({ maxContext, updatedAt: now() }).where(eq(apiConnections.id, expected.id));
+        await tx
+          .update(apiConnections)
+          .set({ maxContext, maxContextSource: "server", updatedAt: now() })
+          .where(eq(apiConnections.id, expected.id));
         return true;
       });
     },
@@ -1175,6 +1179,10 @@ export function createConnectionsStorage(db: DB) {
         if (data.imagePath === undefined) updateFields.imagePath = null;
       }
       if (data.maxContext !== undefined) updateFields.maxContext = data.maxContext;
+      // A changed context size with no source given is one the user set, which the app-open refresh never replaces.
+      if (data.maxContextSource !== undefined) updateFields.maxContextSource = data.maxContextSource;
+      else if (data.maxContext !== undefined && data.maxContext !== existing.maxContext)
+        updateFields.maxContextSource = "user";
       if (data.isDefault !== undefined) {
         updateFields.isDefault = String(data.isDefault);
       }
@@ -1409,6 +1417,7 @@ export function createConnectionsStorage(db: DB) {
         imagePath: source.imagePath,
         icon: source.icon,
         maxContext: source.maxContext,
+        maxContextSource: source.maxContextSource,
         isDefault: "false",
         fallbackForMain: "false",
         useForRandom: "false",

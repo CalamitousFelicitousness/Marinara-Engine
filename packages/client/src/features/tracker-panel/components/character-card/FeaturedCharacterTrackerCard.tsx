@@ -45,7 +45,7 @@ import { FeaturedFieldList } from "./FeaturedCharacterFields";
 import { FeaturedCharacterNameplate } from "./FeaturedCharacterNameplate";
 import { FeaturedCharacterPortrait } from "./FeaturedCharacterPortrait";
 import { ExternalThoughtBubble, InlineThoughtBubble } from "./CharacterThoughtBubbles";
-import { useTrackerLockContext } from "../TrackerLockContext";
+import { useCharacterTrackerFieldOn, useTrackerLockContext } from "../TrackerLockContext";
 import { useTranslation as useUiTranslation } from "react-i18next";
 
 const FEATURED_CARD_CLASS = cn(
@@ -126,12 +126,13 @@ export function FeaturedCharacterTrackerCard({
   const trackerWindow = useTrackerWindow();
   const trackerDocument = trackerWindow.document;
   const { hideMode = false, lockMode } = useTrackerLockContext();
+  const fieldOn = useCharacterTrackerFieldOn();
   const thoughtAnchorRef = useRef<HTMLDivElement | null>(null);
   const thoughtBubbleRef = useRef<HTMLDivElement | null>(null);
   const thoughtControlRef = useRef<HTMLButtonElement | null>(null);
   const [thoughtsOpen, setThoughtsOpen] = useState(false);
   const mutations = useCharacterCardMutations({ character, characterIndex, onUpdate });
-  const characterStats = Array.isArray(character.stats) ? character.stats : [];
+  const characterStats = fieldOn("stats") && Array.isArray(character.stats) ? character.stats : [];
   const featuredStatColumnHeightRem =
     trackerPanelSizeProfile === "expanded"
       ? TRACKER_PROFILE_PORTRAIT_ROOMY_MEDIA_STAGE_REM
@@ -141,8 +142,8 @@ export function FeaturedCharacterTrackerCard({
     trackerStatStackHeight(characterStats.length, "tight", addMode) > featuredStatColumnHeightRem;
   const thoughtsHidden = mutations.isFieldHidden("thoughts");
   const toggleThoughtsHidden = () => mutations.toggleFieldHidden("thoughts");
-  const hasThoughtsControl = !thoughtsHidden || hideMode;
-  const hasCharacterStatBlock = characterStats.length > 0 || addMode;
+  const hasThoughtsControl = fieldOn("thoughts") && (!thoughtsHidden || hideMode);
+  const hasCharacterStatBlock = fieldOn("stats") && (characterStats.length > 0 || addMode);
   const renderCharacterGauges = shouldRenderStatGauges(statDisplayMode, addMode, deleteMode, lockMode);
   const featuredPortraitSide = getTrackerProfilePortraitSide(trackerPanelSide);
   const featuredDetailsSide = getOppositeTrackerProfileSide(featuredPortraitSide);

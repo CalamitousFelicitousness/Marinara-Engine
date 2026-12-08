@@ -79,10 +79,11 @@ import { useTranslation as useUiTranslation } from "react-i18next";
 import { TRACKER_PANEL_BUBBLE_ID, useFloatingWindowStore } from "../../stores/floating-window.store";
 import { closeTrackerPanel } from "../../lib/tracker-panel-surface";
 import { isModalOverlayOpen } from "../../lib/layer-stack";
+import { useCardEditorLibraryRouting } from "../../hooks/use-card-editor-library-routing";
 
 const ChatArea = preloadedLazy(() => import("../chat/ChatArea").then((module) => module.ChatArea));
-const CharacterEditor = preloadedLazy(() =>
-  import("../characters/CharacterEditor").then((module) => module.CharacterEditor),
+const CardEditorScreen = preloadedLazy(() =>
+  import("../cards/CardEditorScreen").then((module) => module.CardEditorScreen),
 );
 const CharacterLibraryView = preloadedLazy(() =>
   import("../characters/CharacterLibraryView").then((module) => module.CharacterLibraryView),
@@ -100,7 +101,6 @@ const ConnectionEditor = preloadedLazy(() =>
 );
 const AgentEditor = preloadedLazy(() => import("../agents/AgentEditor").then((module) => module.AgentEditor));
 const ToolEditor = preloadedLazy(() => import("../agents/ToolEditor").then((module) => module.ToolEditor));
-const PersonaEditor = preloadedLazy(() => import("../personas/PersonaEditor").then((module) => module.PersonaEditor));
 const RegexScriptEditor = preloadedLazy(() =>
   import("../agents/RegexScriptEditor").then((module) => module.RegexScriptEditor),
 );
@@ -568,6 +568,8 @@ export function AppShell({
   const closeSpatialMapDetail = useUIStore((s) => s.closeSpatialMapDetail);
   const debugMode = useUIStore((s) => s.debugMode);
   const setEditorDirty = useUIStore((s) => s.setEditorDirty);
+  const openCharacterDetail = useUIStore((s) => s.openCharacterDetail);
+  const openPersonaDetail = useUIStore((s) => s.openPersonaDetail);
   const openLorebookDetail = useUIStore((s) => s.openLorebookDetail);
   const closeAgentDetail = useUIStore((s) => s.closeAgentDetail);
   const closeAllDetails = useUIStore((s) => s.closeAllDetails);
@@ -582,11 +584,23 @@ export function AppShell({
     [queryClient],
   );
   const openSpatialLorebook = useCallback(
-    (lorebookId: string) => {
+    (lorebookId: string, entryId?: string) => {
       void refreshLorebooks();
-      openLorebookDetail(lorebookId);
+      openLorebookDetail(lorebookId, entryId ? { initialTab: "entries", entryId } : undefined);
     },
     [openLorebookDetail, refreshLorebooks],
+  );
+  const openCapabilityCharacter = useCallback(
+    (characterId: string) => {
+      openCharacterDetail(characterId);
+    },
+    [openCharacterDetail],
+  );
+  const openCapabilityPersona = useCallback(
+    (personaId: string) => {
+      openPersonaDetail(personaId);
+    },
+    [openPersonaDetail],
   );
   const closeFeatureDetail = useCallback(() => {
     // Popping back to another surface leaves the agents panel out of sight, so it only opens when nothing was popped.
@@ -664,9 +678,8 @@ export function AppShell({
     if (!rightPanelEverOpened) return;
     const preload = () => {
       for (const view of [
-        CharacterEditor,
+        CardEditorScreen,
         CharacterLibraryView,
-        PersonaEditor,
         LorebookEditor,
         PresetEditor,
         ProfileEditor,
@@ -821,6 +834,7 @@ export function AppShell({
   const agentDetailId = useUIStore((s) => s.agentDetailId);
   const toolDetailId = useUIStore((s) => s.toolDetailId);
   const personaDetailId = useUIStore((s) => s.personaDetailId);
+  useCardEditorLibraryRouting();
   const regexDetailId = useUIStore((s) => s.regexDetailId);
   const botBrowserOpen = useUIStore((s) => s.botBrowserOpen);
   const gameAssetsBrowserOpen = useUIStore((s) => s.gameAssetsBrowserOpen);
@@ -959,7 +973,7 @@ export function AppShell({
   const detailView = regexDetailId ? (
     <RegexScriptEditor />
   ) : personaDetailId ? (
-    <PersonaEditor />
+    <CardEditorScreen key={`persona:${personaDetailId}`} library="persona" id={personaDetailId} />
   ) : toolDetailId ? (
     <ToolEditor />
   ) : agentDetailId ? (
@@ -980,6 +994,8 @@ export function AppShell({
           confirmAction: showConfirmDialog,
           onDirtyChange: setEditorDirty,
           onOpenLorebook: openSpatialLorebook,
+          onOpenCharacter: openCapabilityCharacter,
+          onOpenPersona: openCapabilityPersona,
           onLorebooksChanged: refreshLorebooks,
           onOpenChatSummarySettings: activeChat?.mode === "roleplay" ? openChatSummarySettings : undefined,
           onOpenActivePromptPresetEditor: activeChat?.promptPresetId ? openActivePromptPresetEditor : undefined,
@@ -993,7 +1009,7 @@ export function AppShell({
   ) : profileDetailId ? (
     <ProfileEditor />
   ) : characterDetailId ? (
-    <CharacterEditor />
+    <CardEditorScreen key={`character:${characterDetailId}`} library="character" id={characterDetailId} />
   ) : characterLibraryOpen ? (
     <CharacterLibraryView key={cardLibraryKind} />
   ) : agentCatalogOpen ? (

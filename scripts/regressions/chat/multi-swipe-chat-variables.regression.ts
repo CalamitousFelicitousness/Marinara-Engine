@@ -1,5 +1,6 @@
-// Multiswipe candidates share one prompt, so a {{setvar}} that prompt ran belongs
-// to every candidate. Browsing from candidate 1 to another must not undo it.
+// Multiswipe candidates share one prompt, so a {{setvar}} that prompt ran and the lorebook
+// timing its scan advanced belong to every candidate. Browsing from candidate 1 to another
+// must not undo either.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -63,6 +64,15 @@ try {
     content: "Met: {{setvar::met::yes}}{{getvar::met}}",
     constant: true,
   } as never);
+  const timed = await lorebooks.createEntry({
+    lorebookId: book.id,
+    name: "Timed",
+    content: "Timed lore.",
+    keys: ["hello"],
+    cooldown: 3,
+  } as never);
+  assert.ok(timed);
+  const timedId = timed.id;
   const chat = (await chats.create({
     name: "Multiswipe variables",
     mode: "roleplay",
@@ -71,10 +81,9 @@ try {
     promptPresetId: null,
   }))!;
   await chats.patchMetadata(chat.id, { enableAgents: false, enableTools: false, activeLorebookIds: [book.id] });
-  const met = async () => {
-    const metadata = (await chats.getById(chat.id))!.metadata;
-    return (typeof metadata === "string" ? JSON.parse(metadata) : metadata).macroVariables?.met;
-  };
+  const parse = (value: unknown) => (typeof value === "string" ? JSON.parse(value) : value);
+  const met = async () => parse((await chats.getById(chat.id))!.metadata).macroVariables?.met;
+  const timing = async () => parse((await chats.getById(chat.id))!.metadata).entryTimingStates?.[timedId];
 
   const response = await app.inject({
     method: "POST",
@@ -85,13 +94,22 @@ try {
   assert.ok(!response.body.includes('"type":"error"'), response.body);
   assert.equal(completions, 3, "three candidates were generated");
   assert.equal(await met(), "yes", "the turn's prompt set the variable");
+  const turnTiming = await timing();
+  assert.ok(turnTiming, "the turn's scan started the timed entry's cooldown");
 
   const reply = (await chats.listMessages(chat.id)).at(-1)!;
   assert.equal(reply.role, "assistant");
-  assert.equal((await chats.getSwipes(reply.id)).length, 3);
+  const swipes = await chats.getSwipes(reply.id);
+  assert.equal(swipes.length, 3);
+  const timingRecords = swipes.map((swipe) => parse(swipe.extra)?.lorebookTimingChanges);
+  assert.ok(timingRecords[0], "candidate 1 records the turn's lorebook timing");
+  for (const record of timingRecords) {
+    assert.deepEqual(record, timingRecords[0], "every candidate carries candidate 1's timing record");
+  }
   for (const index of [1, 2, 0]) {
     await chats.setActiveSwipe(reply.id, index);
     assert.equal(await met(), "yes", `browsing to candidate ${index + 1} keeps the turn's variables`);
+    assert.deepEqual(await timing(), turnTiming, `browsing to candidate ${index + 1} keeps the turn's lorebook timing`);
   }
 } finally {
   await app.close();

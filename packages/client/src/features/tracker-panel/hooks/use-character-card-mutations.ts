@@ -35,19 +35,6 @@ import { useTrackerLockContext } from "../components/TrackerLockContext";
 /** Flat character fields the hide control can retire. */
 export type HideableCharacterField = "mood" | "appearance" | "outfit" | "thoughts";
 
-/**
- * Clears a hidden field so it stops reaching the prompt. One entry per field
- * rather than a value lookup: `mood` is `string` while the rest are `string |
- * null`, and a computed-key spread (`{ ...c, [field]: value }`) widens, so the
- * compiler would not catch `mood: null`. Each literal key here is checked.
- */
-const CLEAR_HIDDEN_FIELD: Record<HideableCharacterField, (character: PresentCharacter) => PresentCharacter> = {
-  mood: (character) => ({ ...character, mood: "" }),
-  appearance: (character) => ({ ...character, appearance: null }),
-  outfit: (character) => ({ ...character, outfit: null }),
-  thoughts: (character) => ({ ...character, thoughts: null }),
-};
-
 /** `[name, rawValue, editableText]` per custom field, in insertion order. */
 export type CharacterCustomFieldEntry = readonly [string, unknown, string];
 
@@ -74,7 +61,7 @@ export interface CharacterCardMutations {
   /** Whole-surface extras write. Keys dropped by the editor must not survive the spread. */
   replaceExtras: (nextExtras: Record<string, unknown>) => void;
   isFieldHidden: (field: HideableCharacterField) => boolean;
-  /** Hides or reveals a field, and clears its value on hide so it stops reaching the prompt. */
+  /** Hides or reveals a field. The value is kept; the server leaves hidden fields out of prompts. */
   toggleFieldHidden: (field: HideableCharacterField) => void;
 }
 
@@ -173,7 +160,6 @@ export function useCharacterCardMutations({
           else delete next[key];
           return next;
         });
-        if (nextHidden) onUpdate(CLEAR_HIDDEN_FIELD[field](character));
       },
     };
   }, [character, characterIndex, hiddenTrackerFields, onUpdate, onUpdateFieldLocks, onUpdateHiddenFields]);

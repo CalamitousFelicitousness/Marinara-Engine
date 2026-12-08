@@ -49,10 +49,15 @@ import { useChatStore } from "../../stores/chat.store";
 import { useUIStore } from "../../stores/ui.store";
 import { api, ApiError } from "../../lib/api-client";
 import { EXPORT_FAILED_TOAST_ID } from "../../lib/file-download";
-import { confirmNonEmptyFolderDelete, showConfirmDialog } from "../../lib/app-dialogs";
+import {
+  confirmNonEmptyFolderDelete,
+  promptMoveToFolder,
+  promptNewFolderName,
+  showConfirmDialog,
+} from "../../lib/app-dialogs";
 import { ChoiceSelectionModal } from "../presets/ChoiceSelectionModal";
 import { SelectionActionBar } from "../ui/SelectionActionBar";
-import { LibraryToolbar, SegmentedButtons } from "../ui/LibraryToolbar";
+import { buildFolderCollapseActions, LibraryToolbar, SegmentedButtons, useFolderExpansion } from "../ui/LibraryToolbar";
 import {
   FileText,
   Trash2,
@@ -71,6 +76,9 @@ import {
   ShieldCheck,
   Camera,
   SlidersHorizontal,
+  Upload,
+  Power,
+  PowerOff,
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { translate } from "../../localization/i18n";
@@ -105,7 +113,6 @@ import { isZipFile, readTextFilesFromZip } from "../../lib/read-zip-text";
 import { SettingsSwitch } from "./settings/SettingControls";
 import { PausableLibraryFolder, useLibraryMoveMenu, type EditingLibraryFolder } from "./PausableLibraryFolder";
 import {
-  getNextUnnamedLibraryFolderName,
   useCreateLibraryFolder,
   useDeleteLibraryFolder,
   useLibraryFolders,
@@ -407,6 +414,7 @@ export function PresetsPanel() {
   const selectionMode = selectionTarget === "presets";
   const [selectedPresetIds, setSelectedPresetIds] = useState<Set<string>>(new Set());
   const [exportingSelected, setExportingSelected] = useState(false);
+  const [movingSelected, setMovingSelected] = useState(false);
   const [regexImportError, setRegexImportError] = useState<string | null>(null);
   const [regexImportWarning, setRegexImportWarning] = useState<string | null>(null);
   const [regexImportSuccess, setRegexImportSuccess] = useState<string | null>(null);
@@ -417,7 +425,8 @@ export function PresetsPanel() {
   const [regexDragReadyId, setRegexDragReadyId] = useState<string | null>(null);
   const [draggedFunctionId, setDraggedFunctionId] = useState<string | null>(null);
   const [functionDragReadyId, setFunctionDragReadyId] = useState<string | null>(null);
-  const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
+  const presetFolderIds = useMemo(() => presetFolders.map((folder) => folder.id), [presetFolders]);
+  const presetFolderExpansion = useFolderExpansion(presetFolderIds);
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
   const [editFolderName, setEditFolderName] = useState("");
   const [draggedPresetId, setDraggedPresetId] = useState<string | null>(null);
@@ -552,7 +561,10 @@ export function PresetsPanel() {
     }
   }, []);
 
+  const selectionSessionRef = useRef(0);
+
   const exitSelectionMode = () => {
+    selectionSessionRef.current += 1;
     setSelectionTarget((target) => (target === "presets" ? null : target));
     setSelectedPresetIds(new Set());
   };
@@ -614,20 +626,16 @@ export function PresetsPanel() {
     [localizeUi, uploadPresetImage],
   );
 
-  const handleExportSelected = async () => {
-    if (selectedPresetIds.size === 0) return;
+  const exportPresetIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
     setExportingSelected(true);
     try {
-      const saveStatus = await api.downloadPost(
-        "/prompts/export-bulk",
-        { ids: [...selectedPresetIds] },
-        "marinara-presets.zip",
-      );
+      const saveStatus = await api.downloadPost("/prompts/export-bulk", { ids }, "marinara-presets.zip");
       if (saveStatus === "saved")
         toast.success(
           localizeUi("ui.panels.presetspanel.exportedValue1PresetValue2", {
-            value1: selectedPresetIds.size,
-            value2: selectedPresetIds.size === 1 ? "" : localizeUi("ui.noodle.stageprofileview.s"),
+            value1: ids.length,
+            value2: ids.length === 1 ? "" : localizeUi("ui.noodle.stageprofileview.s"),
           }),
         );
     } catch (error) {
@@ -638,6 +646,12 @@ export function PresetsPanel() {
       setExportingSelected(false);
     }
   };
+
+  const handleExportSelected = () => exportPresetIds([...selectedPresetIds]);
+  const allPresetIds = useMemo(
+    () => ((presets as PresetRow[] | undefined) ?? []).map((preset) => preset.id),
+    [presets],
+  );
 
   const handleCreateRegex = useCallback(() => {
     openRegexDetail("__new__");
@@ -903,14 +917,20 @@ export function PresetsPanel() {
   const handleDeleteSelected = useCallback(async () => {
     const ids = [...selectedPresetIds];
     if (ids.length === 0) return;
+    const stockPreset = presets?.find(
+      (preset) => selectedPresetIds.has(preset.id) && isStockMarinaraUniversalPreset(preset),
+    );
+    const message = localizeUi("ui.panels.presetspanel.deleteValue1PresetValue2", {
+      value1: ids.length,
+      value2: ids.length === 1 ? "" : localizeUi("ui.noodle.stageprofileview.s"),
+    });
 
     if (
       !(await showConfirmDialog({
         title: localizeUi("ui.panels.presetspanel.deletePresets"),
-        message: localizeUi("ui.panels.presetspanel.deleteValue1PresetValue2", {
-          value1: ids.length,
-          value2: ids.length === 1 ? "" : localizeUi("ui.noodle.stageprofileview.s"),
-        }),
+        message: stockPreset
+          ? `${message}\n\n${localizeUi("presets.builtIn.deleteRestores", { name: stockPreset.name })}`
+          : message,
         confirmLabel: localizeUi("lorebook.editor.batch.delete"),
         tone: "destructive",
       }))
@@ -943,18 +963,46 @@ export function PresetsPanel() {
     }
 
     exitSelectionMode();
-  }, [selectedPresetIds, deletePreset, localizeUi]);
+  }, [selectedPresetIds, presets, deletePreset, localizeUi]);
 
-  const handleCreateFolder = useCallback(() => {
+  const handleCreateFolder = useCallback(async () => {
+    const name = await promptNewFolderName(localizeUi);
+    if (!name) return;
     createPresetFolder.mutate(
-      { name: getNextUnnamedLibraryFolderName(presetFolders) },
+      { name },
       {
         onSuccess: (folder) => {
-          setExpandedFolderId(folder.id);
+          presetFolderExpansion.expand(folder.id);
         },
       },
     );
-  }, [createPresetFolder, presetFolders]);
+  }, [createPresetFolder, localizeUi, presetFolderExpansion]);
+
+  const handleMoveSelected = useCallback(async () => {
+    const ids = [...selectedPresetIds];
+    if (ids.length === 0 || movingSelected) return;
+
+    const session = selectionSessionRef.current;
+    setMovingSelected(true);
+    try {
+      const targetFolderId = await promptMoveToFolder({
+        folders: presetFolders,
+        message: localizeUi("ui.folders.chooseFolderForItems", { count: ids.length }),
+      });
+      if (targetFolderId === undefined || selectionSessionRef.current !== session) return;
+
+      try {
+        await movePresetItem.mutateAsync({ itemIds: ids, folderId: targetFolderId });
+        if (selectionSessionRef.current === session) {
+          exitSelectionMode();
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : localizeUi("ui.folders.moveFailed"));
+      }
+    } finally {
+      setMovingSelected(false);
+    }
+  }, [localizeUi, movePresetItem, movingSelected, presetFolders, selectedPresetIds]);
 
   const handleRenameFolder = useCallback(
     (folderId: string) => {
@@ -1123,8 +1171,6 @@ export function PresetsPanel() {
             )}
             {selectionMode ? (
               <div className={cn(imageClasses, "overflow-hidden")}>{imageContent}</div>
-            ) : isStock ? (
-              <div className={cn(imageClasses, "overflow-hidden")}>{imageContent}</div>
             ) : (
               <button
                 type="button"
@@ -1158,13 +1204,7 @@ export function PresetsPanel() {
             )}
             <div
               data-preset-open-action={preset.id}
-              className={cn(
-                "min-w-0 flex-1",
-                !selectionMode &&
-                  (isStock && !activeChat
-                    ? "max-md:pr-24 [@media(pointer:coarse)]:pr-24"
-                    : "max-md:pr-36 [@media(pointer:coarse)]:pr-36"),
-              )}
+              className={cn("min-w-0 flex-1", !selectionMode && "max-md:pr-36 [@media(pointer:coarse)]:pr-36")}
             >
               <div className="flex min-w-0 items-center gap-1.5">
                 <span
@@ -1275,36 +1315,37 @@ export function PresetsPanel() {
               >
                 <Copy size="0.75rem" />
               </button>
-              {!isStock && (
-                <button
-                  type="button"
-                  onClick={async (event) => {
-                    event.stopPropagation();
-                    if (
-                      await showConfirmDialog({
-                        title: localizeUi("ui.panels.presetspanel.deletePreset_a513ba6"),
-                        message: localizeUi("ui.panels.agentspanel.deleteValue1", { value1: preset.name }),
-                        confirmLabel: localizeUi("lorebook.editor.batch.delete"),
-                        tone: "destructive",
-                      })
-                    ) {
-                      deletePreset.mutate(preset.id);
-                    }
-                  }}
-                  className="mari-chrome-control mari-chrome-control--small p-1.5"
-                  title={localizeUi("lorebook.editor.batch.delete")}
-                  aria-label={localizeUi("ui.panels.presetspanel.deletePreset")}
-                >
-                  <Trash2 size="0.75rem" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={async (event) => {
+                  event.stopPropagation();
+                  const message = localizeUi("ui.panels.agentspanel.deleteValue1", { value1: preset.name });
+                  if (
+                    await showConfirmDialog({
+                      title: localizeUi("ui.panels.presetspanel.deletePreset_a513ba6"),
+                      // Deleting the built-in preset restores its defaults; its row stays.
+                      message: isStock
+                        ? `${message}\n\n${localizeUi("presets.builtIn.deleteRestores", { name: preset.name })}`
+                        : message,
+                      confirmLabel: localizeUi("lorebook.editor.batch.delete"),
+                      tone: "destructive",
+                    })
+                  ) {
+                    deletePreset.mutate(preset.id);
+                  }
+                }}
+                className="mari-chrome-control mari-chrome-control--small p-1.5"
+                title={localizeUi("lorebook.editor.batch.delete")}
+                aria-label={localizeUi("ui.panels.presetspanel.deletePreset")}
+              >
+                <Trash2 size="0.75rem" />
+              </button>
             </div>
           )}
         </div>
       );
     },
     [
-      activeChat,
       activePresetId,
       canAssignToActiveChat,
       deletePreset,
@@ -1368,9 +1409,27 @@ export function PresetsPanel() {
           },
           tokenSort: true,
         }}
+        moreActions={{
+          items: [
+            {
+              label: localizeUi("ui.panels.presetspanel.exportAllPresets"),
+              icon: <Upload size="0.75rem" />,
+              disabled: exportingSelected || allPresetIds.length === 0,
+              onSelect: () => void exportPresetIds(allPresetIds),
+            },
+            ...buildFolderCollapseActions(localizeUi, {
+              hasFolders: presetFolders.length > 0,
+              allCollapsed: presetFolderExpansion.allCollapsed,
+              allExpanded: presetFolderExpansion.allExpanded,
+              forcedOpen: presetSearchActive,
+              onFoldAll: presetFolderExpansion.foldAll,
+              onOpenAll: presetFolderExpansion.openAll,
+            }),
+          ],
+        }}
         folder={{
           label: localizeUi("ui.panels.backgroundpicker.newFolder"),
-          onCreate: handleCreateFolder,
+          onCreate: () => void handleCreateFolder(),
           helper:
             presetFolders.length > 0
               ? localizeUi("ui.panels.presetspanel.dragAndDropPresetsToFoldersDoubleClickOr")
@@ -1417,7 +1476,8 @@ export function PresetsPanel() {
                 ),
               );
               if (presetSearchActive && folderItems.length === 0) return null;
-              const isExpanded = (presetSearchActive && folderItems.length > 0) || expandedFolderId === folder.id;
+              const isExpanded =
+                (presetSearchActive && folderItems.length > 0) || presetFolderExpansion.isExpanded(folder.id);
               return (
                 <div
                   key={folder.id}
@@ -1452,7 +1512,7 @@ export function PresetsPanel() {
                     className="group relative flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 transition-all hover:bg-[var(--sidebar-accent)]/40 max-md:pr-12 [@media(pointer:coarse)]:pr-12"
                     onClick={(event) =>
                       handleFolderRenameGesture(folder.id, event, {
-                        onSingleClick: () => setExpandedFolderId(isExpanded ? null : folder.id),
+                        onSingleClick: () => presetFolderExpansion.toggle(folder.id),
                         onRename: () => {
                           setEditingFolderId(folder.id);
                           setEditFolderName(folder.name);
@@ -1462,7 +1522,7 @@ export function PresetsPanel() {
                     onKeyDown={(event) => {
                       if (event.target !== event.currentTarget) return;
                       handleFolderRenameKeyDown(event, {
-                        onSingleClick: () => setExpandedFolderId(isExpanded ? null : folder.id),
+                        onSingleClick: () => presetFolderExpansion.toggle(folder.id),
                         onRename: () => {
                           setEditingFolderId(folder.id);
                           setEditFolderName(folder.name);
@@ -1533,7 +1593,7 @@ export function PresetsPanel() {
                           }).then((ok) => {
                             if (!ok) return;
                             deletePresetFolder.mutate(folder.id);
-                            if (expandedFolderId === folder.id) setExpandedFolderId(null);
+                            presetFolderExpansion.collapse(folder.id);
                           });
                         }}
                         className="mari-chrome-control mari-chrome-control--small p-1"
@@ -1635,6 +1695,18 @@ export function PresetsPanel() {
         <SelectionActionBar
           placement="panel"
           selectedCount={selectedPresetIds.size}
+          extraAction={
+            <button
+              type="button"
+              onClick={() => void handleMoveSelected()}
+              disabled={selectedPresetIds.size === 0 || presetFolders.length === 0 || movingSelected}
+              className="mari-chrome-control flex-1 px-3 py-2 text-xs"
+              title={localizeUi("lorebook.editor.batch.move")}
+            >
+              <FolderInput size="0.75rem" />
+              {localizeUi("lorebook.editor.batch.move")}
+            </button>
+          }
           onExport={() => void handleExportSelected()}
           onDelete={handleDeleteSelected}
           exporting={exportingSelected}
@@ -1815,7 +1887,8 @@ function RegexSection({
   const moveScripts = useMoveLibraryItem("regex");
   const setScriptsEnabled = useSetRegexScriptsEnabled();
   const [search, setSearch] = useState("");
-  const busy = deleting || setScriptsEnabled.isPending || moveScripts.isPending;
+  const [movingSelected, setMovingSelected] = useState(false);
+  const busy = deleting || setScriptsEnabled.isPending || moveScripts.isPending || movingSelected;
   const flat = showExecutionOrder || folders.length === 0;
   const query = search.trim().toLowerCase();
   const searching = query.length > 0;
@@ -1836,6 +1909,40 @@ function RegexSection({
   }
   const reportError = () => toast.error(localizeUi("regex.library.saveFailed"));
   const { openMoveMenu, moveMenu } = useLibraryMoveMenu(folders, moveScripts, reportError);
+  const handleCreateFolder = async () => {
+    const name = await promptNewFolderName(localizeUi);
+    if (!name) return;
+    createFolder.mutate(
+      { name },
+      {
+        onSuccess: () => {
+          setShowExecutionOrder(false);
+        },
+        onError: reportError,
+      },
+    );
+  };
+  const handleMoveSelected = async () => {
+    const ids = selectedScripts.map((script) => script.id);
+    if (busy || ids.length === 0) return;
+
+    setMovingSelected(true);
+    try {
+      const targetFolderId = await promptMoveToFolder({
+        folders,
+        message: localizeUi("ui.folders.chooseFolderForItems", { count: ids.length }),
+      });
+      if (targetFolderId === undefined) return;
+
+      try {
+        await moveScripts.mutateAsync({ itemIds: ids, folderId: targetFolderId });
+      } catch {
+        reportError();
+      }
+    } finally {
+      setMovingSelected(false);
+    }
+  };
   // Bulk actions act only on rows the search shows; hidden checks come back when it clears.
   const selectedScripts = visibleScripts.filter((script) => selectedIds.has(script.id));
   const toggleSelection = (id: string) => {
@@ -2104,11 +2211,6 @@ function RegexSection({
           accept: "application/json",
           onChange: handleImportRegex,
         }}
-        exportAction={{
-          label: localizeUi("ui.characters.characterregexsection.exportRegexesToJson"),
-          onClick: () => handleExportRegex(),
-          disabled: sortedRegexScripts.length === 0,
-        }}
         select={{
           active: selectionMode,
           label: localizeUi(selectionMode ? "regex.bulk.exitSelection" : "regex.bulk.select"),
@@ -2120,20 +2222,38 @@ function RegexSection({
           },
         }}
         search={{ value: search, placeholder: localizeUi("search.panels.regexes"), onChange: setSearch }}
+        moreActions={{
+          items: [
+            {
+              label: localizeUi("ui.characters.characterregexsection.exportRegexesToJson"),
+              icon: <Upload size="0.75rem" />,
+              disabled: sortedRegexScripts.length === 0,
+              onSelect: () => handleExportRegex(),
+            },
+            ...buildFolderCollapseActions(localizeUi, {
+              hasFolders: !flat && folders.length > 0,
+              allCollapsed: folders.every((folder) => folder.collapsed),
+              allExpanded: folders.every((folder) => !folder.collapsed),
+              forcedOpen: searching,
+              onFoldAll: () => {
+                for (const folder of folders) {
+                  if (!folder.collapsed)
+                    updateFolder.mutate({ id: folder.id, collapsed: true }, { onError: reportError });
+                }
+              },
+              onOpenAll: () => {
+                for (const folder of folders) {
+                  if (folder.collapsed)
+                    updateFolder.mutate({ id: folder.id, collapsed: false }, { onError: reportError });
+                }
+              },
+            }),
+          ],
+        }}
         folder={{
           label: localizeUi("ui.panels.backgroundpicker.newFolder"),
           disabled: createFolder.isPending || foldersError,
-          onCreate: () =>
-            createFolder.mutate(
-              { name: getNextUnnamedLibraryFolderName(folders) },
-              {
-                onSuccess: (folder) => {
-                  setShowExecutionOrder(false);
-                  setEditingFolder({ id: folder.id, name: folder.name });
-                },
-                onError: reportError,
-              },
-            ),
+          onCreate: () => void handleCreateFolder(),
           toggle:
             folders.length > 0
               ? {
@@ -2245,49 +2365,56 @@ function RegexSection({
         )}
         {selectionMode && (
           <SelectionActionBar
+            placement="panel"
             selectedCount={selectedScripts.length}
             onExport={() => handleExportRegex(selectedScripts)}
             onDelete={() => void deleteSelected()}
             exportDisabled={busy}
             deleteDisabled={busy}
-            extraAction={
-              <div className="flex w-full flex-wrap gap-1">
-                {([true, false] as const).map((enabled) => (
-                  <button
-                    key={String(enabled)}
-                    type="button"
-                    disabled={busy || selectedScripts.length === 0}
-                    onClick={() =>
-                      setScriptsEnabled.mutate(
-                        { scriptIds: selectedScripts.map((script) => script.id), enabled },
-                        { onError: reportError },
-                      )
-                    }
-                    className="mari-chrome-control flex-auto px-2 py-2 text-xs"
-                  >
-                    {localizeUi(enabled ? "regex.library.enableSelected" : "regex.library.disableSelected")}
-                  </button>
-                ))}
-                {folders.length > 0 && (
-                  <button
-                    type="button"
-                    aria-haspopup="menu"
-                    disabled={busy || selectedScripts.length === 0}
-                    onClick={(event) =>
-                      openMoveMenu(
-                        event.currentTarget,
-                        selectedScripts.map((script) => script.id),
-                      )
-                    }
-                    className="mari-chrome-control flex-auto px-2 py-2 text-xs"
-                  >
-                    <FolderInput size="0.75rem" />
-                    {localizeUi("ui.panels.backgroundpicker.moveToFolder")}
-                  </button>
-                )}
-              </div>
+            secondaryActions={
+              <>
+                {([true, false] as const).map((enabled) => {
+                  const fullLabel = localizeUi(
+                    enabled ? "regex.library.enableSelected" : "regex.library.disableSelected",
+                  );
+                  return (
+                    <button
+                      key={String(enabled)}
+                      type="button"
+                      disabled={busy || selectedScripts.length === 0}
+                      onClick={() =>
+                        setScriptsEnabled.mutate(
+                          { scriptIds: selectedScripts.map((script) => script.id), enabled },
+                          { onError: reportError },
+                        )
+                      }
+                      className="mari-chrome-control min-w-0 flex-1 px-2 py-2 text-xs"
+                      title={fullLabel}
+                      aria-label={fullLabel}
+                    >
+                      {enabled ? (
+                        <Power size="0.75rem" className="shrink-0" />
+                      ) : (
+                        <PowerOff size="0.75rem" className="shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {localizeUi(enabled ? "ui.panels.lorebookspanel.enable" : "ui.panels.lorebookspanel.disable")}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={busy || selectedScripts.length === 0 || folders.length === 0}
+                  onClick={() => void handleMoveSelected()}
+                  className="mari-chrome-control min-w-0 flex-1 px-2 py-2 text-xs"
+                  title={localizeUi("lorebook.editor.batch.move")}
+                >
+                  <FolderInput size="0.75rem" className="shrink-0" />
+                  <span className="truncate">{localizeUi("lorebook.editor.batch.move")}</span>
+                </button>
+              </>
             }
-            className="[&>div:last-child]:flex-wrap"
           />
         )}
         {moveMenu}
@@ -2355,7 +2482,8 @@ function FunctionsSection({
   const moveTools = useMoveLibraryItem("functions");
   const setToolsEnabled = useSetCustomToolsEnabled();
   const [search, setSearch] = useState("");
-  const busy = deleting || setToolsEnabled.isPending || moveTools.isPending;
+  const [movingSelected, setMovingSelected] = useState(false);
+  const busy = deleting || setToolsEnabled.isPending || moveTools.isPending || movingSelected;
   const flat = showManualOrder || folders.length === 0;
   const query = search.trim().toLowerCase();
   const searching = query.length > 0;
@@ -2376,6 +2504,40 @@ function FunctionsSection({
   }
   const reportError = () => toast.error(localizeUi("functions.library.saveFailed"));
   const { openMoveMenu, moveMenu } = useLibraryMoveMenu(folders, moveTools, reportError);
+  const handleCreateFolder = async () => {
+    const name = await promptNewFolderName(localizeUi);
+    if (!name) return;
+    createFolder.mutate(
+      { name },
+      {
+        onSuccess: () => {
+          setShowManualOrder(false);
+        },
+        onError: reportError,
+      },
+    );
+  };
+  const handleMoveSelected = async () => {
+    const ids = selectedTools.map((tool) => tool.id);
+    if (busy || ids.length === 0) return;
+
+    setMovingSelected(true);
+    try {
+      const targetFolderId = await promptMoveToFolder({
+        folders,
+        message: localizeUi("ui.folders.chooseFolderForItems", { count: ids.length }),
+      });
+      if (targetFolderId === undefined) return;
+
+      try {
+        await moveTools.mutateAsync({ itemIds: ids, folderId: targetFolderId });
+      } catch {
+        reportError();
+      }
+    } finally {
+      setMovingSelected(false);
+    }
+  };
   // Bulk actions act only on rows the search shows; hidden checks come back when it clears.
   const selectedTools = visibleTools.filter((tool) => selectedIds.has(tool.id));
   const toggleSelection = (id: string) => {
@@ -2639,11 +2801,6 @@ function FunctionsSection({
           accept: "application/json,application/zip,.json,.zip",
           onChange: handleImportFunctions,
         }}
-        exportAction={{
-          label: localizeUi("ui.panels.functionssection.exportFunctionsToZip"),
-          onClick: () => void handleExportFunctions(),
-          disabled: customToolRows.length === 0,
-        }}
         select={{
           active: selectionMode,
           label: localizeUi(selectionMode ? "functions.bulk.exitSelection" : "functions.bulk.select"),
@@ -2655,20 +2812,38 @@ function FunctionsSection({
           },
         }}
         search={{ value: search, placeholder: localizeUi("search.panels.functions"), onChange: setSearch }}
+        moreActions={{
+          items: [
+            {
+              label: localizeUi("ui.panels.functionssection.exportFunctionsToZip"),
+              icon: <Upload size="0.75rem" />,
+              disabled: customToolRows.length === 0,
+              onSelect: () => void handleExportFunctions(),
+            },
+            ...buildFolderCollapseActions(localizeUi, {
+              hasFolders: !flat && folders.length > 0,
+              allCollapsed: folders.every((folder) => folder.collapsed),
+              allExpanded: folders.every((folder) => !folder.collapsed),
+              forcedOpen: searching,
+              onFoldAll: () => {
+                for (const folder of folders) {
+                  if (!folder.collapsed)
+                    updateFolder.mutate({ id: folder.id, collapsed: true }, { onError: reportError });
+                }
+              },
+              onOpenAll: () => {
+                for (const folder of folders) {
+                  if (folder.collapsed)
+                    updateFolder.mutate({ id: folder.id, collapsed: false }, { onError: reportError });
+                }
+              },
+            }),
+          ],
+        }}
         folder={{
           label: localizeUi("ui.panels.backgroundpicker.newFolder"),
           disabled: createFolder.isPending || foldersError,
-          onCreate: () =>
-            createFolder.mutate(
-              { name: getNextUnnamedLibraryFolderName(folders) },
-              {
-                onSuccess: (folder) => {
-                  setShowManualOrder(false);
-                  setEditingFolder({ id: folder.id, name: folder.name });
-                },
-                onError: reportError,
-              },
-            ),
+          onCreate: () => void handleCreateFolder(),
           toggle:
             folders.length > 0
               ? {
@@ -2851,49 +3026,56 @@ function FunctionsSection({
         )}
         {selectionMode && (
           <SelectionActionBar
+            placement="panel"
             selectedCount={selectedTools.length}
             onExport={() => void handleExportFunctions(selectedTools)}
             onDelete={() => void deleteSelected()}
             exportDisabled={busy}
             deleteDisabled={busy}
-            extraAction={
-              <div className="flex w-full flex-wrap gap-1">
-                {([true, false] as const).map((enabled) => (
-                  <button
-                    key={String(enabled)}
-                    type="button"
-                    disabled={busy || selectedTools.length === 0}
-                    onClick={() =>
-                      setToolsEnabled.mutate(
-                        { toolIds: selectedTools.map((tool) => tool.id), enabled },
-                        { onError: reportError },
-                      )
-                    }
-                    className="mari-chrome-control flex-auto px-2 py-2 text-xs"
-                  >
-                    {localizeUi(enabled ? "regex.library.enableSelected" : "regex.library.disableSelected")}
-                  </button>
-                ))}
-                {folders.length > 0 && (
-                  <button
-                    type="button"
-                    aria-haspopup="menu"
-                    disabled={busy || selectedTools.length === 0}
-                    onClick={(event) =>
-                      openMoveMenu(
-                        event.currentTarget,
-                        selectedTools.map((tool) => tool.id),
-                      )
-                    }
-                    className="mari-chrome-control flex-auto px-2 py-2 text-xs"
-                  >
-                    <FolderInput size="0.75rem" />
-                    {localizeUi("ui.panels.backgroundpicker.moveToFolder")}
-                  </button>
-                )}
-              </div>
+            secondaryActions={
+              <>
+                {([true, false] as const).map((enabled) => {
+                  const fullLabel = localizeUi(
+                    enabled ? "regex.library.enableSelected" : "regex.library.disableSelected",
+                  );
+                  return (
+                    <button
+                      key={String(enabled)}
+                      type="button"
+                      disabled={busy || selectedTools.length === 0}
+                      onClick={() =>
+                        setToolsEnabled.mutate(
+                          { toolIds: selectedTools.map((tool) => tool.id), enabled },
+                          { onError: reportError },
+                        )
+                      }
+                      className="mari-chrome-control min-w-0 flex-1 px-2 py-2 text-xs"
+                      title={fullLabel}
+                      aria-label={fullLabel}
+                    >
+                      {enabled ? (
+                        <Power size="0.75rem" className="shrink-0" />
+                      ) : (
+                        <PowerOff size="0.75rem" className="shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {localizeUi(enabled ? "ui.panels.lorebookspanel.enable" : "ui.panels.lorebookspanel.disable")}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={busy || selectedTools.length === 0 || folders.length === 0}
+                  onClick={() => void handleMoveSelected()}
+                  className="mari-chrome-control min-w-0 flex-1 px-2 py-2 text-xs"
+                  title={localizeUi("lorebook.editor.batch.move")}
+                >
+                  <FolderInput size="0.75rem" className="shrink-0" />
+                  <span className="truncate">{localizeUi("lorebook.editor.batch.move")}</span>
+                </button>
+              </>
             }
-            className="[&>div:last-child]:flex-wrap"
           />
         )}
         {moveMenu}

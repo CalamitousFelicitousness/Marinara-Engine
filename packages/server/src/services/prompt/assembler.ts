@@ -37,7 +37,7 @@ import { ensureLorebookScan, expandMarker, type MarkerContext } from "./marker-e
 import type { SwipeOverride } from "../storage/lorebook-provenance.js";
 import { hasSamePromptAudience, mergeAdjacentMessages, squashLeadingSystemMessages } from "./merger.js";
 import { injectAtDepth } from "../lorebook/prompt-injector.js";
-import { MEMORY_RECALL_SLOT_TOKEN, markMemoryRecallOnlyGroup, stripMemoryRecallSlot } from "./memory-recall-slot.js";
+import { memoryRecallSlot, otherPublicFacesSlot, type PromptSlot } from "./prompt-slot.js";
 import {
   ADVANCED_MEMORY_MARKER_TYPES,
   createAdvancedMemoryPlacement,
@@ -48,6 +48,7 @@ import {
   type AdvancedMemoryPromptParts,
 } from "./advanced-memory-prompt.js";
 import {
+  keepLorebookRescan,
   scopeLorebookScanResultToCharacter,
   type LorebookDecisionResolver,
   type LorebookScanResult,
@@ -187,7 +188,10 @@ export interface AssemblerInput {
     scenario?: string;
     backstory?: string;
     appearance?: string;
+    publicFace?: string;
   };
+  /** #10252: the Persona marker sends the persona's Public Face, when it has one, in place of its card fields. */
+  sendPersonaPublicFace?: boolean;
   /** Raw personaStats data (for rpgStats injection) */
   personaStats?: any;
   /** Chat messages from the DB (user + assistant + narrator etc.) */
@@ -206,6 +210,17 @@ export interface AssemblerInput {
   deferAdvancedMemory?: boolean;
   /** Generation fills the Memory Recall marker's slot itself; otherwise the assembler drops it. */
   deferMemoryRecall?: boolean;
+  /**
+   * #10253: this turn sends Others' Public Faces, so an Others' Public Faces marker leaves a slot that generation fills
+   * per responder. Otherwise the marker sends nothing.
+   */
+  sendOtherPublicFaces?: boolean;
+  /**
+   * #10335: without an Others' Public Faces marker, also leave the slot in the default place, right after the first
+   * system message, when the prompt has one before depth sections go in. Peek's live preview merges messages here,
+   * before it can add the block, so the slot keeps its spot.
+   */
+  otherPublicFacesDefaultSlot?: boolean;
   /** Whether agents are enabled for this chat */
   enableAgents?: boolean;
   /** Per-chat list of active agent type IDs (empty = use global enabled state) */
@@ -216,6 +231,7 @@ export interface AssemblerInput {
   forcedLorebookEntryIds?: string[];
   /** Lorebook IDs that should be excluded even if otherwise scoped to the chat. */
   excludedLorebookIds?: string[];
+  capabilityLorebookContext?: MarkerContext["capabilityLorebookContext"];
   /** Source agent IDs whose generated lorebooks should be excluded from scanning. */
   excludedLorebookSourceAgentIds?: string[];
   /** #9999: a regenerate's swipe override for every lorebook read (see SwipeOverride). */
@@ -345,6 +361,19 @@ export function getPresetGenerationParameters(
   return preset && isStockMarinaraUniversalPreset(preset) ? {} : parsePresetParameters(preset?.parameters ?? "{}");
 }
 
+/** Outlet names are trimmed, exact and case-sensitive, like macro lookup. */
+export function extractPresetOutletNames(sections: Array<{ enabled?: boolean; content?: string | null }>): string[] {
+  const names = new Set<string>();
+  for (const section of sections) {
+    if (section.enabled === false) continue;
+    for (const match of (section.content ?? "").matchAll(/\{\{outlet::([^{}]+?)\}\}/gi)) {
+      const name = match[1]!.trim();
+      if (name) names.add(name);
+    }
+  }
+  return [...names];
+}
+
 export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOutput> {
   const wrapFormat = (input.preset.wrapFormat || "xml") as WrapFormat;
   const chatSummary = input.advancedMemory ? null : (input.chatSummary ?? null);
@@ -385,6 +414,13 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     }
   });
 
+  // Any Current Wardrobe marker takes `<current_wardrobe>` from its default slot after the history: a visible one
+  // places it, and a hidden one (or one in a hidden group) leaves it out (#10283).
+  const hasCurrentWardrobeMarker = sectionOrder.some((sectionId) => {
+    const section = sectionMap.get(sectionId);
+    return section?.isMarker === "true" && markerTypeOf(section) === "current_wardrobe";
+  });
+
   const enabledSectionContents = sectionOrder.flatMap((sectionId) => {
     const section = sectionMap.get(sectionId);
     if (!section || section.enabled !== "true") return [];
@@ -397,6 +433,8 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     }
     return [section.content];
   });
+
+  const presetOutletNames = extractPresetOutletNames(enabledSectionContents.map((content) => ({ content })));
 
   // Build macro context (character names and primary card fields resolved from IDs)
   const macroCtx = await buildPromptMacroContext({
@@ -690,10 +728,12 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     agentHistoryMessageId: input.agentHistoryMessageId,
     characterIds: input.characterIds,
     lorebookCharacterIds: input.lorebookCharacterIds,
+    wardrobeCharacterIds: input.groupCharacterIds ?? input.characterIds,
     personaId: input.personaId ?? null,
     personaName: input.personaName,
     personaDescription: input.personaDescription,
     personaFields: input.personaFields,
+    sendPersonaPublicFace: input.sendPersonaPublicFace === true,
     personaStats: input.personaStats,
     chatMessages: input.chatMessages,
     lorebookScanMessages: input.lorebookScanMessages,
@@ -706,6 +746,8 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     activeLorebookIds: input.activeLorebookIds ?? [],
     forcedLorebookEntryIds: input.forcedLorebookEntryIds ?? [],
     excludedLorebookIds: input.excludedLorebookIds ?? [],
+    capabilityLorebookContext: input.capabilityLorebookContext,
+    presetOutletNames,
     excludedLorebookSourceAgentIds: input.excludedLorebookSourceAgentIds ?? [],
     swipeOverride: input.swipeOverride,
     disableLorebooks: input.disableLorebooks === true,
@@ -763,7 +805,8 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
   let outletScanAttempted = false;
   const usedImageOutlets = new Set<string>();
   let idMacroCardMarkerSection: ResolvedSection | null = null;
-  let memoryRecallMarkerPlaced = false;
+  const placedSlots = new Set<PromptSlot>();
+  let currentWardrobeMarkerPlaced = false;
   const runtimeAgentTypesUsed = new Set<string>();
 
   for (const sectionId of sectionOrder) {
@@ -805,10 +848,12 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
       }
     }
 
-    // Memory Recall marker: a slot generation fills with recalled memories. Only the first one counts.
-    if (section.isMarker === "true" && section.markerConfig && markerTypeOf(section) === "memory_recall") {
-      if (memoryRecallMarkerPlaced) continue;
-      memoryRecallMarkerPlaced = true;
+    // Memory Recall and Others' Public Faces markers: slots generation fills. Only the first of each counts.
+    const slotMarkerType = section.isMarker === "true" && section.markerConfig ? markerTypeOf(section) : undefined;
+    if (slotMarkerType === "memory_recall" || slotMarkerType === "other_public_faces") {
+      const slot = slotMarkerType === "memory_recall" ? memoryRecallSlot : otherPublicFacesSlot;
+      if (placedSlots.has(slot) || (slot === otherPublicFacesSlot && !input.sendOtherPublicFaces)) continue;
+      placedSlots.add(slot);
       const role = (section.role || "system") as ResolvedSection["role"];
       const resolved: ResolvedSection = {
         id: section.id,
@@ -816,12 +861,18 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
         groupId: section.groupId,
         role,
         depth: section.injectionDepth,
-        messages: [{ role, content: MEMORY_RECALL_SLOT_TOKEN, contextKind: "prompt" }],
+        messages: [{ role, content: slot.token, contextKind: "prompt" }],
       };
       (section.injectionPosition === "depth" && section.injectionDepth >= 0 ? depthSections : orderedSections).push(
         resolved,
       );
       continue;
+    }
+
+    // Current Wardrobe marker: only the first visible one holds the block.
+    if (section.isMarker === "true" && markerTypeOf(section) === "current_wardrobe") {
+      if (currentWardrobeMarkerPlaced) continue;
+      currentWardrobeMarkerPlaced = true;
     }
 
     // Outlet macros can appear before a lorebook marker, or without one. Scan
@@ -909,17 +960,18 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
       const group = groupMap.get(section.groupId);
       if (group) {
         let groupMessages = buildGroupMessages(groupSections, group, wrapFormat);
-        // A group with nothing but the Memory Recall marker goes whole when recall adds nothing.
-        const onlyMemoryRecall = groupSections.every((member) =>
-          member.messages.every((message) => {
-            const text = message.content.trim();
-            return text === "" || text === MEMORY_RECALL_SLOT_TOKEN;
-          }),
-        );
-        if (onlyMemoryRecall) {
+        // A group with nothing but one slot marker goes whole when its slot stays empty.
+        for (const slot of placedSlots) {
+          const onlySlot = groupSections.every((member) =>
+            member.messages.every((message) => {
+              const text = message.content.trim();
+              return text === "" || text === slot.token;
+            }),
+          );
+          if (!onlySlot) continue;
           groupMessages = groupMessages.map((message) =>
-            message.content.includes(MEMORY_RECALL_SLOT_TOKEN)
-              ? { ...message, content: markMemoryRecallOnlyGroup(message.content) }
+            message.content.includes(slot.token)
+              ? { ...message, content: slot.markOnlyGroup(message.content) }
               : message,
           );
         }
@@ -962,6 +1014,18 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     messages.splice(historyIndex >= 0 ? historyIndex : messages.length, 0, ...fallbackMessages);
   }
 
+  // Only after an existing system message: without one, the first may be a depth section added in Phase 5, so the
+  // caller places the block after assembly instead.
+  const firstSystem = messages.findIndex((message) => message.role === "system");
+  if (
+    input.sendOtherPublicFaces &&
+    input.otherPublicFacesDefaultSlot &&
+    !placedSlots.has(otherPublicFacesSlot) &&
+    firstSystem >= 0
+  ) {
+    messages.splice(firstSystem + 1, 0, { role: "system", content: otherPublicFacesSlot.token, contextKind: "prompt" });
+  }
+
   // ── Phase 3: Adjacent same-role merging ──
   let finalMessages =
     input.deferMessagePostProcessing || !formatting.strictRoleFormatting ? messages : mergeAdjacentMessages(messages);
@@ -1001,7 +1065,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     input.onCharacterPostHistoryResolved,
     markerCtx.impersonatePublicFaces,
     cardTexts,
-    input.groupCharacterIds ?? input.characterIds,
+    hasCurrentWardrobeMarker ? null : (input.groupCharacterIds ?? input.characterIds),
     input.lorebookScanMessages ?? input.chatMessages,
   );
   if (characterAdvancedPromptEntries.length > 0) {
@@ -1045,7 +1109,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
   }
 
   if (markerCtx.lorebookScanResult?.imageEntries) {
-    markerCtx.lorebookScanResult = {
+    markerCtx.lorebookScanResult = keepLorebookRescan(markerCtx.lorebookScanResult, {
       ...markerCtx.lorebookScanResult,
       imageEntries: markerCtx.lorebookScanResult.imageEntries
         .filter((entry) =>
@@ -1056,7 +1120,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
                 markerCtx.lorebookPositionsEmitted?.has(entry.position <= 0 ? "before" : "after")),
         )
         .map((entry) => (entry.position === 7 ? { ...entry, outletUsed: true } : entry)),
-    };
+    });
   }
 
   // ── Phase 8: Single user message mode ──
@@ -1072,7 +1136,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
   }
 
   // ── Final: Drop messages with no text, keeping a turn that is only images or files (#9765) ──
-  if (!input.deferMemoryRecall) finalMessages = stripMemoryRecallSlot(finalMessages);
+  if (!input.deferMemoryRecall) finalMessages = memoryRecallSlot.strip(finalMessages);
   finalMessages = finalMessages.filter((m) => m.content?.trim() || m.images?.length || m.files?.length);
 
   return {
@@ -1228,7 +1292,8 @@ async function resolveSection(
         markerConfig.type === "agent_data" ||
         markerConfig.type === "world_info_before" ||
         markerConfig.type === "world_info_after" ||
-        markerConfig.type === "lorebook";
+        markerConfig.type === "lorebook" ||
+        markerConfig.type === "current_wardrobe";
       if (contentMacrosResolved) {
         macroOptions = undefined;
       }

@@ -102,6 +102,18 @@ fork's own load; and a new upstream function typed with a name the fork had
 renamed (`ResolvedGenerationParameters`), which again surfaced only in
 `pnpm lint`.
 
+On 2026-12-07: 395 commits, 100 overlapping files, 34 conflicts, no version or
+storage bump, merge through `272e6cede7`. Four preview agents, resumed to
+resolve, again. The conflicts were routine; the work was in the unmarked
+losses. Two agents independently found multiswipe candidates missing upstream's
+new per-swipe `lorebookTimingChanges` (the 2026-10-03 shape again). Upstream's
+#10351 audio takes called `speakSequence` and `hasCachedAudio` without the
+fork's connection id, so every new take would have rolled back as evicted.
+Client `tsc -b` caught one retired helper (`useMigrateVoiceJob`, revived by a
+new upstream call). Only the regression run caught the last two: an upstream
+lane seeding `chatParameters`, and a new upstream surface mapping a list the
+fork extended (see **Upstream maps a list the fork extended**).
+
 ## Merge, never rebase
 
 The remote layout assumes a merge. `staging` tracks `upstream/staging` for
@@ -415,6 +427,18 @@ field the fork stores outside that list, and nothing fails. On 2026-11-30
 nested tracker extras from every agent context block. Grep new upstream code in
 fork-extended areas for field-name arrays and `for (const field of ...)` copies,
 and ask what the fork keeps beside those fields.
+
+### Upstream maps a list the fork extended
+
+When the fork adds a value to a shared list (`GENERATIVE_AUDIO_SOURCES` gained
+`nanogpt`), a new upstream surface that maps the list renders the fork's value
+through code written for upstream's values only. On 2026-12-07 the Add window's
+Music tiles (#10205) mapped every source and named them with a ternary over
+`elevenlabs` and `sunoapi`; NanoGPT fell through to `""`, which that file reads
+as "a compatible server", so the tile would have said "Own music server". It
+compiled, and only upstream's `connection-add-adaptive` lane, comparing its
+hardcoded tile list to the list, failed. Grep new upstream code for `.map(`
+over each list the fork extended and check every per-value branch inside it.
 
 ### Upstream reuses a key or helper the fork deleted
 

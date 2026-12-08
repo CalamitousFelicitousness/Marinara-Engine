@@ -1,8 +1,9 @@
 import { ChevronRight, X } from "lucide-react";
-import type { PresentCharacter } from "@marinara-engine/shared";
+import { characterTrackerLockKey, isTrackerFieldHidden, type PresentCharacter } from "@marinara-engine/shared";
 import { cn } from "../../../../lib/utils";
 import { visibleText } from "../../lib/tracker-display";
 import { TRACKER_DETAIL_TEXT_CLASS } from "../../lib/tracker-row-layout";
+import { useCharacterTrackerFieldOn, useTrackerLockContext } from "../TrackerLockContext";
 import { useTranslation as useUiTranslation } from "react-i18next";
 
 /**
@@ -36,6 +37,7 @@ const REMOVE_BUTTON_CLASS =
 
 export function CollapsedCharacterRow({
   character,
+  characterIndex,
   avatarMedia,
   onToggleCollapsed,
   onRemove,
@@ -43,6 +45,8 @@ export function CollapsedCharacterRow({
   className,
 }: {
   character: PresentCharacter;
+  /** Part of the hidden-field key when the character has no id. */
+  characterIndex: number;
   avatarMedia: string | null;
   onToggleCollapsed: () => void;
   onRemove: () => void;
@@ -51,8 +55,17 @@ export function CollapsedCharacterRow({
   className?: string;
 }) {
   const { t: localizeUi } = useUiTranslation();
+  const { hiddenTrackerFields, hideMode = false } = useTrackerLockContext();
+  const fieldOn = useCharacterTrackerFieldOn();
+  const emojiOn = fieldOn("emoji");
   const name = visibleText(character.name, "character");
-  const mood = typeof character.mood === "string" ? character.mood.trim() : "";
+  // Hiding keeps the value, so the row applies the cards' rule itself.
+  const moodHidden = isTrackerFieldHidden(
+    hiddenTrackerFields,
+    characterTrackerLockKey(character, characterIndex, "mood"),
+  );
+  const showMood = fieldOn("mood") && (!moodHidden || hideMode);
+  const mood = showMood && typeof character.mood === "string" ? character.mood.trim() : "";
   const expandLabel = localizeUi("ui.trackerPanel.charactertrackerpanel.expandValue1", { value1: name });
 
   return (
@@ -70,14 +83,18 @@ export function CollapsedCharacterRow({
           {avatarMedia ? (
             <img src={avatarMedia} alt="" className="h-full w-full object-cover" draggable={false} />
           ) : (
-            <span className="text-[length:var(--tracker-fs-0-625)] leading-[1.15]">{character.emoji || "?"}</span>
+            <span className="text-[length:var(--tracker-fs-0-625)] leading-[1.15]">
+              {(emojiOn && character.emoji) || "?"}
+            </span>
           )}
         </span>
         {/* Shown beside the avatar too: the avatar is usually a portrait, so the
             emoji is the only per-turn signal of state in the row. */}
-        <span className="shrink-0 text-[length:var(--tracker-fs-0-6875)] leading-[1.15]" aria-hidden="true">
-          {character.emoji || "?"}
-        </span>
+        {emojiOn && (
+          <span className="shrink-0 text-[length:var(--tracker-fs-0-6875)] leading-[1.15]" aria-hidden="true">
+            {character.emoji || "?"}
+          </span>
+        )}
         <span className={NAME_CLASS}>{name}</span>
         {mood && <span className={MOOD_CLASS}>{mood}</span>}
       </button>

@@ -407,6 +407,17 @@ gate, so a plugin upgrade that honors the argument fails there and the gate can 
 
 Destined for upstream.
 
+### Voice script & takes closes the voice controls menu
+
+Upstream's #10351 put the Voice script & takes button inside the message's Voice controls menu
+(`MessageAudioMenu` in `ChatMessage.tsx`). Popovers stack above windows (`POPOVER_Z_INDEX`), so the
+menu stayed on top of the takes window it opened and covered a line's New take button.
+`MessageAudioMenu` now hands its `close` to `MessageAudioMenuWindowButton` through context, and both
+takes buttons use it; Speak, Clear cached voice and the volume slider keep the menu open as before.
+`e2e/voice-takes-window.e2e.ts` opens the window from the menu and checks the menu is gone.
+
+Destined for upstream.
+
 ## Fork-only additions
 
 ### Preset variables resolve in every mode, not only Roleplay

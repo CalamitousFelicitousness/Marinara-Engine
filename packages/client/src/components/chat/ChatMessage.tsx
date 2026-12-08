@@ -114,6 +114,8 @@ import {
   useLayoutEffect,
   useCallback,
   cloneElement,
+  createContext,
+  useContext,
   type ReactNode,
 } from "react";
 import { useTranslation, useTranslation as useUiTranslation } from "react-i18next";
@@ -4215,7 +4217,7 @@ export const ChatMessage = memo(function ChatMessage({
           title={localizeUi("ui.chat.chatmessage.clearCachedVoice")}
           disabled={!hasTTSContent || clearingTTS || (ttsBusy && !isSpeakingThis)}
         />
-        <ActionBtn
+        <MessageAudioMenuWindowButton
           icon={<AudioLines size={MESSAGE_ACTION_ICON_SIZE} />}
           onClick={openTTSScriptModal}
           title={localizeUi("ui.chat.chatmessage.ttsScriptAndTakes")}
@@ -5250,7 +5252,7 @@ export const ChatMessage = memo(function ChatMessage({
                 title={localizeUi("ui.chat.chatmessage.clearCachedVoice")}
                 disabled={!hasTTSContent || clearingTTS || (ttsBusy && !isSpeakingThis)}
               />
-              <ActionBtn
+              <MessageAudioMenuWindowButton
                 icon={<AudioLines size={MESSAGE_ACTION_ICON_SIZE} />}
                 onClick={openTTSScriptModal}
                 title={localizeUi("ui.chat.chatmessage.ttsScriptAndTakes")}
@@ -5646,10 +5648,26 @@ function MessageAudioMenu({
         )}
       >
         <div ref={contentRef} className="flex flex-row flex-wrap items-center gap-1">
-          {children}
+          <MessageAudioMenuCloseContext.Provider value={close}>{children}</MessageAudioMenuCloseContext.Provider>
         </div>
       </Popover>
     </>
+  );
+}
+
+const MessageAudioMenuCloseContext = createContext<(() => void) | null>(null);
+
+/** A voice menu item that opens a window. Popovers stack above windows, so the menu closes first. */
+function MessageAudioMenuWindowButton({ onClick, ...props }: React.ComponentProps<typeof ActionBtn>) {
+  const closeMenu = useContext(MessageAudioMenuCloseContext);
+  return (
+    <ActionBtn
+      {...props}
+      onClick={() => {
+        closeMenu?.();
+        onClick();
+      }}
+    />
   );
 }
 

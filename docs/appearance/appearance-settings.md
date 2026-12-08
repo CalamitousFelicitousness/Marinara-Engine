@@ -65,7 +65,7 @@ If your device asks for reduced motion, both animations are skipped.
 - **Reduce Ambient Animations & Effects** stops decorative animation, ambient particles, rotating previews and gradual text reveal. Marinara also does this when your device asks for reduced motion.
 - **Show Dice Rolls as Text** (off by default) shows each dice roll as a short line of text with the dice, their results and the total, instead of animated dice. Rolls still happen, and the model and the game still get their results. It applies in every chat mode, including the dice inside skill checks.
 - **Desktop sidebar width** sets the width of the sidebar on a computer, from 280 to 480 px. **Chats** and the panels, such as **Characters** and **Settings**, all open in this one sidebar. **Reset width** sets it back to 320 px. You can also drag the sidebar's inner edge. Phones and tablets keep their full-screen panels.
-- **Desktop sidebar side** docks the sidebar on the **Right** (the default) or the **Left** of the window. With **Left**, the top bar mirrors: **Chats** and the panel buttons move to the left, and **Home** moves to the right. This works on a computer only. Phones and tablets keep their layout.
+- **Sidebar side** docks the sidebar on the **Right** (the default) or the **Left** of the window. With **Left**, the top bar mirrors: **Chats** and the panel buttons move to the left, and **Home** moves to the right. Phones and tablets mirror the top bar too: on an upright phone, the **More** button moves to the left and its menu opens from there. Their panels still open full screen.
 
 ### Chat widget style
 
@@ -127,12 +127,12 @@ The **Backgrounds** section holds the **Chat Background** picker and **Backgroun
 
 | Setting | What it does | Default |
 | --- | --- | --- |
-| **Chat position** | Where messages and the input box sit on wide screens: **Left**, **Center** or **Right**. An open sidebar or a Tracker Panel on the same side moves them along (see **Desktop sidebar side**). Phones keep the full width. | **Center** |
+| **Chat position** | Where messages and the input box sit on wide screens: **Left**, **Center** or **Right**. An open sidebar or a Tracker Panel on the same side moves them along (see **Sidebar side**). Phones keep the full width. | **Center** |
 | **Visual Novel display** | Shows one finished paragraph at a time with a dialogue portrait and your sprites. It changes the current Roleplay and the default for chats with no saved style. | Off |
 | **Roleplay Messages Background Opacity** | A 0% to 100% slider. Lower it to let the background show through message bubbles. | 90% |
-| **Roleplay Avatars** | The avatar style beside each message: **None**, **Small Circles**, **Small Rectangles** or **Glued Side Panel**. | **Small Circles** |
+| **Roleplay Avatars** | The avatar style beside each message: **None**, **Small Circles**, **Small Rectangles** or **Glued Side Panel**. Saved on this device only. | **Small Circles** |
 | **Scrollable Avatars** | Keeps avatars visible while you scroll a long message. | Off |
-| **Message avatar scale** | A 75% to 250% slider. | 100% |
+| **Message avatar scale** | A 75% to 250% slider. Saved on this device only. | 100% |
 | **Default sprite scale** | A 50% to 175% slider. A chat's own sprite size still wins. | 100% |
 
 This section also has **Custom chat width**, **Always display swipe menu**, **Reduced paint effects** (flattens costly transparency and shadows to keep navigation smooth), **Show Thinking In Messages**, **Don't Collapse Thinking** and **Narrator's Cycling Avatars**. With **Visual Novel display** on, **Auto-play VN paragraphs** with a **Paragraph delay**, **Dialogue portrait scale** and **Full-body sprite scale** also appear.
@@ -150,7 +150,7 @@ In **Game Presentation**, **Game VN Art** has two sliders: **Dialogue portrait s
 
 ## Settings that stay on this device
 
-Most Appearance settings sync to your other devices. **Display Size** and **Chat Font Size** do not. They save in the browser you use. See [Settings Overview](../settings/settings-overview.md) for what syncs.
+Most Appearance settings sync to your other devices. **Display Size**, **Chat Font Size**, **Roleplay Avatars** and **Message avatar scale** do not. They save in the browser you use. See [Settings Overview](../settings/settings-overview.md) for what syncs.
 
 ## Related guides
 

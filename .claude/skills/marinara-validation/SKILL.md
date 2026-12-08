@@ -193,6 +193,14 @@ and `server/shutdown-deadline`. The last failed four runs out of four alone
 (`null !== 75`), with its helper and lane byte-identical to upstream and to the
 pre-merge fork, so treat it as failing here rather than flaky.
 
+**Regression suite measured 2026-12-08 after the upstream sync, app stopped:
+1919/2130 on a full run, with 195 timeouts.** At `--concurrency 3` 194 of the
+195 passed; `game-assets-link-hardening` timed out as before. Of 16 failures, 8
+passed alone; the other 8 are the 2026-12-03 list below, with
+`server/shutdown-deadline` in place of `game-assets-link-hardening`. That lane
+now failed three runs of three (`null !== 75`) with
+`lib/shutdown-deadline.ts` untouched, so read it as this machine's.
+
 **Regression suite measured 2026-12-03 after the upstream sync, app stopped:
 2015/2084 on a full run; 59 of the 69 passed alone.** Eight fail alone, all
 already listed below: `sillytavern-import-fidelity`,

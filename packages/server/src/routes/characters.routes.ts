@@ -134,7 +134,7 @@ import {
 } from "../services/conversation/call-character-videos.service.js";
 import { removeSavedVideoFromDisk } from "../services/video/video-generation.js";
 import { copyFile, writeFile, mkdir, readFile, readdir, stat, unlink } from "fs/promises";
-import { join, resolve, sep } from "path";
+import { basename, join, resolve, sep } from "path";
 import { DATA_DIR } from "../utils/data-dir.js";
 import {
   createJsonSlot,
@@ -192,6 +192,7 @@ import {
   resolveStoredGalleryFile,
   unlinkGalleryFileIfUnreferenced,
 } from "../services/image/gallery-file-lifecycle.js";
+import { parseThumbnailWidth, resolveThumbPath } from "../services/image/image-thumbnail.js";
 import {
   collectCharacterAvatarPaths,
   mutateAvatarReferencesAndCleanup,
@@ -1839,6 +1840,10 @@ export async function charactersRoutes(app: FastifyInstance) {
     if (!library) return reply;
     const page = parseLibraryPageQuery(req.query);
     const list = (value: string | string[] | undefined) => (value === undefined ? [] : [value].flat());
+    const folder = typeof req.query.folder === "string" ? req.query.folder : undefined;
+    // The open folders of a nested tree (#10402) come as one comma-separated list of ids.
+    if (folder?.includes(",") && folder.split(",").some((id) => !id || id === "none" || id === "any"))
+      return reply.code(400).send({ error: 'folder must be "none", "any", or one or more comma-separated folder ids' });
     return catalog.list({
       library,
       view: req.query.view === "summary" ? "summary" : undefined,
@@ -1850,7 +1855,7 @@ export async function charactersRoutes(app: FastifyInstance) {
       favoriteFilter: page.favoriteFilter,
       tags: list(req.query.tag),
       excludeTags: list(req.query.excludeTag),
-      folder: typeof req.query.folder === "string" ? req.query.folder : undefined,
+      folder,
     });
   });
 
@@ -3166,7 +3171,17 @@ export async function charactersRoutes(app: FastifyInstance) {
         const validatedImage = await validateImageAssetFile(storedFile.absolutePath, storedFile.filename);
         if (!validatedImage) return notFound(reply, "Not found");
 
-        return sendValidatedMediaFile(reply, validatedImage, { method: req.method, rangeHeader: req.headers.range });
+        // ?w= asks for the shared downscaled WebP preview (the gallery grid's tiles, #10400); any miss (another width,
+        // an animation, no sharp) serves the original.
+        const width = parseThumbnailWidth((req.query as { w?: string }).w);
+        const thumbPath = width ? await resolveThumbPath(storedFile.absolutePath, width, validatedImage) : null;
+        const preview = thumbPath ? await validateImageAssetFile(thumbPath, basename(thumbPath)) : null;
+        if (preview) await validatedImage.handle.close().catch(() => undefined);
+
+        return sendValidatedMediaFile(reply, preview ?? validatedImage, {
+          method: req.method,
+          rangeHeader: req.headers.range,
+        });
       },
     );
 
@@ -4086,7 +4101,7 @@ export async function charactersRoutes(app: FastifyInstance) {
 
   app.post("/groups", async (req) => {
     const input = createGroupSchema.parse(req.body);
-    return storage.createGroup(input.name, input.description ?? "", input.characterIds ?? []);
+    return storage.createGroup(input.name, input.description ?? "", input.characterIds ?? [], input.parentId ?? null);
   });
 
   app.patch<{ Params: { id: string } }>("/groups/:id", async (req) => {
@@ -4113,7 +4128,12 @@ export async function charactersRoutes(app: FastifyInstance) {
 
   app.post("/persona-groups", async (req) => {
     const input = createPersonaGroupSchema.parse(req.body);
-    return storage.createPersonaGroup(input.name, input.description ?? "", input.personaIds ?? []);
+    return storage.createPersonaGroup(
+      input.name,
+      input.description ?? "",
+      input.personaIds ?? [],
+      input.parentId ?? null,
+    );
   });
 
   app.patch<{ Params: { id: string } }>("/persona-groups/:id", async (req) => {

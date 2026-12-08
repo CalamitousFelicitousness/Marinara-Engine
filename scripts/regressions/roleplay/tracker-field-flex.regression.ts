@@ -109,15 +109,15 @@ for (const [name, source] of [
 assert.equal(compactCard.includes("TRACKER_DETAIL_VALUE_CLAMP_CLASS"), true, "compact thoughts clamp with their card");
 assert.equal(bubbles.includes("TRACKER_DETAIL_VALUE_CLAMP_CLASS"), false, "featured thoughts show in full");
 
-// ── Persona avatar sits between the chat card and the fuzzy library match ──
+// ── Persona avatar sits between the chat card and a stored NPC portrait ──
 const personaMatch = characterTrackerEffect.indexOf("isPersonaCharacter && personaAvatarPath");
 const cardMatch = characterTrackerEffect.indexOf("if (matched?.avatarPath) {");
-const fuzzyMatch = characterTrackerEffect.indexOf("findCharAvatarFuzzy(name, libraryAvatarByName)");
+const npcMatch = characterTrackerEffect.indexOf("storedNpcAvatarByName.get(normalizeTextForMatch(name))");
 assert.ok(personaMatch > 0, "the persona is a tracker avatar source");
-assert.ok(cardMatch > 0 && fuzzyMatch > 0, "the existing avatar chain is intact");
+assert.ok(cardMatch > 0 && npcMatch > 0, "the existing avatar chain is intact");
 assert.ok(
-  cardMatch < personaMatch && personaMatch < fuzzyMatch,
-  "a chat character card stays more specific than the persona, which beats the fuzzy library match",
+  cardMatch < personaMatch && personaMatch < npcMatch,
+  "a chat character card stays more specific than the persona, which beats a stored NPC portrait",
 );
 assert.equal(
   characterTrackerEffect.includes("personaName = target.persona?.name ? normalizeTextForMatch(target.persona.name)"),

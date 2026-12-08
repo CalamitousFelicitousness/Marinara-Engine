@@ -1417,12 +1417,13 @@ Still bounded rather than unbounded, deliberately: compact cards share a grid ro
 field would make its neighbour tall too. Raising `TRACKER_DETAIL_VALUE_CLAMP_CLASS`, or dropping the
 clamp from it entirely, is a one-line change if a prompt legitimately needs more.
 
-**The persona had no tracker portrait.** Avatar enrichment in `generate.routes.ts` walks chat
-character cards, then a fuzzy library match, then stored NPC avatars. A persona is none of those, so
-a persona tracked as a present character fell back to the initial placeholder. It is now matched by
-normalized name -- the tracker agent emits names -- and slots between the chat card and the fuzzy
-library match: a card in this chat stays more specific than the persona, but the persona beats a
-fuzzy hit on a similarly named library character. `avatarCrop` follows the same order.
+**The persona had no tracker portrait.** Avatar enrichment (`fillAvatars` in
+`services/generation/agent-result-effects/character-tracker.ts`) walks the chat's character cards,
+then stored NPC avatars, never the wider library. A persona is neither, so a persona tracked as a
+present character fell back to the initial placeholder. It is now matched by normalized name -- the
+tracker agent emits names -- and slots between the chat card and the stored NPC portrait: a card in
+this chat stays more specific than the persona, but the persona beats an NPC portrait saved under
+the same name. `avatarCrop` follows the same order.
 
 This was the one practical obstacle to folding the persona into the Character Tracker prompt instead
 of building persona/character parity in code. Seeding already covers both sides
@@ -1434,7 +1435,7 @@ both rather than duplicating them.
 neither card truncates a detail value or reintroduces a fixed row height, and the position of the
 persona avatar lookup in the chain. Verified non-vacuous by restoring `truncate`.
 
-`generate.routes.ts` and both card files are upstream-edited.
+`character-tracker.ts` and both card files are upstream-edited.
 
 ### One changed character no longer re-renders every card
 

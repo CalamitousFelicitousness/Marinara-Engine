@@ -8,6 +8,9 @@ import {
   activeWardrobeOutfitText,
   currentWardrobeLines,
   wardrobeTriggerCandidates,
+  wardrobeOutfitChoices,
+  TRACKER_WARDROBE_DESCRIPTION_MAX,
+  type PersonaWardrobeChoices,
   type WardrobeTriggerCandidate,
   characterDataSchema,
   normalizeAvatarCrop,
@@ -57,6 +60,8 @@ export type ChatUserIdentity = {
   wardrobeReferenceImages: WardrobeReferenceImages[];
   /** Every sprite folder the wardrobe links, worn or not (#10095): unworn ones stay out of a plain roll. */
   wardrobeSpriteFolderIds: string[];
+  /** The outfits and Forms Persona Stats may change (#10465); null without either. */
+  wardrobeChoices: PersonaWardrobeChoices | null;
   /** Other names (`nameAliases`); a named illustrate cast picks the user by them too. */
   nameAliases?: string[];
   /** Negative image tags (#10009) under the same checkmark; empty when off or unset. IMAGE path only. */
@@ -94,6 +99,28 @@ export function personaPromptFields(identity: ChatUserIdentity, options: { inclu
   };
 }
 
+/**
+ * Who sent a user message, saved on it (`extra.personaSnapshot`) so it keeps its sender after the chat's persona
+ * changes. Every route that posts a user message uses it.
+ */
+export function personaSnapshotFromIdentity(identity: ChatUserIdentity) {
+  return {
+    personaId: identity.id,
+    source: identity.source,
+    name: identity.name,
+    description: identity.description,
+    personality: identity.personality,
+    scenario: identity.scenario,
+    backstory: identity.backstory,
+    appearance: identity.appearance,
+    avatarUrl: identity.avatarPath,
+    avatarCrop: identity.avatarCrop ? JSON.stringify(identity.avatarCrop) : null,
+    nameColor: identity.nameColor,
+    dialogueColor: identity.dialogueColor,
+    boxColor: identity.boxColor,
+  };
+}
+
 function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
@@ -102,7 +129,7 @@ type PersonaCardRow = NonNullable<Awaited<ReturnType<CharactersStorage["getPerso
 type CardRow = NonNullable<Awaited<ReturnType<CharactersStorage["getById"]>>>;
 
 /**
- * The chat's player, read from its card (#10015, D5). One id names it (`chatPlayerCardId`), and the card's library
+ * The chat's player, read from its card (#10015). One id names it (`chatPlayerCardId`), and the card's library
  * decides how it reads: a Personas card as a persona, a Characters card as a played character. A card moved to the
  * other library keeps its id in the chat and reads as its new library. A missing card means no player, never a
  * global persona.
@@ -158,6 +185,7 @@ function characterIdentity(row: CardRow): ChatUserIdentity | null {
     wardrobeSpriteLink: activeWardrobeSpriteLink(data),
     wardrobeReferenceImages: activeWardrobeReferenceImages(data),
     wardrobeSpriteFolderIds: wardrobeLinkedSpriteFolderIds(data),
+    wardrobeChoices: wardrobeChoicesOf(row.id, "character", data),
     nameAliases: normalizeNameAliases(extensions.nameAliases),
     imageNegativeTags: readImageNegativeTags(extensions) ?? "",
     avatarPath: row.avatarPath ?? null,
@@ -172,6 +200,25 @@ function characterIdentity(row: CardRow): ChatUserIdentity | null {
     characterSheetImageId: stringValue(extensions.characterSheetImageId) || null,
     useCharacterSheetAsReference:
       extensions.useCharacterSheetAsReference === true || extensions.useCharacterSheetAsReference === "true",
+  };
+}
+
+/** The card's outfits and Forms with the worn ones, from the chat's projected card data (#10465). */
+function wardrobeChoicesOf(
+  id: string,
+  kind: PersonaWardrobeChoices["kind"],
+  data: unknown,
+): PersonaWardrobeChoices | null {
+  const choices = wardrobeOutfitChoices(data, TRACKER_WARDROBE_DESCRIPTION_MAX);
+  if (choices.outfits.length === 0 && choices.forms.length === 0) return null;
+  return {
+    id,
+    kind,
+    outfits: choices.outfits,
+    outfitId: choices.wornOutfitId,
+    outfitIsDefault: choices.wornOutfitIsDefault,
+    forms: choices.forms,
+    formId: choices.wornFormId,
   };
 }
 
@@ -197,6 +244,7 @@ function personaIdentity(persona: PersonaCardRow): ChatUserIdentity {
     wardrobeSpriteLink: activeWardrobeSpriteLink(persona.data),
     wardrobeReferenceImages: activeWardrobeReferenceImages(persona.data),
     wardrobeSpriteFolderIds: wardrobeLinkedSpriteFolderIds(persona.data),
+    wardrobeChoices: wardrobeChoicesOf(persona.id, "persona", persona.data),
     nameAliases: fields.nameAliases,
     imageNegativeTags: fields.activeImageNegativeTags,
     avatarPath: persona.avatarPath ?? null,

@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Audio Parameter Access
-// ──────────────────────────────────────────────
 // Reading and editing the per-purpose parameter records an audio connection
 // stores. The merge into an outbound request lives on the server, next to the
 // prototype-pollution guard it shares with the LLM request path; this file only
@@ -12,10 +9,7 @@
 
 import type { AudioPurpose } from "../constants/audio-purposes.js";
 import type { AudioParameterRecord, TTSConfig } from "../types/tts.js";
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isJsonRecord } from "./json-record.js";
 
 /**
  * Parameters for one lane. Empty when none are stored, which is the state that
@@ -29,7 +23,7 @@ export function audioParametersFor(cfg: TTSConfig, purpose: AudioPurpose): Audio
 export function readParameterPath(record: AudioParameterRecord, path: string): unknown {
   let current: unknown = record;
   for (const segment of path.split(".")) {
-    if (!isPlainRecord(current)) return undefined;
+    if (!isJsonRecord(current)) return undefined;
     current = current[segment];
   }
   return current;
@@ -52,7 +46,7 @@ export function writeParameterPath(record: AudioParameterRecord, path: string, v
     return next;
   }
 
-  const child = isPlainRecord(next[head]) ? (next[head] as AudioParameterRecord) : {};
+  const child = isJsonRecord(next[head]) ? (next[head] as AudioParameterRecord) : {};
   const updated = writeParameterPath(child, rest.join("."), value);
   if (Object.keys(updated).length === 0) delete next[head];
   else next[head] = updated;
@@ -69,7 +63,7 @@ export function audioParameterPaths(record: AudioParameterRecord): string[] {
   const walk = (value: Record<string, unknown>, prefix: string): void => {
     for (const [key, entry] of Object.entries(value)) {
       const path = prefix ? `${prefix}.${key}` : key;
-      if (isPlainRecord(entry) && Object.keys(entry).length > 0) walk(entry, path);
+      if (isJsonRecord(entry) && Object.keys(entry).length > 0) walk(entry, path);
       else paths.push(path);
     }
   };

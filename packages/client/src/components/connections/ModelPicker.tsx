@@ -37,6 +37,7 @@ import { ImageReadingSettingsWindow } from "./ImageReadingSettings";
 import { SlidersHorizontal } from "lucide-react";
 import { Tabs } from "../ui/Tabs";
 import { ProviderIcon } from "./ProviderIcon";
+import { FINE_POINTER_QUERY } from "../../hooks/use-match-media";
 
 type Extra = ConnectionExtraOption;
 
@@ -78,7 +79,8 @@ function ModelPickerSlot({
   kind: PickerKind;
   /** A Model row id, `null` (follows the default) or one of `extraOptions`. */
   value: string | null;
-  onChange: (value: string | null) => void;
+  /** Voice saves asynchronously and resolves false when that failed (it reports the error itself). */
+  onChange: (value: string | null) => void | Promise<boolean | void>;
   /** What the first row says when the job follows its default. */
   defaultText: string;
   includeDefault: boolean;
@@ -154,9 +156,10 @@ function ModelPickerSlot({
     return row?.name || row?.model || id || defaultText;
   };
 
-  const commit = (next: string | null, label?: string) => {
+  const commit = async (next: string | null, label?: string) => {
     const previous = value;
-    onChange(next);
+    // A failed save (Voice) has shown its error; "now uses" would be wrong (#10474).
+    if ((await onChange(next)) === false) return;
     toast.success(t("connections.picker.nowUses", { job: jobName, model: label ?? nameOf(next) }), {
       duration: 8000,
       action: { label: t("connections.switcher.undo"), onClick: () => onChangeRef.current(previous) },
@@ -399,6 +402,7 @@ function ModelPickerSlot({
     >
       {header}
       <ConnectionSwitcherBody
+        rememberAs={`job:${jobKey ?? (decision ? "decision" : kind)}`}
         ownRole={jobName}
         kind={decision ? "chat" : kind}
         rowFilter={rowFilter}
@@ -485,7 +489,8 @@ function ModelPickerSlot({
           ...extra,
           active: value === extra.value,
           onSelect: async () => {
-            if (value !== extra.value) commit(extra.value);
+            // Its own label: nameOf only knows Model rows, so the toast said "tts-source:pockettts" (#10474).
+            if (value !== extra.value) commit(extra.value, extra.label);
           },
         }))}
         modelFilter={embedding ? isEmbeddingModel : undefined}
@@ -497,7 +502,7 @@ function ModelPickerSlot({
         onAdd={onAdd}
         listFooter={footer}
         firstAccountId={firstAccountId}
-        autoFocusSearch={typeof window !== "undefined" && !!window.matchMedia?.("(pointer: fine)").matches}
+        autoFocusSearch={typeof window !== "undefined" && !!window.matchMedia?.(FINE_POINTER_QUERY).matches}
         className="flex min-h-0 flex-1 flex-col"
       />
     </Modal>

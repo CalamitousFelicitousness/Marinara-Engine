@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Config: remote login, browser sessions and admin secret
-// ──────────────────────────────────────────────
 // One answer to "which login protects remote access", shared by the Basic Auth
 // gate, the access policy and the access status. BASIC_AUTH_USER and
 // BASIC_AUTH_PASS in .env win when both are set; otherwise the login saved in
@@ -96,7 +94,7 @@ function removeFile(file: string) {
   }
 }
 
-// ── Login ──
+// Login
 
 let envLogin: Extract<LoginConfig, { source: "env" }> | null = null;
 let lastLogin: LoginConfig | null = null;
@@ -188,7 +186,7 @@ export function clearStoredLogin(): void {
   deleteAllSessions();
 }
 
-// ── One-time setup code ──
+// One-time setup code
 
 /**
  * A browser on the Docker host reaches the server through the Docker gateway, not
@@ -253,7 +251,7 @@ export function consumeLoginSetupCode(): void {
   setupCode = null;
 }
 
-// ── Browser sessions ──
+// Browser sessions
 
 const sessionsFile = watchedFile<SessionsFile | null>(SESSIONS_FILE, readSessionsFile, null);
 
@@ -391,7 +389,7 @@ export function deleteAllSessions(): void {
   sessionsFile.forget();
 }
 
-// ── Admin secret made in the app ──
+// Admin secret made in the app
 
 const ADMIN_SECRET_FILE = join(DATA_DIR, ".admin-secret.json");
 const ADMIN_SECRET_LENGTH = 24; // 24 symbols of 31 ≈ 119 bits
@@ -421,6 +419,12 @@ export function getAdminSecretSource(): "env" | "app" | null {
 /** An app secret kept on disk, even while .env wins over it. */
 export function hasStoredAdminSecret(): boolean {
   return adminSecretFile.get() !== null;
+}
+
+/** A browser grant expires when the active admin secret changes. */
+export function getAdminSecretFingerprint(): Buffer | null {
+  const env = getAdminSecret();
+  return env ? hashToken(`env:${env}`) : adminSecretFile.get();
 }
 
 /** Case, spaces and dashes do not matter for the app secret: it is typed off another screen. */

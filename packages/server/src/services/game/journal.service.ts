@@ -1,13 +1,11 @@
-// ──────────────────────────────────────────────
 // Game: Auto-Journal Service
 //
 // Builds a structured journal from committed game
 // state snapshots — no LLM summarization needed.
-// ──────────────────────────────────────────────
 
 import type { GameNpc } from "@marinara-engine/shared";
 
-// ── Types ──
+// Types
 
 export interface JournalEntry {
   timestamp: string;
@@ -62,7 +60,7 @@ function normalizeReadableType(title: string, readableType?: "note" | "book"): "
   return title.trim().toLowerCase() === "book" ? "book" : "note";
 }
 
-// ── Builder Functions ──
+// Builder Functions
 
 /** Create an empty journal. */
 export function createJournal(): Journal {
@@ -346,7 +344,6 @@ export function addNoteEntry(
 export function buildStructuredRecap(journal: Journal, sessionNumber: number): string {
   const sections: string[] = [`Session ${sessionNumber} Recap:`];
 
-  // Locations
   if (journal.locations.length > 0) {
     sections.push(`\nLocations visited: ${journal.locations.join(", ")}`);
   }

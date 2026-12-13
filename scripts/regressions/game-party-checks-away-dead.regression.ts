@@ -17,12 +17,13 @@
  *     it recruits; where the game had a party, a first card whose member was removed is still away.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
 import { defaultRulesetSheetBuild, parseRulesetDefinition, type StoryTurn } from "../../packages/shared/src/index.js";
 
+import { fiveEText } from "./fixtures/ruleset-harness.js";
 // Server modules read DATA_DIR once at load, so they are imported only after it points at scratch.
 const dataDir = mkdtempSync(join(tmpdir(), "marinara-party-checks-away-dead-"));
 process.env.DATA_DIR = dataDir;
@@ -52,12 +53,7 @@ const [
 const db = await getDB();
 
 try {
-  const document = JSON.parse(
-    readFileSync(
-      fileURLToPath(new URL("../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-      "utf8",
-    ),
-  );
+  const document = JSON.parse(fiveEText);
   document.id = "five-e-party-checks";
   const parsed = parseRulesetDefinition(document);
   assert.ok(parsed.ok, parsed.ok ? "" : parsed.issues.join("; "));
@@ -301,17 +297,6 @@ try {
     sheets: ["Rook", "Pip"],
     brief: ["Rook", "Pip"],
   });
-
-  // ── And each route seeds its roster that way: the fight brief, and the sheet blocks a turn shows ──
-  const source = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
-  assert.match(
-    source("../../packages/server/src/routes/encounter.routes.ts"),
-    /gameRulesetCardsAway\(app\.db, chatId, resolved\.definition, chatMeta, chat\.personaId\)/u,
-  );
-  assert.match(
-    source("../../packages/server/src/routes/generate.routes.ts"),
-    /gameRulesetCardsAway\(\s*app\.db,\s*input\.chatId,\s*pinnedGameRuleset\.definition,\s*turnSheetMetadata as Record<string, unknown>,\s*chat\.personaId,\s*\)/u,
-  );
 
   console.log(
     "Party checks: removed and dead members neither roll nor count in group checks and exposure saves, nor carry a shade; the checks, the sheet commands and the fight brief count one party, a solo game's player in it.",

@@ -49,10 +49,8 @@ import {
   marinaraGameWorldKit,
   omitCharacterTrackerFields,
 } from "@marinara-engine/shared";
-// ──────────────────────────────────────────────
 // Game: Main Surface (rendered by ChatArea when mode === "game")
-// ──────────────────────────────────────────────
-import { readBlobAsDataUrl } from "../../lib/chat-attachment-images";
+import { readBlobAsDataUrl } from "../../lib/read-file";
 import { useExperienceMapPack } from "../../hooks/use-map-pack";
 import { ExperiencePeopleSpritesContext } from "../../hooks/use-overworld-view";
 import {
@@ -81,7 +79,7 @@ import {
 import { useTranslation, useTranslation as useUiTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
-import { useGameModeStore } from "../../stores/game-mode.store";
+import { getMapId, useGameModeStore } from "../../stores/game-mode.store";
 import { useGameAssetStore } from "../../stores/game-asset.store";
 import {
   gameAssetKeys,
@@ -96,6 +94,7 @@ import { useUIStore } from "../../stores/ui.store";
 import { useCombatScreenStore } from "../../stores/combat-screen.store";
 import {
   CHAT_SETTINGS_WINDOW_ID,
+  isPhoneWindowLayout,
   selectWindowRestored,
   useFloatingWindowStore,
 } from "../../stores/floating-window.store";
@@ -182,6 +181,7 @@ import { createInputMacroResolverForChat, expandMessageIncludes, VARIABLE_WRITE_
 import { parseChatMetadata } from "../../lib/chat-display";
 import { lorebookKeys } from "../../hooks/use-lorebooks";
 import { api, ApiError, getJsonRepairRequest, type JsonRepairRequest } from "../../lib/api-client";
+import { describeError, toastError, type DescribedError } from "../../lib/error-text";
 import {
   forgetCombatSetupFailure,
   isDroppedRequest,
@@ -232,7 +232,6 @@ import { ttsService } from "../../lib/tts-service";
 import type {
   PartyDialogueLine,
   CombatSummary,
-  GameMap,
   GameActiveState,
   GeneratedSceneVideo,
   GameTurnStoryboard,
@@ -560,10 +559,6 @@ type SpotifyDevicesSnapshot = {
 };
 
 type GameDirectAddressMode = "party" | "gm";
-
-function isMobileGameViewport(): boolean {
-  return typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
-}
 
 function isBrowserSpotifyDeviceName(name: string | null | undefined): boolean {
   return name === "Marinara Engine";
@@ -1195,7 +1190,7 @@ export function generatedPartyMemberToCombatant(
     movementMode,
     // Caught unaware as the scene set it (1.237), read by a ruleset fight only.
     ...(member.surprised === true ? { surprised: true } : {}),
-    // Where the story put them (2026-10-24), read by a ruleset fight only.
+    // Where the story put them, read by a ruleset fight only.
     ...(member.start ? { start: member.start } : {}),
     // What they set up before it (1.462), read by a ruleset fight only.
     ...(Array.isArray(member.standing) && member.standing.length ? { standing: member.standing } : {}),
@@ -1264,7 +1259,7 @@ export function generatedEnemyToCombatant(enemy: CombatEnemy, index: number, fal
     // uses; a fight on any other style never reads them.
     ...(typeof enemy.creature === "string" && enemy.creature.trim() ? { creature: enemy.creature.trim() } : {}),
     ...(typeof enemy.tier === "string" && enemy.tier.trim() ? { tier: enemy.tier.trim() } : {}),
-    // What an invented one is (laptop v3b 2026-10-26: husks written as undead fought as humanoids, and
+    // What an invented one is (husks written as undead fought as humanoids, and
     // Turn Undead did nothing to them).
     ...(typeof enemy.creatureType === "string" && enemy.creatureType.trim()
       ? { creatureType: enemy.creatureType.trim() }
@@ -1768,8 +1763,7 @@ function IntroTypewriter({ text, onComplete }: { text: string; onComplete?: () =
     onCompleteRef.current = onComplete;
   }, [onComplete]);
   // The reveal is read off the clock: a re-render that cleared the next tick, or a hidden tab whose
-  // timers the browser slows to one a second, used to hold the Continue button for minutes (the
-  // 2026-10-23 playtest's 6-minute opening). A long overview types faster, never past 20 seconds.
+  // timers the browser slows to one a second, used to hold the Continue button for minutes (a playtest's 6-minute opening). A long overview types faster, never past 20 seconds.
   const startedAtRef = useRef<number | null>(null);
   useEffect(() => {
     if (visible >= text.length) {
@@ -2125,7 +2119,7 @@ function applyCombatStatusTagsToCombatants(
   return { party: nextParty, enemies: nextEnemies, appliedCount };
 }
 
-/** An element word as the game's own element (worldgen W6c): one of its set by id, label or a classic
+/** An element word as the game's own element: one of its set by id, label or a classic
  *  alias ("pyro" is fire), so the screen and the fight read one element; another word keeps the
  *  older aliases it always had. */
 function normalizeCombatElement(value: string, elements: WorldElementSet): string {
@@ -2194,6 +2188,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScrollText,
+  Settings2,
   Square,
   Volume2,
   VolumeX,
@@ -2321,21 +2316,6 @@ function sameStringSet(a: Set<string>, b: Set<string>): boolean {
   return true;
 }
 
-function slugifyGameMapId(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/(^-|-$)/g, "");
-}
-
-function getGameMapId(map: GameMap | null | undefined, fallbackIndex = 0): string | null {
-  if (!map) return null;
-  const explicit = map.id?.trim();
-  if (explicit) return explicit;
-  return slugifyGameMapId(map.name || "") || `map-${fallbackIndex + 1}`;
-}
-
 function hasGeneratedGameSetupWorld(chatMeta: Record<string, unknown>): boolean {
   if (chatMeta.gameSessionStatus === "ready" || chatMeta.gameSessionStatus === "active") return true;
   if (typeof chatMeta.gameWorldOverview === "string" && chatMeta.gameWorldOverview.trim()) return true;
@@ -2428,7 +2408,7 @@ function GameSurfaceComponent({
   avatarStage,
 }: GameSurfaceProps) {
   // A room the host shares plays the host as their room persona and lists every player's character,
-  // each on the card the room made for them (room playtest 2026-10-27: the host's Game screen showed
+  // each on the card the room made for them (the host's Game screen showed
   // "Player" and no guest, so neither sheet could be built).
   const roomHumans = useMemo(() => readHostedRoomHumans(chatMeta.multiplayer), [chatMeta.multiplayer]);
   const personaInfo = useMemo<PersonaInfo | undefined>(() => {
@@ -2444,14 +2424,14 @@ function GameSurfaceComponent({
   const backgroundIllustration = useChatStore((state) => state.backgroundIllustrationChatIds.has(activeChatId));
   const agentsProcessing = useAgentStore((state) => state.processingChatIds.includes(activeChatId));
   const gameSequentialAgents = chatMeta.gameSequentialAgents === true;
-  // The setting kit the game was made with, and the elements its fights use (worldgen W6b, W6c).
+  // The setting kit the game was made with, and the elements its fights use.
   const gameKit = useMemo(
     () => gameWorldKitFromMetadata({ gameWorldKit: chatMeta.gameWorldKit }),
     [chatMeta.gameWorldKit],
   );
   const gameElements = useMemo(() => worldElementSet(gameKit), [gameKit]);
-  // The game's world (worldgen W8), drawn as the overworld, and the real time the overworld has passed.
-  // The server's world, as its snapshot keeps it (W11), read again when its recipe is saved anew.
+  // The game's world, drawn as the overworld, and the real time the overworld has passed.
+  // The server's world, as its snapshot keeps it, read again when its recipe is saved anew.
   const gameWorldRecipe = useMemo(
     () => (chatMeta.gameWorld == null ? null : recipeKey(JSON.stringify(chatMeta.gameWorld))),
     [chatMeta.gameWorld],
@@ -2461,9 +2441,9 @@ function GameSurfaceComponent({
   // A game with a world waits for it rather than showing the scene for a moment first.
   const gameWorldPending = gameWorldRecipe !== null && gameWorldQuery.isPending;
   const overworldClockRef = useRef<WorldOverworldHandle | null>(null);
-  // The setting's art family (worldgen W6f): another family's art, music and sounds are left out.
+  // The setting's art family: another family's art, music and sounds are left out.
   const artFamily = worldKitArtFamily(gameKit);
-  // A game started with an Experience's map pack (worldgen W9e) draws with the pack's tiles while the
+  // A game started with an Experience's map pack draws with the pack's tiles while the
   // Experience is installed; otherwise with its setting family's.
   const mapPackId =
     chatMeta.gameMapPack && typeof (chatMeta.gameMapPack as { packageId?: unknown }).packageId === "string"
@@ -2537,7 +2517,7 @@ function GameSurfaceComponent({
   const experienceOwnsGame =
     (experienceSurfaceActive && experienceDrawsOwnView) ||
     (gameExperienceId !== null && installedCapabilityPackagesPending);
-  // A game made without a world may be given one from the journal (worldgen W12), written for its own
+  // A game made without a world may be given one from the journal, written for its own
   // setting with its own connection; never one an Experience decides, nor one made as Classic Game Mode.
   const canMakeWorld =
     chatMeta.gameWorld == null &&
@@ -2553,7 +2533,7 @@ function GameSurfaceComponent({
       tone: setup?.tone || "Heroic",
       ...(setup?.playerGoals ? { playerGoals: setup.playerGoals } : {}),
       ...(setup?.language ? { language: setup.language } : {}),
-      // Written with the game's own reasoning effort, not the connection's (cheap-GM playtest 2026-10-26).
+      // Written with the game's own reasoning effort, not the connection's.
       ...((chatMeta.chatParameters ?? setup?.generationParameters)
         ? { generationParameters: chatMeta.chatParameters ?? setup?.generationParameters }
         : {}),
@@ -2730,7 +2710,7 @@ function GameSurfaceComponent({
     });
   }, [gameTimeMeta]);
 
-  // ── Fetch game state on mount (WeatherEffects needs weather/time from the DB) ──
+  // Fetch game state on mount (WeatherEffects needs weather/time from the DB)
   useEffect(() => {
     const existing = useGameStateStore.getState().current;
     if (existing?.chatId === activeChatId) return;
@@ -2744,7 +2724,7 @@ function GameSurfaceComponent({
       .catch(() => {});
   }, [activeChatId]);
 
-  // ── Patch game state snapshot with chatMeta weather/time when the snapshot is missing them ──
+  // Patch game state snapshot with chatMeta weather/time when the snapshot is missing them
   // This handles: (a) server snapshot has no weather/time, (b) chatMeta loaded after the fetch,
   // (c) no server snapshot at all (creates a minimal one from chatMeta).
   useEffect(() => {
@@ -2781,7 +2761,7 @@ function GameSurfaceComponent({
     }
   }, [activeChatId, metaWeather, metaTime]);
 
-  // ── Client-side backup: ensure location is added to journal when game state reports one ──
+  // Client-side backup: ensure location is added to journal when game state reports one
   const lastJournaledLocationRef = useRef<string | null>(null);
   useEffect(() => {
     const loc = gameSnapshot?.location;
@@ -3127,7 +3107,7 @@ function GameSurfaceComponent({
     null,
   );
   /** `asked`: the player (or an Experience) asked for this fight, so it opens the moment it is ready
-   *  instead of waiting for the narration to be stepped through (laptop room playtest 2026-10-30). */
+   *  instead of waiting for the narration to be stepped through. */
   const [queuedCombatGeneration, setQueuedCombatGeneration] = useState<{
     messageId: string;
     notify: boolean;
@@ -3140,7 +3120,7 @@ function GameSurfaceComponent({
   queuedCombatGenerationRef.current = queuedCombatGeneration;
   const [combatGenerationPending, setCombatGenerationPending] = useState(false);
   const [combatGenerationError, setCombatGenerationError] = useState<string | null>(null);
-  /** The last failed setup stopped part way: the model ran out of room to answer (B1). */
+  /** The last failed setup stopped part way: the model ran out of room to answer. */
   const [combatGenerationCutOff, setCombatGenerationCutOff] = useState(false);
   /** Synchronous in-flight flag beside the async combatGenerationPending state: same-frame double
    *  requests all read the stale state, the ref does not. Declared early so the turn-retry handler,
@@ -3252,7 +3232,7 @@ function GameSurfaceComponent({
     () => gameInventoryFightEffects(fightInventoryLines, combatItemEffects),
     [fightInventoryLines, combatItemEffects],
   );
-  // A party health widget follows the sheets (laptop playtest 2026-10-25: "Ulfgar HP" stayed at 50
+  // A party health widget follows the sheets ("Ulfgar HP" stayed at 50
   // while the sheet said 48, as the Game Master wrote no widget tag that turn). Whenever a sheet's
   // health or the widgets change, a row that belongs to a member is brought to what the sheet says.
   const healthDefinition = gameRuleset.status === "ok" ? gameRuleset.definition : null;
@@ -3319,13 +3299,13 @@ function GameSurfaceComponent({
   const availableMaps = useMemo(() => (maps.length > 0 ? maps : currentMap ? [currentMap] : []), [currentMap, maps]);
   const viewedMap = useMemo(() => {
     const findById = (mapId: string | null | undefined) =>
-      mapId ? (availableMaps.find((map, index) => getGameMapId(map, index) === mapId) ?? null) : null;
+      mapId ? (availableMaps.find((map, index) => getMapId(map, index) === mapId) ?? null) : null;
     return findById(viewedMapId) ?? findById(activeMapId) ?? currentMap ?? availableMaps[0] ?? null;
   }, [activeMapId, availableMaps, currentMap, viewedMapId]);
   const effectiveViewedMapId = useMemo(() => {
     if (!viewedMap) return null;
-    const index = availableMaps.findIndex((map) => map === viewedMap || getGameMapId(map) === getGameMapId(viewedMap));
-    return getGameMapId(viewedMap, index >= 0 ? index : 0);
+    const index = availableMaps.findIndex((map) => map === viewedMap || getMapId(map) === getMapId(viewedMap));
+    return getMapId(viewedMap, index >= 0 ? index : 0);
   }, [availableMaps, viewedMap]);
   const viewedMapIsActive = !effectiveViewedMapId || !activeMapId || effectiveViewedMapId === activeMapId;
   const handleViewedMapChange = useCallback(
@@ -3384,7 +3364,7 @@ function GameSurfaceComponent({
         };
         const forgetCommand = () => processedPartyChangeCommandsRef.current.delete(commandKey);
         if (partyChange.change !== "add") {
-          // The player says whether one leaves for good (laptop playtest 2026-10-25: the Game Master
+          // The player says whether one leaves for good (the Game Master
           // took the player's fallen heroes out of the party as it told them dead).
           void showConfirmDialog({
             title: localizeUi("game.partyLeave.title", { name: characterName }),
@@ -3491,6 +3471,8 @@ function GameSurfaceComponent({
   const [pendingAssetGeneration, setPendingAssetGeneration] = useState<GameAssetGenerationPayload | null>(null);
   const [assetGenerationBlocksScene, setAssetGenerationBlocksScene] = useState(false);
   const [assetGenerationFailed, setAssetGenerationFailed] = useState(false);
+  // Why the last asset generation failed, for the Retry banner (#10587). Set wherever the failure is.
+  const [assetGenerationFailure, setAssetGenerationFailure] = useState<DescribedError | null>(null);
   const [manualBackgroundGenerating, setManualBackgroundGenerating] = useState(false);
   const [sceneVideoGenerating, setSceneVideoGenerating] = useState(false);
   const [sceneVideoFailed, setSceneVideoFailed] = useState(false);
@@ -4686,7 +4668,7 @@ function GameSurfaceComponent({
           spotifyPlayer = await api.get<SpotifyPlayerSnapshot>("/spotify/player").catch(() => cachedPlayer);
         }
 
-        const mobileViewport = isMobileGameViewport();
+        const mobileViewport = isPhoneWindowLayout();
         const currentDevice = spotifyPlayer?.device ?? null;
         let spotifyDeviceId = currentDevice?.id ?? null;
         const currentDeviceIsMobile = isPersonalMobileSpotifyDeviceType(currentDevice?.type);
@@ -4726,9 +4708,7 @@ function GameSurfaceComponent({
         await queryClient.invalidateQueries({ queryKey: ["spotify", "player"] });
       } catch (error) {
         console.warn("[spotify/game] Failed to play scene track:", error);
-        toast.error(
-          error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.spotifySceneMusicFailed"),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.spotifySceneMusicFailed"));
       } finally {
         setSpotifyRetryPending(false);
       }
@@ -4766,7 +4746,7 @@ function GameSurfaceComponent({
     [messages],
   );
 
-  // ── Scene preparation gating ──
+  // Scene preparation gating
   // Track which message has had its scene effects prepared so narration
   // isn't displayed until backgrounds/music/etc. are ready.
   const sceneReadyMsgIdRef = useRef<string | undefined>(undefined);
@@ -4786,7 +4766,7 @@ function GameSurfaceComponent({
   // NEVER pre-seed lastProcessedMsgRef here — let the processing effect decide.
   const isRestoredRef = useRef(false);
 
-  // ── Restore scene assets (background/music/ambient) from chat metadata on page load ──
+  // Restore scene assets (background/music/ambient) from chat metadata on page load
   const sceneRestoredRef = useRef(false);
   const partyDialogueRestoredRef = useRef(false);
   const restoredSceneScopeRef = useRef(sceneRuntimeScopeKey);
@@ -4874,7 +4854,7 @@ function GameSurfaceComponent({
       }
       lastProcessedMsgRef.current = latestAssistantTurnKey;
       // Clear restored flag so subsequent new messages are processed normally
-      // by processScene (which skips when isRestoredRef.current is true).
+      // by processSceneRef.current (which skips when isRestoredRef.current is true).
       isRestoredRef.current = false;
     }
   }, [
@@ -4896,7 +4876,7 @@ function GameSurfaceComponent({
     useMusicDjPlayerMusic,
   ]);
 
-  // ── Restore party dialogue from the last [party-chat] message on page load ──
+  // Restore party dialogue from the last [party-chat] message on page load
   useEffect(() => {
     if (partyDialogueRestoredRef.current || isMessagesLoading) return;
     partyDialogueRestoredRef.current = true;
@@ -4915,7 +4895,7 @@ function GameSurfaceComponent({
     }
   }, [isMessagesLoading, messages]);
 
-  // ── Persist scene assets to chat metadata (debounced) ──
+  // Persist scene assets to chat metadata (debounced)
   const scenePersistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     // Subscribe to asset store changes and persist to chat metadata
@@ -4996,7 +4976,7 @@ function GameSurfaceComponent({
     setCombatDialogueCues([]);
   }, [activeChatId]);
 
-  // ── Restore in-progress combat state from chat metadata on page load ──
+  // Restore in-progress combat state from chat metadata on page load
   // Without this, refreshing during a fight drops the user back into prose narration even
   // though gameActiveState is still "combat", because the live party/enemy snapshot only
   // lived in component-local React state.
@@ -5098,7 +5078,7 @@ function GameSurfaceComponent({
     isMessagesLoading,
   ]);
 
-  // ── Persist live combat snapshot to chat metadata (debounced) ──
+  // Persist live combat snapshot to chat metadata (debounced)
   // Mirrors the scene-asset persistence above but only fires while combat is active.
   // The snapshot doesn't include per-round transient state (animations, log entries) —
   // those reset on restore and combat resumes from the start of the round.
@@ -5166,7 +5146,7 @@ function GameSurfaceComponent({
     gameState,
   ]);
 
-  // ── Self-heal stale "user" persona name in restored combat state ──
+  // Self-heal stale "user" persona name in restored combat state
   // Snapshots written before the encounter prompt was taught about chat-scoped personas
   // have the player combatant's name baked in as the literal fallback string "user" /
   // "User" (because `buildPersonaContext` returned that). Once persona resolution is
@@ -5195,7 +5175,7 @@ function GameSurfaceComponent({
     if (changed) setCombatParty(corrected);
   }, [combatParty, personaInfo?.name, personaInfo?.avatarUrl, personaInfo?.combatIcon]);
 
-  // ── Persist narration segment index (localStorage for instant reads + server for durability) ──
+  // Persist narration segment index (localStorage for instant reads + server for durability)
   const segmentStorageKey = `narration-idx:${activeChatId}`;
   const segmentPersistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const narrationProgressMessageId = latestAssistantTurnKey;
@@ -5332,7 +5312,7 @@ function GameSurfaceComponent({
     gameSnapshot?.location,
   ]);
 
-  // ── Scene processing: fires once when streaming ends for a new message ──
+  // Scene processing: fires once when streaming ends for a new message
   // Uses a Zustand subscription to detect isStreaming going false, which is
   // immune to React effect timing / dependency issues.
   const processSceneRef = useRef<(() => void) | null>(null);
@@ -5383,7 +5363,7 @@ function GameSurfaceComponent({
     setPendingInventorySegmentUpdates([]);
     appliedSegmentsRef.current = new Set();
     // A new turn's inventory is announced afresh: a segment told last turn would otherwise keep this
-    // turn's buys and refusals at the same segment silent (laptop playtest 2026-10-25).
+    // turn's buys and refusals at the same segment silent.
     appliedInventorySegmentsRef.current = new Set();
     // Cancel any pending segment persist timer to prevent it from overwriting our reset
     if (segmentPersistTimer.current) {
@@ -5441,7 +5421,7 @@ function GameSurfaceComponent({
     // Preserve reading order, including the legacy endpoint fallback. A late
     // fallback from another chat or swipe must never append to the new queue.
     setPendingSkillChecks([]);
-    // ── One-request dice: the sighted pool's client gate (#6215) ──
+    // One-request dice: the sighted pool's client gate (#6215)
     // This fallback rolls a fresh d20 through POST /game/skill-check for every check tag
     // a freshly read turn still owes, with no setting guard at all. That is right for
     // every other mode and wrong for the pool: an overflowed check would be rolled live,
@@ -6359,7 +6339,10 @@ function GameSurfaceComponent({
             setAssetGenerationBlocksScene(false);
             if (blocksScene) markSceneReady();
           })
-          .catch(() => {
+          .catch((error: unknown) => {
+            setAssetGenerationFailure(
+              describeError(error, localizeUi("ui.game.gamesurfacecomponent.imageGenerationFailed")),
+            );
             setAssetGenerationFailed(true);
             setAssetGenerationBlocksScene(false);
             // Keep pendingAssetGeneration so retry UI/button remain visible
@@ -6382,7 +6365,7 @@ function GameSurfaceComponent({
   const retrySceneAnalysis = useCallback(() => {
     const msg = latestAssistantMsgRef.current;
     if (!msg?.content) return;
-    // Allow processScene to run for this message again
+    // Allow processSceneRef.current to run for this message again
     lastProcessedMsgRef.current = null;
     processSceneRef.current?.();
   }, []);
@@ -6432,11 +6415,14 @@ function GameSurfaceComponent({
         }
 
         return res;
-      } catch {
+      } catch (error) {
         // #5094: don't surface a superseded request's failure on the current chat's asset state.
         if (options?.isCurrent && !options.isCurrent()) {
           return null;
         }
+        setAssetGenerationFailure(
+          describeError(error, localizeUi("ui.game.gamesurfacecomponent.imageGenerationFailed")),
+        );
         setAssetGenerationFailed(true);
         setAssetGenerationBlocksScene(false);
         return null;
@@ -6513,10 +6499,10 @@ function GameSurfaceComponent({
       await applyGeneratedAssets(result);
       toast.success(localizeUi("ui.game.gamesurfacecomponent.backgroundGenerated"), { duration: 1800 });
     } catch (error) {
-      setAssetGenerationFailed(true);
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.backgroundGenerationFailed"),
+      setAssetGenerationFailure(
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.backgroundGenerationFailed")),
       );
+      setAssetGenerationFailed(true);
     } finally {
       setManualBackgroundGenerating(false);
       setAssetGenerationBlocksScene(false);
@@ -6609,10 +6595,8 @@ function GameSurfaceComponent({
         toast.error(localizeUi("ui.game.gamesurfacecomponent.illustratorDidNotReturnAnImageForThisScene"));
       }
     } catch (error) {
+      setAssetGenerationFailure(toastError(error, localizeUi("ui.game.gamesurfacecomponent.sceneIllustrationFailed")));
       setAssetGenerationFailed(true);
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.sceneIllustrationFailed"),
-      );
     } finally {
       setAssetGenerationBlocksScene(false);
     }
@@ -6736,11 +6720,7 @@ function GameSurfaceComponent({
         toast.success(localizeUi("ui.game.gamesurfacecomponent.sceneVideoGenerated"), { duration: 1800 });
       } catch (error) {
         setSceneVideoFailed(true);
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.sceneVideoGenerationFailed"),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.sceneVideoGenerationFailed"));
       } finally {
         setImagePromptReviewSubmitting(false);
         setSceneVideoGenerating(false);
@@ -6896,9 +6876,7 @@ function GameSurfaceComponent({
         );
       }
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.storyboardGenerationFailed"),
-      );
+      toastError(error, localizeUi("ui.game.gamesurfacecomponent.storyboardGenerationFailed"));
     } finally {
       setManualStoryboardReviewActive(false);
     }
@@ -7101,8 +7079,7 @@ function GameSurfaceComponent({
     if (introPlayedRef.current || !blueprint?.introSequence?.length) return;
     if (!latestAssistantMsg?.content) return;
     // Skip intro if this is a restored session (user returning to an existing game), or one the player
-    // has already spoken in: the intro belongs to the opening alone (laptop room playtest 2026-10-30:
-    // the host's Game screen, mounted later, played it after a Continue story and stayed black).
+    // has already spoken in: the intro belongs to the opening alone (the host's Game screen, mounted later, played it after a Continue story and stayed black).
     if (isRestoredRef.current || messages.some((message) => message.role === "user")) {
       introPlayedRef.current = true;
       return;
@@ -7440,7 +7417,7 @@ function GameSurfaceComponent({
     localizeUi,
   ]);
 
-  // A shared room this Engine hosts and has not ended (2026-10-27).
+  // A shared room this Engine hosts and has not ended.
   const hostedRoom = (() => {
     const room = chatMeta.multiplayer;
     if (!room || typeof room !== "object") return false;
@@ -7454,7 +7431,7 @@ function GameSurfaceComponent({
       pendingSpatialTransition?: PendingSpatialTransition,
     ) => {
       if ((chatMeta.gameSessionStatus as string) === "concluded") return false;
-      // A room this Engine hosts has its own Game Master (2026-10-27): what a fight played on this screen
+      // A room this Engine hosts has its own Game Master: what a fight played on this screen
       // came to goes to the room as the host's turn, and the round closes on it. Every other turn is
       // written in the room's own action box.
       if (hostedRoom) {
@@ -7671,7 +7648,7 @@ function GameSurfaceComponent({
         toast.info(localizeUi("ui.game.gamesurfacecomponent.chooseAMapTemplateThenReviewItBeforeSaving"));
         return;
       }
-      // The atlas made from the game's world (worldgen W7): reviewed and saved like a drafted map.
+      // The atlas made from the game's world: reviewed and saved like a drafted map.
       if (plan.mode === "world") {
         useGameModeStore.getState().setSetupActive(false);
         useUIStore.getState().openSpatialMapDraftReview({ chatId, result: plan.draft, source: "game_setup" });
@@ -7759,9 +7736,7 @@ function GameSurfaceComponent({
         onError: (err) => {
           startGameGuardRef.current = false;
           setStartGameRequested(false);
-          toast.error(
-            err instanceof Error ? err.message : localizeUi("ui.game.gamesurfacecomponent.failedToStartGame"),
-          );
+          toastError(err, localizeUi("ui.game.gamesurfacecomponent.failedToStartGame"));
           console.error("[GameSurface] startGame failed:", err);
         },
       },
@@ -7803,9 +7778,7 @@ function GameSurfaceComponent({
         api.patch(`/chats/${activeChatId}/game-state`, { time: formattedTime }).catch(() => {});
         toast.success(localizeUi("ui.game.gamesurfacecomponent.setGameDayToValue1", { value1: nextTime.day }));
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.failedToUpdateGameDay"),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToUpdateGameDay"));
       }
     },
     [activeChatId, gameTimeMeta?.hour, gameTimeMeta?.minute, updateChatMetadata, localizeUi],
@@ -7859,9 +7832,7 @@ function GameSurfaceComponent({
           }),
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.failedToUpdateGameTime"),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToUpdateGameTime"));
       }
     },
     [activeChatId, currentGameDay, metaWeather, updateChatMetadata, localizeUi],
@@ -7989,11 +7960,7 @@ function GameSurfaceComponent({
         clearFailedNpcAvatars([targetNpc.name]);
         toast.success(localizeUi("ui.game.gamesurfacecomponent.value1PortraitUpdated", { value1: targetNpc.name }));
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToUpdateValue1Portrait", { value1: npcName }),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToUpdateValue1Portrait", { value1: npcName }));
       }
     },
     [activeChatId, clearFailedNpcAvatars, updateChatMetadata, localizeUi],
@@ -8020,10 +7987,9 @@ function GameSurfaceComponent({
         }
         toast.success(localizeUi("ui.game.gamesurfacecomponent.value1PortraitUpdated", { value1: memberName }));
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToUpdateValue1Portrait", { value1: memberName }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToUpdateValue1Portrait", { value1: memberName }),
         );
       }
     },
@@ -8095,10 +8061,9 @@ function GameSurfaceComponent({
           );
         }
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToGenerateValue1Portrait", { value1: displayName }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToGenerateValue1Portrait", { value1: displayName }),
         );
       } finally {
         setGeneratingNpcPortraitNames((current) => {
@@ -8143,10 +8108,9 @@ function GameSurfaceComponent({
           }),
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToRemoveValue1FromTheNpcJournal", { value1: npcName }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToRemoveValue1FromTheNpcJournal", { value1: npcName }),
         );
         throw error;
       }
@@ -8331,10 +8295,9 @@ function GameSurfaceComponent({
         toast.success(localizeUi("ui.game.gamesurfacecomponent.addedValue1ToInventory", { value1: shownName }));
         return result.id ?? null;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToAddValue1ToInventory", { value1: addedItemName }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToAddValue1ToInventory", { value1: addedItemName }),
         );
         return null;
       }
@@ -8418,11 +8381,7 @@ function GameSurfaceComponent({
         const last = [...results].reverse().find((result) => result?.ok);
         return last?.ok ? (last.id ?? null) : null;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToAddValue1ToInventory", { value1: names }),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToAddValue1ToInventory", { value1: names }));
         return null;
       }
     },
@@ -8453,12 +8412,11 @@ function GameSurfaceComponent({
         }
         return result.id ?? stackId;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
-                value1: gameInventoryStackLabel(stack),
-              }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
+            value1: gameInventoryStackLabel(stack),
+          }),
         );
         return null;
       }
@@ -8489,12 +8447,11 @@ function GameSurfaceComponent({
         }
         return result.id ?? stackId;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
-                value1: gameInventoryStackLabel(stack),
-              }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
+            value1: gameInventoryStackLabel(stack),
+          }),
         );
         return null;
       }
@@ -8525,12 +8482,11 @@ function GameSurfaceComponent({
         }
         return result.id ?? stackId;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
-                value1: gameInventoryStackLabel(stack),
-              }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
+            value1: gameInventoryStackLabel(stack),
+          }),
         );
         return null;
       }
@@ -8591,12 +8547,11 @@ function GameSurfaceComponent({
               }),
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
-                value1: gameInventoryStackLabel(stack),
-              }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToChangeValue1", {
+            value1: gameInventoryStackLabel(stack),
+          }),
         );
       }
     },
@@ -8620,12 +8575,11 @@ function GameSurfaceComponent({
         );
         return result.id ?? null;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToSplitValue1", {
-                value1: gameInventoryStackLabel(stack),
-              }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToSplitValue1", {
+            value1: gameInventoryStackLabel(stack),
+          }),
         );
         return null;
       }
@@ -8653,11 +8607,7 @@ function GameSurfaceComponent({
           );
         }
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToMergeValue1", { value1: into.name }),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToMergeValue1", { value1: into.name }));
       }
     },
     [activeChatId, commitInventory, inventoryRefusal, localizeUi],
@@ -8696,10 +8646,9 @@ function GameSurfaceComponent({
         );
         return result.id ?? null;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToGiveValue1", { value1: gameInventoryStackLabel(stack) }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToGiveValue1", { value1: gameInventoryStackLabel(stack) }),
         );
         return null;
       }
@@ -8745,11 +8694,7 @@ function GameSurfaceComponent({
         );
         toast.success(localizeUi("ui.game.gamesurfacecomponent.usedValue1", { value1: normalizedItemName }));
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToUseValue1", { value1: normalizedItemName }),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToUseValue1", { value1: normalizedItemName }));
       }
     },
     [activeChatId, commitInventory, fightInventoryLines, combatItemEffects, showInventoryNotification, localizeUi],
@@ -8785,13 +8730,12 @@ function GameSurfaceComponent({
         }
         return result.id;
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToRenameValue1ToValue2", {
-                value1: gameInventoryStackLabel(stack),
-                value2: nextName,
-              }),
+        toastError(
+          error,
+          localizeUi("ui.game.gamesurfacecomponent.failedToRenameValue1ToValue2", {
+            value1: gameInventoryStackLabel(stack),
+            value2: nextName,
+          }),
         );
         return null;
       }
@@ -8816,9 +8760,7 @@ function GameSurfaceComponent({
           inventoryItemsRef.current = previousInventory;
           setInventoryItems(previousInventory);
         }
-        toast.error(
-          error instanceof Error ? error.message : localizeUi("ui.game.gamesurfacecomponent.failedToReorderInventory"),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToReorderInventory"));
       }
     },
     [activeChatId, commitInventory, localizeUi],
@@ -9363,7 +9305,7 @@ function GameSurfaceComponent({
     audioManager.setExperienceMusic({ tag: `experience:${mapPackId}:${experienceTrack}`, url: experienceTrackUrl });
   }, [experienceTrack, experienceTrackUrl, mapPackId, replayActive, useMusicDjPlayerMusic]);
   useEffect(() => () => audioManager.setExperienceMusic(null, { resume: false }), []);
-  // The overworld (worldgen W8): a game with a world opens on it, and the player can switch to the scene
+  // The overworld: a game with a world opens on it, and the player can switch to the scene
   // view and back. A fight, a replay and a package that draws the game itself keep their own screens.
   // A dungeon, cave or station map the Game Master opened with [map:] is shown over everything else,
   // until the player switches to the scene or the party leaves by the way out.
@@ -9383,7 +9325,7 @@ function GameSurfaceComponent({
     !experienceOwnsGame &&
     !combatUiActive &&
     !replayActive;
-  // The town the party is in (worldgen W8b) is the overworld's other side: entered from it, left to it.
+  // The town the party is in is the overworld's other side: entered from it, left to it.
   const townShown = overworldShown && chatMeta.gameWorldView === "town";
   const setWorldView = useCallback(
     (view: "overworld" | "scene" | "town") => updateChatMetadata.mutate({ id: activeChatId, gameWorldView: view }),
@@ -9455,7 +9397,7 @@ function GameSurfaceComponent({
     ];
   }, [combatEnemies, combatParty]);
 
-  // ── Battles on a ruleset sheet ──
+  // Battles on a ruleset sheet
   // A ruleset that opted in with a `battle` block lends the fight the sheet's own health, energy
   // and slots, and turns the catalog rows the sheet carries into skills. Health travels as a share
   // of the maximum, because the damage is still Marinara's and the two scales are nothing alike,
@@ -9505,7 +9447,7 @@ function GameSurfaceComponent({
       return build ? [build] : [];
     });
   }, [chatMeta.gameCharacterCards, gameRuleset]);
-  // A game with no ruleset buys and pays in its setting kit's money (worldgen W6b).
+  // A game with no ruleset buys and pays in its setting kit's money.
   // A Classic Marinara game's shops also sell the item tables' wares for the party's tier.
   const inventoryKit = useMemo(
     () =>
@@ -9737,9 +9679,9 @@ function GameSurfaceComponent({
     [chatMeta.gameCharacterCards],
   );
   // A game whose ruleset offers starting gear, with none taken and an empty inventory, says so once,
-  // with the way to it: never taken for the player (laptop pass 5 2026-10-26: a fighter and a cleric
+  // with the way to it: never taken for the player (a fighter and a cleric
   // started at AC 10, the kits never offered). Once someone has taken gear, a party member who can
-  // still take theirs is named once too (playtest 2026-10-26: nothing said a member had gear waiting).
+  // still take theirs is named once too (nothing said a member had gear waiting).
   const startingGearNudged = useRef<string | null>(null);
   const startingGearWaiting = useMemo(
     () =>
@@ -9765,7 +9707,7 @@ function GameSurfaceComponent({
       { action: { label: localizeUi("game.ruleset.startingGear.button"), onClick: () => setInventoryOpen(true) } },
     );
   }, [startingGearOffered, chat.id, startingGearTaken, startingGearWaiting, inventoryItems, localizeUi]);
-  // A Classic game's items show what they do when picked in the inventory (owner 2026-11-06).
+  // A Classic game's items show what they do when picked in the inventory.
   const inventoryMarinaraPlace = useMemo(
     () =>
       (chatMeta.gameSetupConfig as { marinaraClasses?: boolean } | undefined)?.marinaraClasses === true &&
@@ -9968,8 +9910,7 @@ function GameSurfaceComponent({
       const gameCharacterCards = Array.isArray(chatMeta.gameCharacterCards)
         ? (chatMeta.gameCharacterCards as StoredGameCombatCard[])
         : [];
-      // Each member its own id: one matched to a name another already took gets its own (laptop room
-      // playtest 2026-10-30: a rejoined guest's "Guest Hero", not yet on the party list, took the
+      // Each member its own id: one matched to a name another already took gets its own (a rejoined guest's "Guest Hero", not yet on the party list, took the
       // host's "persona:active" and no fight would open). Members named exactly as a unit claim it
       // first, so a name-variant match never takes the unit or its picture from them.
       const party = Array.isArray(combatState.party) ? combatState.party : [];
@@ -10110,7 +10051,7 @@ function GameSurfaceComponent({
         return;
       }
       // A directed fight is kept on the server under the message that started it, and it may already
-      // be over there (laptop playtest 2026-10-26: the party fell, the server restarted before
+      // be over there (the party fell, the server restarted before
       // "Continue story", and the same fight was set up again behind "Combat starting", only to come
       // back to its end). A fight already over goes straight to its end, the fall notice and the
       // recap, and the model is asked for nothing. One this screen already ended is not ended again.
@@ -10390,7 +10331,7 @@ function GameSurfaceComponent({
     if (pendingEncounter || combatUiActive || combatGenerationPending || combatGenerationError) return;
     if (preparedCombatState?.messageId === queuedCombatGeneration.messageId) return;
     // The setup reads the saved reply, not the scene: it starts as soon as the reply is in, while the
-    // scene and its pictures are still being prepared (a 6.5-minute wait in the 2026-10-23 playtest),
+    // scene and its pictures are still being prepared (a 6.5-minute wait in a playtest),
     // and the fight is only shown once they are, below.
     if (isStreaming) return;
     // This turn's setup already failed: it waits for Retry Combat instead of a new model call.
@@ -10597,8 +10538,7 @@ function GameSurfaceComponent({
         if (notify) toast.error(localizeUi("ui.game.gamesurfacecomponent.theGmNeedsToWriteAtLeastOneTurn"));
         return "no-turn";
       }
-      // A fight already made for this turn, waiting to open, is never made twice (laptop room playtest
-      // 2026-10-30: a second Combat press generated a second encounter); asking again opens it now.
+      // A fight already made for this turn, waiting to open, is never made twice (a second Combat press generated a second encounter); asking again opens it now.
       if (preparedCombatStateRef.current && queuedCombatGenerationRef.current?.messageId === messageId) {
         setQueuedCombatGeneration((queued) => (queued ? { ...queued, asked: true } : queued));
         return "pending";
@@ -10946,7 +10886,7 @@ function GameSurfaceComponent({
           side: "player" as const,
           sprite: combatTokenSprite(m),
           skills: combatSkillsFromSheet(gameCard?.abilities),
-          // Their own temperament, the same in every fight (Alyssa 2026-10-31): the card's, or one
+          // Their own temperament, the same in every fight: the card's, or one
           // drawn once for this game until a fight's setup keeps one on the card.
           aiHints: withKeptTemperament(
             undefined,
@@ -11321,18 +11261,14 @@ function GameSurfaceComponent({
         await updateChatMetadata.mutateAsync({ id: activeChatId, gameCharacterCards: updatedCards });
         toast.success(localizeUi("ui.game.gamesurfacecomponent.value1SheetUpdated", { value1: normalizedTitle }));
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : localizeUi("ui.game.gamesurfacecomponent.failedToSaveCharacterSheet"),
-        );
+        toastError(error, localizeUi("ui.game.gamesurfacecomponent.failedToSaveCharacterSheet"));
         throw error;
       }
     },
     [activeChatId, chatMeta.gameCharacterCards, updateChatMetadata, localizeUi],
   );
 
-  // ── Ruleset sheets ──
+  // Ruleset sheets
   // A game that pinned a ruleset carries a per-card BUILD on `gameCharacterCards[].rulesetSheet`
   // and LIVE state in the game-state snapshot, so a swipe rewinds what was spent. The resolution
   // itself (`gameRuleset`) is read further up, where battles start.
@@ -11378,9 +11314,7 @@ function GameSurfaceComponent({
         await updateChatMetadata.mutateAsync({ id: activeChatId, gameCharacterCards: updatedCards });
         toast.success(localizeUi("game.ruleset.sheet.saved", { name: cardTitle }));
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : localizeUi("game.ruleset.sheet.saveFailed", { name: cardTitle }),
-        );
+        toastError(error, localizeUi("game.ruleset.sheet.saveFailed", { name: cardTitle }));
         throw error;
       }
     },
@@ -11723,8 +11657,8 @@ function GameSurfaceComponent({
       if (!activeChatId) return;
 
       const nextActiveMap =
-        nextSecrets.maps.find((map, index) => getGameMapId(map, index) === activeMapId) ?? nextSecrets.maps[0] ?? null;
-      const nextActiveMapId = nextActiveMap ? getGameMapId(nextActiveMap) : null;
+        nextSecrets.maps.find((map, index) => getMapId(map, index) === activeMapId) ?? nextSecrets.maps[0] ?? null;
+      const nextActiveMapId = nextActiveMap ? getMapId(nextActiveMap) : null;
 
       setSavingCurrentSessionSecrets(true);
       try {
@@ -11799,7 +11733,7 @@ function GameSurfaceComponent({
         const response = await rollDice.mutateAsync({ chatId: activeChatId, notation });
         return response.result;
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : localizeUi("ui.game.gamesurfacecomponent.failedToRollDice"));
+        toastError(err, localizeUi("ui.game.gamesurfacecomponent.failedToRollDice"));
         return null;
       }
     },
@@ -12048,7 +11982,7 @@ function GameSurfaceComponent({
 
   useEffect(() => {
     if (!viewedMapId) return;
-    const exists = availableMaps.some((map, index) => getGameMapId(map, index) === viewedMapId);
+    const exists = availableMaps.some((map, index) => getMapId(map, index) === viewedMapId);
     if (!exists) setViewedMapId(null);
   }, [availableMaps, viewedMapId]);
 
@@ -12357,12 +12291,12 @@ function GameSurfaceComponent({
 
         const recapLines: string[] = [];
         recapLines.push(`OUTCOME: ${outcome.toUpperCase()} (${roundsPhrase})`);
-        // Given up to honourable opponents (combat AI T6): beaten, but taken alive.
+        // Given up to honourable opponents: beaten, but taken alive.
         if (summary.yielded)
           recapLines.push(
             "The party surrendered to its honourable opponents, who accepted and take them alive as prisoners.",
           );
-        // Called off after rounds in which nothing changed (K8): nobody got away, nobody won.
+        // Called off after rounds in which nothing changed: nobody got away, nobody won.
         if (summary.stalled)
           recapLines.push(
             "Neither side could hurt or reach the other any more, and the fight broke off with both still standing.",
@@ -12406,8 +12340,8 @@ function GameSurfaceComponent({
         // cosmetic italic prefix. State is flipped above via transitionGameState so no
         // [state:] tag is needed here.
         const result = `${prefix}\n\n[combat_result]\n${recap}\n[/combat_result]`;
-        // The whole party fallen (Alyssa 2026-10-26): both ways on offer, a checkpoint or the story, and
-        // the story told only once the player has picked it (laptop pass 8 2026-10-26: the Game Master
+        // The whole party fallen: both ways on offer, a checkpoint or the story, and
+        // the story told only once the player has picked it (the Game Master
         // was already writing on while the checkpoints were open). Closing the notice is playing on; a
         // checkpoint loaded puts it away with nothing sent.
         if (outcome === "defeat" && !summary.yielded) {
@@ -12926,7 +12860,7 @@ function GameSurfaceComponent({
     running?: boolean;
   } | null>(null);
   // Refused because another tab is creating this game's world: this tab reads the game again until
-  // that setup is done, then leaves the wizard for the game it made (laptop playtest 2026-10-24: the
+  // that setup is done, then leaves the wizard for the game it made (the
   // second tab stayed on the GM step).
   const waitingOnOtherSetup = setupFailure?.running === true && setupFailure.chatId === activeChatId;
   useEffect(() => {
@@ -12942,8 +12876,7 @@ function GameSurfaceComponent({
     return () => window.clearInterval(timer);
   }, [activeChatId, queryClient, sessionStatus, waitingOnOtherSetup]);
   // A tab that only sits on the wizard reads the game again now and then, and whenever it is looked
-  // at again, so a setup another tab finished takes it to that game too (laptop re-test 2026-10-24:
-  // a second tab left on the wizard never noticed).
+  // at again, so a setup another tab finished takes it to that game too (a second tab left on the wizard never noticed).
   const unmade = needsCreation || sessionStatus === "setup";
   const onSetupWizard = isSetupActive || (!setupWizardDismissed && unmade);
   const setupBusy = createGame.isPending || gameSetup.isPending;
@@ -14239,18 +14172,28 @@ function GameSurfaceComponent({
 
                   {/* Image generation failed — retry banner */}
                   {!replayActive && assetGenerationFailed && pendingAssetGeneration && (
-                    <div className="pointer-events-auto absolute bottom-32 left-1/2 z-30 -translate-x-1/2">
+                    <div className="pointer-events-auto absolute bottom-32 left-1/2 z-30 w-max max-w-[calc(100%-2rem)] -translate-x-1/2">
                       <div
                         data-game-section="scene-retry"
                         className={cn(
                           GAME_SECTION_CLASS,
-                          "flex items-center gap-3 rounded-xl bg-black/80 px-4 py-2.5 shadow-lg backdrop-blur-sm",
+                          "flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl bg-black/80 px-4 py-2.5 shadow-lg backdrop-blur-sm",
                         )}
                       >
                         <AlertTriangle size={14} className="shrink-0 text-amber-400" />
-                        <span className="text-xs text-white/70">
-                          {localizeUi("ui.game.gamesurfacecomponent.imageGenerationFailed")}
+                        <span className="min-w-[12rem] max-w-xs flex-1 text-xs text-white/70">
+                          {assetGenerationFailure?.message ??
+                            localizeUi("ui.game.gamesurfacecomponent.imageGenerationFailed")}
                         </span>
+                        {assetGenerationFailure?.openSetting && (
+                          <button
+                            onClick={assetGenerationFailure.openSetting}
+                            className="flex shrink-0 items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 text-xs text-white/80 transition-colors hover:bg-white/20 hover:text-white"
+                          >
+                            <Settings2 size={12} />
+                            {localizeUi("errors.openSetting")}
+                          </button>
+                        )}
                         <button
                           onClick={() => retryAssetGeneration()}
                           className="flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 text-xs text-white/80 transition-colors hover:bg-white/20 hover:text-white"
@@ -14303,7 +14246,7 @@ function GameSurfaceComponent({
                     </div>
                   )}
 
-                  {/* Game content — Combat UI / TravelView / Narration */}
+                  {/* Game content — Combat UI / GameTravelView / Narration */}
                   {(() => {
                     const choicesVisible = Boolean(activeChoices && narrationDone);
 
@@ -15297,7 +15240,7 @@ function GameSurfaceComponent({
               helpTarget="game-controls"
             >
               <div className="flex flex-col gap-1 p-1.5">
-                {/* The overworld and the scene (worldgen W8): a game with a world switches between them. */}
+                {/* The overworld and the scene: a game with a world switches between them. */}
                 {/* A dungeon, cave or station map the Game Master opened, and the scene. */}
                 {dungeonMapOpen && (
                   <button onClick={handleToggleDungeonView} className={GAME_ACTION_MENU_ITEM}>

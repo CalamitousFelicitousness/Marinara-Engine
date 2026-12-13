@@ -10,6 +10,8 @@
 // These helpers treat every unrecognized key on a character as an "extra", a
 // JSON tree that is rendered, edited, locked, and preserved on omission using
 // the same dotted lock-key scheme the flat fields already use.
+import { isJsonRecord } from "./json-record.js";
+
 /**
  * Lock-key segment encoding. Deliberately a copy of the private `encodeSegment`
  * in `tracker-field-locks.ts` rather than an import: that module imports this
@@ -53,13 +55,9 @@ export const TRACKER_EXTRA_MAX_DEPTH = 8;
 
 export type TrackerExtraPath = ReadonlyArray<string | number>;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 /** Extras carried by one character, in the order the agent emitted them. */
 export function readCharacterExtras(character: unknown): Record<string, unknown> {
-  if (!isRecord(character)) return {};
+  if (!isJsonRecord(character)) return {};
   const extras: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(character)) {
     if (KNOWN_PRESENT_CHARACTER_KEYS.has(key)) continue;
@@ -107,8 +105,8 @@ export function mergeTrackerExtras(previous: unknown, next: unknown, depth = 0):
     return next.map((item, index) => mergeTrackerExtras(previous[index], item, depth + 1));
   }
 
-  if (isRecord(next)) {
-    if (!isRecord(previous)) return next;
+  if (isJsonRecord(next)) {
+    if (!isJsonRecord(previous)) return next;
     const merged: Record<string, unknown> = { ...previous };
     for (const [key, value] of Object.entries(next)) {
       merged[key] = mergeTrackerExtras(previous[key], value, depth + 1);
@@ -143,8 +141,8 @@ export function applyTrackerExtraLocks(
     );
   }
 
-  if (isRecord(next)) {
-    const previousRecord = isRecord(previous) ? previous : {};
+  if (isJsonRecord(next)) {
+    const previousRecord = isJsonRecord(previous) ? previous : {};
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(next)) {
       result[key] = applyTrackerExtraLocks(previousRecord[key], value, isLocked, [...path, key], depth + 1);
@@ -160,7 +158,7 @@ export function readTrackerExtraAt(extras: unknown, path: TrackerExtraPath): unk
   let node: unknown = extras;
   for (const segment of path) {
     if (Array.isArray(node) && typeof segment === "number") node = node[segment];
-    else if (isRecord(node) && typeof segment === "string") node = node[segment];
+    else if (isJsonRecord(node) && typeof segment === "string") node = node[segment];
     else return undefined;
   }
   return node;
@@ -181,7 +179,7 @@ export function writeTrackerExtraAt(extras: unknown, path: TrackerExtraPath, val
     return copy;
   }
 
-  const record = isRecord(extras) ? extras : {};
+  const record = isJsonRecord(extras) ? extras : {};
   return {
     ...record,
     [segment as string]: rest.length === 0 ? value : writeTrackerExtraAt(record[segment as string], rest, value),
@@ -204,7 +202,7 @@ export function removeTrackerExtraAt(extras: unknown, path: TrackerExtraPath): u
     );
   }
 
-  if (!isRecord(parent)) return extras;
+  if (!isJsonRecord(parent)) return extras;
   const next = { ...parent };
   delete next[last];
   return writeTrackerExtraAt(extras, parentPath, next);
@@ -218,7 +216,7 @@ export function removeTrackerExtraAt(extras: unknown, path: TrackerExtraPath): u
 export function blankTrackerExtraTemplate(sample: unknown, depth = 0): unknown {
   if (depth >= TRACKER_EXTRA_MAX_DEPTH) return "";
   if (Array.isArray(sample)) return [];
-  if (isRecord(sample)) {
+  if (isJsonRecord(sample)) {
     const template: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(sample)) template[key] = blankTrackerExtraTemplate(value, depth + 1);
     return template;
@@ -231,7 +229,7 @@ export function blankTrackerExtraTemplate(sample: unknown, depth = 0): unknown {
 /** True when a container carries nothing to show. Leaves are never empty. */
 export function isEmptyTrackerExtraContainer(value: unknown): boolean {
   if (Array.isArray(value)) return value.length === 0;
-  if (isRecord(value)) return Object.keys(value).length === 0;
+  if (isJsonRecord(value)) return Object.keys(value).length === 0;
   return false;
 }
 
@@ -243,7 +241,7 @@ export function isEmptyTrackerExtraContainer(value: unknown): boolean {
  */
 export function countTrackerExtraLeaves(value: unknown, limit = 64, depth = 0): number {
   if (depth >= TRACKER_EXTRA_MAX_DEPTH || isTrackerExtraLeaf(value)) return 1;
-  const entries = Array.isArray(value) ? value : isRecord(value) ? Object.values(value) : [];
+  const entries = Array.isArray(value) ? value : isJsonRecord(value) ? Object.values(value) : [];
   let total = 0;
   for (const entry of entries) {
     total += countTrackerExtraLeaves(entry, limit, depth + 1);
@@ -309,7 +307,7 @@ export function isBlankTrackerValue(value: unknown, blanks: ReadonlySet<string>)
 export function isBlankTrackerNode(value: unknown, blanks: ReadonlySet<string>, depth = 0): boolean {
   if (depth >= TRACKER_EXTRA_MAX_DEPTH) return false;
   if (isTrackerExtraLeaf(value)) return isBlankTrackerValue(value, blanks);
-  const entries = Array.isArray(value) ? value : isRecord(value) ? Object.values(value) : [];
+  const entries = Array.isArray(value) ? value : isJsonRecord(value) ? Object.values(value) : [];
   // An empty container has nothing to show, matching isEmptyTrackerExtraContainer.
   return entries.every((entry) => isBlankTrackerNode(entry, blanks, depth + 1));
 }

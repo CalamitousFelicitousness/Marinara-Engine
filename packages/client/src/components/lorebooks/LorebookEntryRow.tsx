@@ -1,12 +1,10 @@
 import { LorebookEntryImages } from "./LorebookEntryImages";
-import { estimateTextTokens } from "@marinara-engine/shared";
+import { estimateTextTokens, type AvatarCrop } from "@marinara-engine/shared";
 import { appendLorebookActivationKeys } from "../../lib/lorebook-keys";
-// ──────────────────────────────────────────────
 // Lorebook Entry Row
 // Compact one-line row with inline controls + expandable drawer.
 // Replaces the previous "click to navigate to entry sub-view" pattern.
 // Inspired by SillyTavern's World Info card layout.
-// ──────────────────────────────────────────────
 import {
   createContext,
   useCallback,
@@ -43,13 +41,15 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import { cn, copyToClipboard, getAvatarCropStyle } from "../../lib/utils";
+import { cn, copyToClipboard } from "../../lib/utils";
 import { formatCharacterNameWithTitle, parseCharacterDisplayData } from "../../lib/character-display";
 import type { CharacterIdentityChoice } from "../../lib/character-identity-groups";
 import { useCharacterListRows } from "../../hooks/use-characters";
 import { showConfirmDialog } from "../../lib/app-dialogs";
 import { CharacterSelect } from "../characters/CharacterSelect";
+import { DraftNumberInput } from "../ui/DraftNumberInput";
 import { HelpTooltip } from "../ui/HelpTooltip";
+import { Avatar } from "../ui/Avatar";
 import { PickerListField } from "../ui/PickerField";
 import {
   lorebookKeys,
@@ -285,7 +285,7 @@ export function LorebookEntryRow({
   const deleteEntry = useDeleteLorebookEntry();
   const duplicateEntry = useDuplicateLorebookEntry();
 
-  // ── Inline-control optimistic state ──
+  // Inline-control optimistic state
   // We keep a local mirror of the entry's fields so the inputs feel snappy
   // while the mutation flushes. React Query invalidation will reconcile.
   const [localEnabled, setLocalEnabled] = useState(entry.enabled && (chatEnabled?.enabled ?? true));
@@ -599,7 +599,7 @@ export function LorebookEntryRow({
         />
       )}
 
-      {/* ── Compact row ── */}
+      {/* Compact row */}
       <div
         className="group flex min-w-0 cursor-pointer items-center gap-0.5 px-1.5 py-1.5 sm:gap-2 sm:px-2"
         onClick={handleHeaderClick}
@@ -1023,7 +1023,7 @@ export function LorebookEntryRow({
           </span>
         )}
 
-        {/* ── Inline editable controls cluster ── */}
+        {/* Inline editable controls cluster */}
         {/* Hidden on very narrow viewports to keep the row from overflowing.
             Users on mobile can expand the drawer to access them. */}
         <div
@@ -1138,7 +1138,7 @@ export function LorebookEntryRow({
         </button>
       </div>
 
-      {/* ── Expanded drawer ── */}
+      {/* Expanded drawer */}
       {isExpanded && (
         <ExpandedDrawer
           entry={entry}
@@ -1155,9 +1155,7 @@ export function LorebookEntryRow({
   );
 }
 
-// ─────────────────────────────────────────────────────
 // Sub-components
-// ─────────────────────────────────────────────────────
 
 function CompactSelect({
   value,
@@ -1205,47 +1203,18 @@ function CompactNumber({
   min?: number;
   max?: number;
 }) {
-  const [draft, setDraft] = useState(String(value));
-  // Keep draft synced when external value changes
-  useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
-
-  const commit = () => {
-    const parsed = parseInt(draft, 10);
-    if (Number.isNaN(parsed)) {
-      setDraft(String(value));
-      return;
-    }
-    let clamped = parsed;
-    if (min !== undefined && clamped < min) clamped = min;
-    if (max !== undefined && clamped > max) clamped = max;
-    if (clamped !== value) {
-      setDraft(String(clamped));
-      onCommit(clamped);
-    } else if (clamped !== parsed) {
-      setDraft(String(clamped));
-    }
-  };
-
   return (
     <label className="mari-editor-field flex h-6 items-center gap-px px-1 text-[0.625rem]" title={title}>
       {prefix && <span className="text-[var(--muted-foreground)]">{prefix}:</span>}
-      <input
-        type="number"
-        aria-label={ariaLabel}
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            (e.currentTarget as HTMLInputElement).blur();
-          }
-        }}
+      <DraftNumberInput
+        ariaLabel={ariaLabel}
+        value={value}
         min={min}
         max={max}
-        className="w-8 bg-transparent text-right tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+        onCommit={(next) => {
+          if (next !== value) onCommit(next);
+        }}
+        className="w-8 bg-transparent text-right tabular-nums outline-none"
       />
       {suffix && <span className="text-[var(--muted-foreground)]">{suffix}</span>}
     </label>
@@ -1292,46 +1261,18 @@ function MobileNumber({
   max?: number;
   suffix?: string;
 }) {
-  const [draft, setDraft] = useState(String(value));
-
-  useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
-
-  const commit = () => {
-    const parsed = parseInt(draft, 10);
-    if (Number.isNaN(parsed)) {
-      setDraft(String(value));
-      return;
-    }
-
-    let clamped = parsed;
-    if (min !== undefined && clamped < min) clamped = min;
-    if (max !== undefined && clamped > max) clamped = max;
-    setDraft(String(clamped));
-    if (clamped !== value) {
-      onCommit(clamped);
-    }
-  };
-
   return (
     <label className="grid grid-cols-[5.75rem_minmax(0,1fr)] items-center gap-2 text-[0.6875rem]">
       <span className="text-[var(--muted-foreground)]">{label}</span>
       <span className="mari-editor-field flex h-9 min-w-0 items-center px-2">
-        <input
-          type="number"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              (e.currentTarget as HTMLInputElement).blur();
-            }
-          }}
+        <DraftNumberInput
+          value={value}
           min={min}
           max={max}
-          className="w-full min-w-0 bg-transparent text-right text-xs tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+          onCommit={(next) => {
+            if (next !== value) onCommit(next);
+          }}
+          className="w-full min-w-0 bg-transparent text-right text-xs tabular-nums outline-none"
         />
         {suffix && <span className="pl-1 text-xs text-[var(--muted-foreground)]">{suffix}</span>}
       </span>
@@ -1408,23 +1349,8 @@ function FilterModeSelect({
 }
 
 /** A picked character's picture in the filter's rows, like the character picker's trigger avatars. */
-function FilterCharacterAvatar({ src, crop }: { src?: string | null; crop?: unknown }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="relative flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-full bg-foreground/15"
-    >
-      {src && (
-        <img
-          src={src}
-          alt=""
-          loading="lazy"
-          className="h-full w-full object-cover"
-          style={getAvatarCropStyle(crop as Parameters<typeof getAvatarCropStyle>[0])}
-        />
-      )}
-    </span>
-  );
+function FilterCharacterAvatar({ src, crop }: { src?: string | null; crop?: AvatarCrop | null }) {
+  return <Avatar src={src} crop={crop} size="xs" loading="lazy" className="bg-foreground/15" />;
 }
 
 /** One context filter: its name, the Off / Only / Except select, a line saying what the mode does, and
@@ -1499,11 +1425,9 @@ function FilterPills({
   );
 }
 
-// ─────────────────────────────────────────────────────
 // Expanded drawer — keys, content, advanced toggles, timing, group/tag.
 // Autosaves heavier fields after edits, with immediate flushes when focus
 // leaves the drawer or fullscreen editor closes.
-// ─────────────────────────────────────────────────────
 
 function ExpandedDrawer({
   entry,

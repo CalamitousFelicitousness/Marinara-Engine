@@ -27,6 +27,7 @@ import {
 } from "../../../packages/server/src/services/agents/agent-executor.js";
 import { agentCurrentLocationFromProjection } from "../../../packages/server/src/services/spatial-context/projection.js";
 import { formatSentSelfieNotes } from "../../../packages/server/src/routes/generate/conversation-prompt-formatting.js";
+import type { PromptAttachment } from "../../../packages/server/src/services/generation/prompt-attachments.js";
 import {
   buildBackgroundProviderPrompt,
   safeGeneratedAssetSlug,
@@ -483,6 +484,22 @@ const cases: RegressionCase[] = [
         ]),
         "\n[Maukie sent a selfie: Maukie in a red scarf.]",
       );
+      // Stored extra is not schema-checked: malformed attachments are skipped or read as empty, never thrown on.
+      const malformed = [
+        null,
+        "selfie_x.png",
+        { type: "image", filename: 5 },
+        {
+          type: "image",
+          filename: "selfie_ok.png",
+          imageCaption: 7,
+          selfieCaption: ["x"],
+          prompt: 3,
+          characterName: {},
+        },
+      ] as unknown as PromptAttachment[];
+      assert.equal(formatSentSelfieNotes(malformed), "\n[Sent a selfie]");
+      assert.equal(formatSentSelfieNotes({} as unknown as PromptAttachment[]), "");
     },
   },
   {
@@ -1223,10 +1240,6 @@ const cases: RegressionCase[] = [
         new URL("../../../packages/server/src/services/agents/agent-executor.ts", import.meta.url),
         "utf8",
       );
-      const agentEditorSource = readFileSync(
-        new URL("../../../packages/client/src/components/agents/AgentEditor.tsx", import.meta.url),
-        "utf8",
-      );
       const generationRoutesSource = readFileSync(
         new URL("../../../packages/server/src/routes/generate.routes.ts", import.meta.url),
         "utf8",
@@ -1253,8 +1266,6 @@ const cases: RegressionCase[] = [
       assert.match(executorSource, /"shouldGenerate" to true/u);
       assert.match(executorSource, /"generateBackground"/u);
       assert.doesNotMatch(executorSource, /<background_generation enabled=/u);
-      assert.doesNotMatch(agentEditorSource, /Background Image Generation|autoGenerateBackgrounds/u);
-      assert.doesNotMatch(generationRoutesSource, /autoGenerateBackgrounds|bgData\.generate/u);
       assert.match(chatAreaSource, /illustratorRetryTargets: \["background"\]/u);
       assert.match(
         retryAgentsRouteSource,

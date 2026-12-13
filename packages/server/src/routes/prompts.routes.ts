@@ -1,10 +1,7 @@
-// ──────────────────────────────────────────────
-// Routes: Prompts (Presets, Groups, Sections, Choices)
-// ──────────────────────────────────────────────
 import { applyChatModelOverride, readChatModelOverride } from "../services/generation/connection-resolution.js";
 import type { FastifyInstance } from "fastify";
-import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { extname, join } from "path";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { extname } from "node:path";
 import {
   createPromptPresetSchema,
   DEFAULT_GENERATION_PARAMS,
@@ -18,6 +15,7 @@ import {
   createFolderEntry,
   isStockMarinaraUniversalPreset,
   normalizeAdvancedMemorySettings,
+  withoutPresetTokenLimits,
   type LorebookEntryTimingState,
 } from "@marinara-engine/shared";
 import type { ExportEnvelope } from "@marinara-engine/shared";
@@ -25,6 +23,7 @@ import { createPromptsStorage } from "../services/storage/prompts.storage.js";
 import type { DB } from "../db/connection.js";
 import { assemblePrompt, normalizeChatMacroVariables, type AssemblerInput } from "../services/prompt/index.js";
 import { parsePresetParameters } from "../services/prompt/assembler.js";
+import { parseStoredGenerationParameters } from "./generate/generate-route-utils.js";
 import { resolveReasoningMacroValue, usesPresetAssembly } from "../services/generation/provider-generation-runtime.js";
 import { cardPromptText, sendsPersonaPublicFace } from "../services/prompt/card-text.js";
 import { resolveLorebookScopeExclusions } from "../services/lorebook/game-lorebook-scope.js";
@@ -38,27 +37,16 @@ import { personaPromptFields, resolveChatUserIdentity } from "../services/chat-u
 import { normalizeTimestampOverrides } from "../services/import/import-timestamps.js";
 import AdmZip from "adm-zip";
 import { DATA_DIR } from "../utils/data-dir.js";
+import { dataPath } from "../platform/data-layout.js";
 import { extensionFromImageMime, isAllowedImageBuffer, resolveInside } from "../utils/security.js";
+import { parseImageUpload } from "../utils/image-sniffing.js";
 import { logger } from "../lib/logger.js";
 import { forwardPromptPreview } from "./generate/prompt-preview.js";
 import { notFound } from "../utils/not-found.js";
 import { isStockPresetCustomized, restoreStockPresetDefaults } from "../db/seed.js";
 
-const PROMPT_IMAGES_DIR = join(DATA_DIR, "prompts", "images");
+const PROMPT_IMAGES_DIR = dataPath(DATA_DIR, "promptImages");
 const PROMPT_IMAGE_URL_PREFIX = "/api/prompts/images/file/";
-function parseImageUpload(image: string): { buffer: Buffer; hintedExt: string } {
-  let base64 = image;
-  let hintedExt = "png";
-  if (base64.startsWith("data:")) {
-    const match = base64.match(/^data:image\/([\w.+-]+);base64,/i);
-    if (match?.[1]) {
-      hintedExt = match[1].replace("+xml", "");
-      base64 = base64.slice(base64.indexOf(",") + 1);
-    }
-  }
-  return { buffer: Buffer.from(base64, "base64"), hintedExt };
-}
-
 function getSafePromptImagePath(filename: string): string | null {
   if (!filename || filename.includes("..") || filename.includes("/") || filename.includes("\\")) return null;
   try {
@@ -117,8 +105,10 @@ async function buildPresetExportEnvelope(storage: ReturnType<typeof createPrompt
   const preset = await storage.getById(id);
   if (!preset) return null;
   const exportedPreset = { ...preset } as Record<string, unknown>;
-  delete exportedPreset.parameters;
   delete exportedPreset.systemKey;
+  // The built-in preset has no generation parameters; other presets carry theirs without token limits.
+  if (isStockMarinaraUniversalPreset(preset)) delete exportedPreset.parameters;
+  else exportedPreset.parameters = withoutPresetTokenLimits(parseStoredGenerationParameters(preset.parameters) ?? {});
   const [sections, groups, choiceBlocks] = await Promise.all([
     storage.listSections(id),
     storage.listGroups(id),
@@ -136,9 +126,7 @@ async function buildPresetExportEnvelope(storage: ReturnType<typeof createPrompt
 export async function promptsRoutes(app: FastifyInstance) {
   const storage = createPromptsStorage(app.db);
 
-  // ═══════════════════════════════════════════
-  //  Presets
-  // ═══════════════════════════════════════════
+  // Presets
 
   app.get("/", async () => {
     return storage.listWithTokenEstimates();
@@ -267,7 +255,7 @@ export async function promptsRoutes(app: FastifyInstance) {
     return updated;
   });
 
-  // ── Export ──
+  // Export
 
   app.get<{ Params: { id: string } }>("/:id/export", async (req, reply) => {
     const result = await buildPresetExportEnvelope(storage, req.params.id);
@@ -316,9 +304,7 @@ export async function promptsRoutes(app: FastifyInstance) {
       .send(zip.toBuffer());
   });
 
-  // ═══════════════════════════════════════════
-  //  Groups
-  // ═══════════════════════════════════════════
+  // Groups
 
   app.get<{ Params: { id: string } }>("/:id/groups", async (req) => {
     return storage.listGroups(req.params.id);
@@ -360,9 +346,7 @@ export async function promptsRoutes(app: FastifyInstance) {
     return { success: true };
   });
 
-  // ═══════════════════════════════════════════
-  //  Sections
-  // ═══════════════════════════════════════════
+  // Sections
 
   app.get<{ Params: { id: string } }>("/:id/sections", async (req) => {
     return storage.listSections(req.params.id);
@@ -410,9 +394,7 @@ export async function promptsRoutes(app: FastifyInstance) {
     return { success: true };
   });
 
-  // ═══════════════════════════════════════════
-  //  Preset Variables (Choice Blocks)
-  // ═══════════════════════════════════════════
+  // Preset Variables (Choice Blocks)
 
   app.get<{ Params: { presetId: string } }>("/:presetId/variables", async (req) => {
     return storage.listChoiceBlocksForPreset(req.params.presetId);
@@ -456,9 +438,7 @@ export async function promptsRoutes(app: FastifyInstance) {
     return { success: true };
   });
 
-  // ═══════════════════════════════════════════
-  //  Prompt Preview (Assembled)
-  // ═══════════════════════════════════════════
+  // Prompt Preview (Assembled)
 
   /**
    * POST /:id/preview — Preview the assembled prompt for a given chat.

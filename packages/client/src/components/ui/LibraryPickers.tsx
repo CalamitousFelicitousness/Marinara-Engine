@@ -1,16 +1,15 @@
-// ──────────────────────────────────────────────
 // Library pickers: the preset field and the lorebook window, shared by the New Chat wizards,
 // the Chat Settings drawer and the profile builder. They are the generic picker fields
 // (PickerField.tsx) over the Presets / Lorebooks panels' folders, with each item's picture
 // like character rows show avatars.
-// ──────────────────────────────────────────────
 import { useMemo, type RefObject } from "react";
 import { BookOpen, FileText, Layers } from "lucide-react";
 import { useEngineTranslation } from "../../localization/use-engine-translation";
 import { useLibraryFolders } from "../../hooks/use-library-folders";
 import { resolvePresetArtwork } from "../../lib/preset-artwork";
 import type { AvatarCrop } from "@marinara-engine/shared";
-import { cn, getAvatarCropStyle } from "../../lib/utils";
+import { Avatar } from "./Avatar";
+import { cn } from "../../lib/utils";
 import {
   PICKER_ROW_ART,
   PickerField,
@@ -47,10 +46,13 @@ export function LibraryArt({
   className?: string;
 }) {
   return (
-    <span
-      aria-hidden="true"
+    <Avatar
+      src={src}
+      crop={crop}
+      size="lg"
+      shape="rounded"
+      loading="lazy"
       className={cn(
-        "relative flex shrink-0 items-center justify-center overflow-hidden",
         src
           ? "bg-[var(--muted)]"
           : kind === "preset"
@@ -58,22 +60,8 @@ export function LibraryArt({
             : "bg-gradient-to-br from-amber-400 to-orange-500 text-white",
         className,
       )}
-    >
-      {src ? (
-        <img
-          src={src}
-          alt=""
-          loading="lazy"
-          className="h-full w-full object-cover"
-          style={getAvatarCropStyle(crop)}
-          draggable={false}
-        />
-      ) : kind === "preset" ? (
-        <FileText size="0.875rem" />
-      ) : (
-        <BookOpen size="0.875rem" />
-      )}
-    </span>
+      fallback={kind === "preset" ? <FileText size="0.875rem" /> : <BookOpen size="0.875rem" />}
+    />
   );
 }
 
@@ -209,6 +197,7 @@ export function LorebookPickerWindow({
       items={items}
       folders={folders}
       selectedIds={selectedIds}
+      showSelectedPills
       onToggle={onToggle}
       onAdd={onAdd}
       onClose={onClose}

@@ -52,7 +52,7 @@ test("the Halloween preview greets, keeps or turns off the theme, and saves noth
   expect(await seasonalRecords(page)).toMatchObject({ greeted: {}, off: {} });
 });
 
-test("on October 31 Halloween greets once and the Settings toggle takes it off", async ({ page }) => {
+test("on October 31 Halloween greets once and the Settings toggle takes it off @desktop-only", async ({ page }) => {
   // Noon keeps the browser on October 31 in any CI time zone up to ±11 hours.
   await page.clock.setFixedTime(new Date(2026, 9, 31, 12, 0));
   await prepare(page, { seasonalThemesDisabled: false });
@@ -84,9 +84,10 @@ test("on October 31 Halloween greets once and the Settings toggle takes it off",
 
   await page.evaluate(async () => {
     const { useUIStore } = await import("/src/stores/ui.store.ts" as string);
-    useUIStore.getState().setSettingsTab("general");
+    useUIStore.getState().setSettingsTab("appearance");
     useUIStore.getState().openRightPanel("settings");
   });
-  await page.getByText("Disable seasonal ME themes", { exact: true }).click();
+  await page.locator("#settings-topic-app-style").click();
+  await page.locator("#settings-control-disable-seasonal-themes").getByRole("switch").click();
   await expect(root).not.toHaveAttribute("data-seasonal-theme");
 });

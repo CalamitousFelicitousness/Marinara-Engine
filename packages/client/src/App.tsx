@@ -1,8 +1,5 @@
 import { useRefreshLocalContext } from "./hooks/use-connections";
 import { useMigrateFeatureModels } from "./hooks/use-connection-accounts";
-// ──────────────────────────────────────────────
-// App: Root component with layout
-// ──────────────────────────────────────────────
 import {
   Component,
   lazy,
@@ -67,7 +64,7 @@ import {
   READABLE_TEXT_CONTRAST,
 } from "./lib/css-colors";
 import { normalizeThemeCss } from "./lib/theme-css";
-import { consumeChatLaunchParam, openLaunchedChat } from "./lib/chat-insights";
+import { syncChatAddress } from "./lib/chat-insights";
 import {
   CHAT_WIDGET_COLOR_PROPERTIES,
   getChatWidgetColorRoles,
@@ -86,6 +83,7 @@ import { initBackNavigation, syncBackNavigation } from "./lib/back-navigation";
 import { setCustomNotificationSoundUrl } from "./lib/notification-sound";
 import { PHONE_TOAST_TOP_VARIABLE, watchPhoneToastTop } from "./lib/phone-toast-top";
 import { useCombatScreenStore } from "./stores/combat-screen.store";
+import { REDUCED_MOTION_QUERY } from "./hooks/use-match-media";
 
 const VERSION_CHECK_INTERVAL_MS = 5 * 60_000;
 // Against a frozen host the connection opens but is never answered; without a
@@ -607,7 +605,7 @@ export function App() {
   }, []);
 
   // While the omnibar is open the toast moves to bottom-right on desktop and to the top, under the
-  // omnibar header, on the mobile shell (N3, slice 46), so it covers neither the search field nor Mari's
+  // omnibar header, on the mobile shell, so it covers neither the search field nor Mari's
   // composer; same viewport check AppShell uses for layout decisions.
   useEffect(() => {
     const mq = window.matchMedia(MOBILE_SHELL_MEDIA_QUERY);
@@ -695,12 +693,8 @@ export function App() {
     if (!isLite) void fetchSidecarStatus();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // A tapped push notification opens Marinara at `/?chat=<id>`: open that chat once (#9752). The parameter
-  // is taken during the first render, before any child effect can push a history entry that copies it.
-  const [launchChatId] = useState(consumeChatLaunchParam);
-  useEffect(() => {
-    if (launchChatId) void openLaunchedChat(launchChatId);
-  }, [launchChatId]);
+  // The address names the open chat as `/?chat=<id>` (#10436), the link a tapped push notification opens (#9752).
+  useEffect(() => syncChatAddress(), []);
 
   // Apply theme + font size to the document root whenever they change
   useEffect(() => {
@@ -844,7 +838,7 @@ export function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const reducedMotionQuery = window.matchMedia(REDUCED_MOTION_QUERY);
     const accent = appAccentColor.trim();
     const defaultAccent = getDefaultAppAccentColor();
     const defaultSolidAccent = getCssColorFallback(defaultAccent, "currentColor");

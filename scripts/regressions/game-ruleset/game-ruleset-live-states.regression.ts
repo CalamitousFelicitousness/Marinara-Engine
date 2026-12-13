@@ -1,5 +1,5 @@
 /**
- * Game Mode rulesets, slice 6 (#6656): live states, the numbers that follow them, and rests that put
+ * Game Mode rulesets (#6656): live states, the numbers that follow them, and rests that put
  * them back.
  *
  * What is pinned here:
@@ -39,12 +39,12 @@ import {
   rulesetCheckAdjust,
   rulesetLiveStatesSchema,
   serializeSheetCommandTag,
-  supportedCapabilityApi,
   type RulesetDefinition,
   type RulesetLiveState,
   type RulesetSheetBuild,
 } from "../../../packages/shared/src/index.js";
 import type { SkillCheckModifierContext } from "../../../packages/server/src/services/game/skill-check-resolution.service.js";
+import { fiveEText } from "../fixtures/ruleset-harness.js";
 
 const dataDir = mkdtempSync(join(tmpdir(), "marinara-ruleset-live-states-"));
 const previousDataDir = process.env.DATA_DIR;
@@ -68,7 +68,6 @@ try {
   const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
   const gravewatchText = read("../../../docs/examples/rulesets/gravewatch.json");
   const emberText = read("../../../docs/examples/rulesets/ember-roads.json");
-  const fiveEText = read("../../../docs/development/ruleset-5e-2014.example.json");
 
   const parsedOrThrow = (document: unknown, what: string): RulesetDefinition => {
     const parsed = parseRulesetDefinition(document);
@@ -498,8 +497,6 @@ try {
 
   // ── Every new key needs 1.42 to install ──
   {
-    // At least the version these keys arrived in; the lifecycle lane pins the exact one.
-    assert.ok(supportedCapabilityApi.minor >= 42);
     const manifest = (minor: number) => ({
       schemaVersion: 2,
       capabilityApi: { major: 1, minor },

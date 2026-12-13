@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
 // Prompt Assembler — Orchestrator
 // Builds the final ChatML message array from a
 // preset, character info, chat history, lorebooks,
 // persona, and per-chat choice selections.
-// ──────────────────────────────────────────────
 import type { DB } from "../../db/connection.js";
 import { logger } from "../../lib/logger.js";
 import type {
@@ -23,6 +21,8 @@ import {
   resolveMacros,
   withoutPresetTokenLimits,
   isStockMarinaraUniversalPreset,
+  RECENT_HISTORY_DEFAULT_MESSAGES,
+  RECENT_HISTORY_MAX_MESSAGES,
 } from "@marinara-engine/shared";
 import { wrapContent, wrapGroup } from "./format-engine.js";
 import { sanitizePromptLeaf } from "./prompt-escaping.js";
@@ -33,7 +33,13 @@ import {
   type PromptCardTexts,
   type PromptReaders,
 } from "./card-text.js";
-import { ensureLorebookScan, expandMarker, type MarkerContext } from "./marker-expander.js";
+import {
+  ensureLorebookScan,
+  expandChatHistory,
+  expandMarker,
+  type ChatHistoryPart,
+  type MarkerContext,
+} from "./marker-expander.js";
 import type { SwipeOverride } from "../storage/lorebook-provenance.js";
 import { hasSamePromptAudience, mergeAdjacentMessages, squashLeadingSystemMessages } from "./merger.js";
 import { injectAtDepth } from "../lorebook/prompt-injector.js";
@@ -79,9 +85,7 @@ interface RuntimeAgentData {
   endToken?: string;
 }
 
-// ═══════════════════════════════════════════════
-//  Public Interface
-// ═══════════════════════════════════════════════
+// Public Interface
 
 /** Everything the assembler needs to produce a prompt. */
 export interface AssemblerInput {
@@ -194,6 +198,8 @@ export interface AssemblerInput {
   sendPersonaPublicFace?: boolean;
   /** Raw personaStats data (for rpgStats injection) */
   personaStats?: any;
+  personaPoolsLive?: boolean;
+  liveCharacterPoolKeys?: ReadonlySet<string>;
   /** Chat messages from the DB (user + assistant + narrator etc.) */
   chatMessages: ChatMLMessage[];
   /** Regeneration must not use the output of the message being replaced or later messages. */
@@ -350,9 +356,7 @@ export function parsePresetParameters(
   return withoutPresetTokenLimits(out);
 }
 
-// ═══════════════════════════════════════════════
-//  Main Assembler
-// ═══════════════════════════════════════════════
+// Main Assembler
 
 /** The bundled preset supplies prompt text only; connection/chat settings own generation controls. */
 export function getPresetGenerationParameters(
@@ -541,6 +545,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
   const addedCharacterCardIds = new Set<string>();
   const referencedCharacterContext = await buildReferencedCharacterContext({
     db: input.db,
+    liveCharacterPoolKeys: input.liveCharacterPoolKeys,
     activeCharacterIds: chatMemberIds,
     cardHolderIds,
     cardTurns: sharedCardTurns,
@@ -632,6 +637,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     const remainingReferenceSlots = Math.max(0, MAX_REFERENCED_CHARACTERS - addedCharacterCardIds.size);
     const extraContext = await buildReferencedCharacterContext({
       db: input.db,
+      liveCharacterPoolKeys: input.liveCharacterPoolKeys,
       activeCharacterIds: [...chatMemberIds, ...existingReferenceIds],
       cardHolderIds: entryCardTurns ? [] : [...cardHolderIds, ...addedCharacterCardIds],
       cardTurns: entryCardTurns,
@@ -735,6 +741,8 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     personaFields: input.personaFields,
     sendPersonaPublicFace: input.sendPersonaPublicFace === true,
     personaStats: input.personaStats,
+    personaPoolsLive: input.personaPoolsLive,
+    liveCharacterPoolKeys: input.liveCharacterPoolKeys,
     chatMessages: input.chatMessages,
     lorebookScanMessages: input.lorebookScanMessages,
     chatSummary,
@@ -796,7 +804,9 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     macroCtx,
   };
 
-  // ── Phase 1: Resolve sections in preset order ──
+  const historySplit = planHistorySplit(sectionOrder, sectionMap, groupMap);
+
+  // Phase 1: Resolve sections in preset order
   // Separate ordered sections from depth-injected ones
   const orderedSections: ResolvedSection[] = [];
   const depthSections: ResolvedSection[] = [];
@@ -909,6 +919,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
         runtimeAgentData: input.runtimeAgentData ?? {},
         runtimeAgentTypesUsed,
         usedImageOutlets,
+        historySplit,
       });
     } catch (err) {
       logger.warn(err, "[prompt] Skipping section %s after marker expansion failed", section.id);
@@ -934,7 +945,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     ];
   }
 
-  // ── Phase 2: Group wrapping ──
+  // Phase 2: Group wrapping
   // Build ordered messages, wrapping grouped sections
   const messages: ChatMLMessage[] = [];
   const processedSections = new Set<string>();
@@ -993,6 +1004,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
       }
     }
   }
+  if (historySplit.kind === "split") tagSectionsBetweenHistoryParts(messages);
   if (referencedCardContent && !idMacroCardMarkerSection) {
     messages.unshift({
       role: "system",
@@ -1026,16 +1038,16 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     messages.splice(firstSystem + 1, 0, { role: "system", content: otherPublicFacesSlot.token, contextKind: "prompt" });
   }
 
-  // ── Phase 3: Adjacent same-role merging ──
+  // Phase 3: Adjacent same-role merging
   let finalMessages =
     input.deferMessagePostProcessing || !formatting.strictRoleFormatting ? messages : mergeAdjacentMessages(messages);
 
-  // ── Phase 4: Squash leading system messages if enabled ──
+  // Phase 4: Squash leading system messages if enabled
   if (formatting.squashSystemMessages && !input.deferMessagePostProcessing) {
     finalMessages = squashLeadingSystemMessages(finalMessages);
   }
 
-  // ── Phase 5: Inject depth-based sections ──
+  // Phase 5: Inject depth-based sections
   // Includes both preset sections with depth injection AND lorebook depth entries
   const allDepthEntries: Array<{ content: string; role: string; depth: number }>[] = [];
 
@@ -1078,19 +1090,26 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     finalMessages = injectAtDepth(
       finalMessages,
       combinedDepthEntries as Array<{ content: string; role: "system" | "user" | "assistant"; depth: number }>,
-      historyBounds ? { minIndex: historyBounds.start, anchorIndex: historyBounds.end } : undefined,
+      historyBounds
+        ? {
+            minIndex: historyBounds.start,
+            anchorIndex: historyBounds.end,
+            // A split history has blocks between its parts: depth counts chat messages only.
+            ...(historySplit.kind === "split" ? { historyIndexes: historyMessageIndexes(finalMessages) } : {}),
+          }
+        : undefined,
     );
     lorebookDepthEntriesCount = combinedDepthEntries.length;
   }
 
-  // ── Phase 6: Strict role formatting ──
+  // Phase 6: Strict role formatting
   // Keeps explicit section roles while folding system blocks to the front and
   // merging adjacent same-role messages.
   if (formatting.strictRoleFormatting && !input.deferMessagePostProcessing) {
     finalMessages = enforceStrictRoles(finalMessages);
   }
 
-  // ── Phase 7: Fallback chat summary injection ──
+  // Phase 7: Fallback chat summary injection
   // A chat_summary marker owns placement when present. Without one, enabled
   // summaries belong at the end of the system prompt block, before history.
   if (input.advancedMemory) {
@@ -1123,7 +1142,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     });
   }
 
-  // ── Phase 8: Single user message mode ──
+  // Phase 8: Single user message mode
   // Collapses entire prompt into one user message.
   if (formatting.singleUserMessage && !input.deferMessagePostProcessing) {
     const combined = finalMessages
@@ -1135,7 +1154,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
     finalMessages = [{ role: "user", content: combined }];
   }
 
-  // ── Final: Drop messages with no text, keeping a turn that is only images or files (#9765) ──
+  // Final: Drop messages with no text, keeping a turn that is only images or files (#9765)
   if (!input.deferMemoryRecall) finalMessages = memoryRecallSlot.strip(finalMessages);
   finalMessages = finalMessages.filter((m) => m.content?.trim() || m.images?.length || m.files?.length);
 
@@ -1172,9 +1191,7 @@ export async function assemblePrompt(input: AssemblerInput): Promise<AssemblerOu
   };
 }
 
-// ═══════════════════════════════════════════════
-//  Internal Types
-// ═══════════════════════════════════════════════
+// Internal Types
 
 interface ResolvedSection {
   id: string;
@@ -1196,6 +1213,95 @@ function markerTypeOf(section: { markerConfig?: string | null }): MarkerConfig["
   }
 }
 
+/**
+ * How a preset's history markers send the chat history. With an enabled Recent History after an enabled Chat History,
+ * the history is split: Chat History sends the older messages and the first Recent History the newest ones.
+ * A Recent History with no Chat History sends the whole history; one above Chat History, or a second one, sends nothing.
+ */
+type HistorySplit =
+  | { kind: "none"; recentSectionId?: undefined; chatHistoryConfig?: undefined; recentMessages?: undefined }
+  | { kind: "standalone"; recentSectionId: string; chatHistoryConfig?: undefined; recentMessages?: undefined }
+  | { kind: "ignored"; recentSectionId?: undefined; chatHistoryConfig?: undefined; recentMessages?: undefined }
+  | { kind: "split"; recentSectionId: string; chatHistoryConfig: MarkerConfig; recentMessages: number };
+
+function planHistorySplit(
+  sectionOrder: readonly string[],
+  sectionMap: ReadonlyMap<string, AssemblerInput["sections"][number]>,
+  groupMap: ReadonlyMap<string, AssemblerInput["groups"][number]>,
+): HistorySplit {
+  const markers = sectionOrder.flatMap((sectionId) => {
+    const section = sectionMap.get(sectionId);
+    if (!section || section.enabled !== "true" || section.isMarker !== "true" || !section.markerConfig) return [];
+    const group = section.groupId ? groupMap.get(section.groupId) : undefined;
+    if (group && group.enabled !== "true") return [];
+    try {
+      const config = JSON.parse(section.markerConfig) as MarkerConfig;
+      return config?.type === "chat_history" || config?.type === "recent_history" ? [{ section, config }] : [];
+    } catch {
+      return [];
+    }
+  });
+  const recentIndex = markers.findIndex((marker) => marker.config.type === "recent_history");
+  if (recentIndex < 0) return { kind: "none" };
+  const recent = markers[recentIndex]!;
+  const chatIndex = markers.findIndex((marker) => marker.config.type === "chat_history");
+  if (chatIndex < 0) return { kind: "standalone", recentSectionId: recent.section.id };
+  if (chatIndex > recentIndex) return { kind: "ignored" };
+  const requested = recent.config.recentHistoryOptions?.recentMessages;
+  const recentMessages = Math.min(
+    RECENT_HISTORY_MAX_MESSAGES,
+    Math.max(
+      1,
+      Math.floor(typeof requested === "number" && requested > 0 ? requested : RECENT_HISTORY_DEFAULT_MESSAGES),
+    ),
+  );
+  return {
+    kind: "split",
+    recentSectionId: recent.section.id,
+    chatHistoryConfig: markers[chatIndex]!.config,
+    recentMessages,
+  };
+}
+
+/** What a history marker sends under the preset's split: a part of the history, or nothing (null). */
+function historyPartForSection(
+  sectionId: string,
+  type: "chat_history" | "recent_history",
+  split: HistorySplit,
+): ChatHistoryPart | null {
+  if (type === "chat_history") {
+    return split.kind === "split" ? { kind: "past", recentMessages: split.recentMessages } : { kind: "all" };
+  }
+  if (sectionId !== split.recentSectionId) return null;
+  return split.kind === "split" ? { kind: "recent", recentMessages: split.recentMessages } : { kind: "all" };
+}
+
+/**
+ * Preset blocks between the two history parts sit inside the conversation, like depth injections: tag them the same,
+ * so strict-role formatting gives a system block its own turn there instead of merging it into a chat message.
+ */
+function tagSectionsBetweenHistoryParts(messages: ChatMLMessage[]): void {
+  let lastPast = -1;
+  for (let index = 0; index < messages.length; index++) if (messages[index]!.historyPart === "past") lastPast = index;
+  const firstRecent = messages.findIndex((message) => message.historyPart === "recent");
+  // The history cache breakpoint goes on the newest older message whose text stays the same next turn. With XML the
+  // last one ends on </chat_history>, which moves to a newer message next turn, so the one before it is marked.
+  const closesPart = lastPast >= 0 && /<\/chat_history>\s*$/iu.test(messages[lastPast]!.content);
+  const anchor = closesPart ? lastPast - 1 : lastPast;
+  if (anchor >= 0 && messages[anchor]!.historyPart === "past") {
+    messages[anchor] = { ...messages[anchor]!, historyCacheBreakpoint: true };
+  }
+  if (lastPast < 0 || firstRecent < 0) return;
+  for (let index = lastPast + 1; index < firstRecent; index++) {
+    const message = messages[index]!;
+    if (message.contextKind !== "history") messages[index] = { ...message, contextKind: "injection" };
+  }
+}
+
+function historyMessageIndexes(messages: ChatMLMessage[]): number[] {
+  return messages.flatMap((message, index) => (message.contextKind === "history" ? [index] : []));
+}
+
 interface ResolveSectionCtx {
   macroCtx: MacroContext;
   markerCtx: MarkerContext;
@@ -1204,11 +1310,10 @@ interface ResolveSectionCtx {
   runtimeAgentData: Record<string, string | RuntimeAgentData>;
   runtimeAgentTypesUsed: Set<string>;
   usedImageOutlets: Set<string>;
+  historySplit: HistorySplit;
 }
 
-// ═══════════════════════════════════════════════
-//  Section Resolution
-// ═══════════════════════════════════════════════
+// Section Resolution
 
 async function resolveSection(
   section: AssemblerInput["sections"][number],
@@ -1253,12 +1358,23 @@ async function resolveSection(
     runtimeAgentEndToken = normalizedRuntimeAgentData.endToken;
     const hasRuntimeAgentData =
       runtimeAgentType !== null && Object.prototype.hasOwnProperty.call(ctx.runtimeAgentData, runtimeAgentType);
+    const historyPart =
+      markerConfig.type === "chat_history" || markerConfig.type === "recent_history"
+        ? historyPartForSection(section.id, markerConfig.type, ctx.historySplit)
+        : undefined;
+    if (historyPart === null) return null;
     const expanded = hasRuntimeAgentData
       ? { content: runtimeAgentText }
-      : await expandMarker(markerConfig, ctx.markerCtx, ctx.macroOptions);
+      : historyPart
+        ? await expandChatHistory(
+            historyPart.kind === "all" ? markerConfig : ctx.historySplit.chatHistoryConfig!,
+            ctx.markerCtx,
+            historyPart,
+          )
+        : await expandMarker(markerConfig, ctx.markerCtx, ctx.macroOptions);
 
     // Chat history marker returns multiple messages
-    if (markerConfig.type === "chat_history" && expanded.messages) {
+    if ((markerConfig.type === "chat_history" || markerConfig.type === "recent_history") && expanded.messages) {
       return {
         id: section.id,
         groupId: section.groupId,
@@ -1316,7 +1432,6 @@ async function resolveSection(
       }
     : ctx.macroCtx;
 
-  // Resolve macros
   content = contentMacrosResolved ? content : resolveMacros(content, macroCtx, macroOptions);
   // An image-only Outlet resolves to empty text but still claims its images.
   for (const name of imageOutlets) ctx.usedImageOutlets.add(name);
@@ -1344,9 +1459,7 @@ async function resolveSection(
   };
 }
 
-// ═══════════════════════════════════════════════
-//  Group Building
-// ═══════════════════════════════════════════════
+// Group Building
 
 /**
  * Build messages for a group of sections.
@@ -1401,9 +1514,7 @@ function buildGroupMessages(
   return result;
 }
 
-// ═══════════════════════════════════════════════
-//  Helpers
-// ═══════════════════════════════════════════════
+// Helpers
 
 /**
  * Enforce strict role formatting:

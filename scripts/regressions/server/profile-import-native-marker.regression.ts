@@ -28,7 +28,7 @@ import { join } from "node:path";
 import {
   stageProfileImportAssets,
   cleanupStagedProfileAssets,
-} from "../../../packages/server/src/services/import/profile-import-assets.ts";
+} from "../../../packages/server/src/platform/profile-import-staging.ts";
 
 const root = await mkdtemp(join(tmpdir(), "marinara-profile-native-marker-"));
 

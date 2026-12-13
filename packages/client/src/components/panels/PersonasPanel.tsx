@@ -1,12 +1,12 @@
 import { useLibraryFolderDrag } from "../../hooks/use-library-folder-drag";
 import { useAsideOpener } from "../../hooks/use-panel-aside";
 import { useLibraryOrder } from "../../hooks/use-library-order";
-// ──────────────────────────────────────────────
-// Panel: User Personas
-// ──────────────────────────────────────────────
+import { TagFilterActiveChips, TagFilterPicker } from "../ui/TagFilterPicker";
+import { matchesTagFilter, type TagMatchMode } from "../../lib/tag-filter";
 import { useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import { AvatarImage } from "../characters/AvatarImage";
 import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import {
   fetchAllPersonaPages,
   flattenPersonaPages,
@@ -23,23 +23,7 @@ import {
 import { useUIStore } from "../../stores/ui.store";
 import { sortFoldersByTokens, sortItemsByTokens, sortPanelFolders, type LibrarySort } from "../../lib/panel-sort";
 import { formatEstimatedTokens } from "../../lib/character-token-count";
-import {
-  Trash2,
-  User,
-  VenetianMask,
-  Camera,
-  ChevronDown,
-  ChevronRight,
-  Copy,
-  X,
-  Check,
-  FolderInput,
-  FolderPlus,
-  UserMinus,
-  Tag,
-  Bot,
-  Hash,
-} from "lucide-react";
+import { Trash2, User, VenetianMask, Camera, Copy, Check, FolderInput, UserMinus, Bot, Hash } from "lucide-react";
 import {
   confirmNonEmptyFolderDelete,
   promptFolderParent,
@@ -48,26 +32,23 @@ import {
   promptNewSubfolderName,
   showConfirmDialog,
 } from "../../lib/app-dialogs";
-import {
-  checkFolderNest,
-  folderTree,
-  MAX_FOLDER_DEPTH,
-  nestFolders,
-  withFolderDescendants,
-} from "../../lib/folder-tree";
-import { handleFolderRenameKeyDown, useFolderRenameGesture } from "../../hooks/use-folder-rename-gesture";
+import { checkFolderNest, folderTree, nestFolders, withFolderDescendants } from "../../lib/folder-tree";
 import { useTouchFolderDrag } from "../../hooks/use-touch-folder-drag";
 import { cn, getAvatarCropStyle } from "../../lib/utils";
 import { api } from "../../lib/api-client";
 import { EXPORT_FAILED_TOAST_ID } from "../../lib/file-download";
+import { ExportFormatDialog, type ExportFormatChoice } from "../ui/ExportFormatDialog";
+import { CharacterExportPicker, ImportExportModal } from "../modals/ImportExportModal";
 import { SelectionActionBar } from "../ui/SelectionActionBar";
 import { SmoothFolderContent } from "../ui/SmoothFolderContent";
 import { buildFolderCollapseActions, LibraryToolbar, useFolderExpansion } from "../ui/LibraryToolbar";
+import { LibraryFolderHeader } from "../ui/LibraryFolderHeader";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import { PanelLoadMoreBar } from "./PanelLoadMoreBar";
 import { PanelVirtualList } from "./PanelVirtualList";
 import { usePanelListColumns } from "../layout/panel-layout";
 import { PanelListSkeleton } from "../ui/PanelStates";
+import { EmptyState } from "../ui/EmptyState";
 import {
   formatCardLibraryMeta,
   getCardLibrarySummary,
@@ -84,6 +65,8 @@ import {
   type Persona,
 } from "@marinara-engine/shared";
 import { avatarPreviewSrc } from "../../lib/avatar-preview";
+import { readBlobAsDataUrl } from "../../lib/read-file";
+import { COARSE_POINTER_QUERY, PHONE_LAYOUT_QUERY, useMatchMedia } from "../../hooks/use-match-media";
 
 type PersonaGroupRow = {
   id: string;
@@ -118,31 +101,6 @@ function getPersonaPreviewMetadata(p: Persona): string | null {
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
-function useTouchSafePersonaDragMode() {
-  const readTouchSafeMode = useCallback(() => {
-    if (typeof window === "undefined") return false;
-    return window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(max-width: 767px)").matches;
-  }, []);
-  const [touchSafeMode, setTouchSafeMode] = useState(readTouchSafeMode);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const coarsePointerQuery = window.matchMedia("(pointer: coarse)");
-    const mobileViewportQuery = window.matchMedia("(max-width: 767px)");
-    const update = () => setTouchSafeMode(readTouchSafeMode());
-
-    update();
-    coarsePointerQuery.addEventListener("change", update);
-    mobileViewportQuery.addEventListener("change", update);
-    return () => {
-      coarsePointerQuery.removeEventListener("change", update);
-      mobileViewportQuery.removeEventListener("change", update);
-    };
-  }, [readTouchSafeMode]);
-
-  return touchSafeMode;
-}
-
 export function PersonasPanel() {
   // #10024: a wide floating window lays the rows out in columns.
   const listColumns = usePanelListColumns();
@@ -169,13 +127,17 @@ export function PersonasPanel() {
   const [avatarTargetId, setAvatarTargetId] = useState<string | null>(null);
   const [sort, setSort] = useState<SortOption>("name-asc");
   const [search, setSearch] = useState("");
-  const [activeTag, setActiveTag] = useState<string | null>(null);
-  const [tagsExpanded, setTagsExpanded] = useState(false);
+  const [includedTags, setIncludedTags] = useState<string[]>([]);
+  const [excludedTags, setExcludedTags] = useState<string[]>([]);
+  const [tagMode, setTagMode] = useState<TagMatchMode>("all");
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedPersonaIds, setSelectedPersonaIds] = useState<Set<string>>(new Set());
   const [exportingSelected, setExportingSelected] = useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [importExportOpen, setImportExportOpen] = useState(false);
+  const [pendingExportIds, setPendingExportIds] = useState<string[] | null>(null);
   const [movingSelected, setMovingSelected] = useState(false);
-  const clientOnlyPersonaFilterActive = activeTag !== null;
+  const clientOnlyPersonaFilterActive = includedTags.length > 0 || excludedTags.length > 0;
   const [completeFilteredPersonas, setCompleteFilteredPersonas] = useState<Persona[] | null>(null);
   const [completePersonasLoading, setCompletePersonasLoading] = useState(false);
   const serverSearch = useMemo(() => parseCardLibrarySearchQuery(search).text, [search]);
@@ -194,12 +156,11 @@ export function PersonasPanel() {
     [personaGroupsRaw],
   );
   const folderExpansion = useFolderExpansion(groupIds);
-  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
-  const [editGroupName, setEditGroupName] = useState("");
   const [draggedPersonaId, setDraggedPersonaId] = useState<string | null>(null);
   const suppressPersonaClickRef = useRef(false);
-  const handleFolderRenameGesture = useFolderRenameGesture();
-  const touchSafePersonaDragMode = useTouchSafePersonaDragMode();
+  const coarsePointer = useMatchMedia(COARSE_POINTER_QUERY);
+  const phoneLayout = useMatchMedia(PHONE_LAYOUT_QUERY);
+  const touchSafePersonaDragMode = coarsePointer || phoneLayout;
   const nativePersonaDragEnabled = !touchSafePersonaDragMode;
 
   useEffect(() => {
@@ -246,16 +207,16 @@ export function PersonasPanel() {
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       if (!file || !avatarTargetId) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = reader.result as string;
-        uploadAvatar.mutate({
-          id: avatarTargetId,
-          avatar: dataUrl,
-          filename: `persona-${avatarTargetId}-${Date.now()}.${file.name.split(".").pop()}`,
-        });
-      };
-      reader.readAsDataURL(file);
+      // A file that can't be read uploads nothing.
+      void readBlobAsDataUrl(file).then(
+        (dataUrl) =>
+          uploadAvatar.mutate({
+            id: avatarTargetId,
+            avatar: dataUrl,
+            filename: `persona-${avatarTargetId}-${Date.now()}.${file.name.split(".").pop()}`,
+          }),
+        () => undefined,
+      );
       e.target.value = "";
     },
     [avatarTargetId, uploadAvatar],
@@ -288,12 +249,13 @@ export function PersonasPanel() {
           const newTags = p.tags.filter((t) => t !== tag);
           await updatePersona.mutateAsync({ id: p.id, tags: newTags });
         }
-        if (activeTag === tag) setActiveTag(null);
+        setIncludedTags((prev) => prev.filter((item) => item !== tag));
+        setExcludedTags((prev) => prev.filter((item) => item !== tag));
       } catch {
         toast.error(localizeUi("ui.panels.personaspanel.failedToRemoveTagFromSomePersonas"));
       }
     },
-    [sort, updatePersona, activeTag, localizeUi],
+    [sort, updatePersona, localizeUi],
   );
 
   const personaMap = useMemo(() => {
@@ -361,16 +323,6 @@ export function PersonasPanel() {
     if (!name) return;
     createPGroup.mutate({ name, personaIds: [] });
   }, [createPGroup, localizeUi]);
-
-  const handleRenameGroup = useCallback(
-    (groupId: string) => {
-      const name = editGroupName.trim();
-      if (name) updatePGroup.mutate({ id: groupId, name });
-      setEditingGroupId(null);
-      setEditGroupName("");
-    },
-    [editGroupName, updatePGroup],
-  );
 
   const handleDeleteGroup = useCallback(
     async (group: ParsedPersonaGroupRow) => {
@@ -545,12 +497,12 @@ export function PersonasPanel() {
         query,
       );
     });
-    // Filter by active tag
-    if (activeTag) {
-      arr = arr.filter((p) => p.tags.includes(activeTag));
+    // Filter by included/excluded tags
+    if (includedTags.length > 0 || excludedTags.length > 0) {
+      arr = arr.filter((p) => matchesTagFilter(p.tags, includedTags, excludedTags, tagMode));
     }
     return arr;
-  }, [personas, search, activeTag]);
+  }, [personas, search, includedTags, excludedTags, tagMode]);
 
   const listBySort = useMemo(() => {
     const arr = [...filteredList];
@@ -591,7 +543,7 @@ export function PersonasPanel() {
   // Only the root cards near the viewport are in the DOM; a dragged card stays mounted (see PanelVirtualList).
   const draggedRootIndex = draggedPersonaId ? visibleRootPersonas.findIndex((p) => p.id === draggedPersonaId) : -1;
   const personaOrder = useMemo(() => new Map(list.map((persona, index) => [persona.id, index])), [list]);
-  const folderFilterActive = search.trim().length > 0 || activeTag !== null;
+  const folderFilterActive = search.trim().length > 0 || includedTags.length > 0 || excludedTags.length > 0;
   // A folder counts the personas in it and in its subfolders, once each; while filtering, the matching ones.
   const folderCounts = useMemo(
     () =>
@@ -631,7 +583,7 @@ export function PersonasPanel() {
           exitSelectionMode();
         }
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : localizeUi("ui.folders.moveFailed"));
+        toastError(error, localizeUi("ui.folders.moveFailed"));
       }
     } finally {
       setMovingSelected(false);
@@ -647,31 +599,48 @@ export function PersonasPanel() {
     });
   }, []);
 
-  const handleExportSelected = useCallback(async () => {
-    if (selectedPersonaIds.size === 0) return;
-    setExportingSelected(true);
-    try {
-      const saveStatus = await api.downloadPost(
-        "/characters/personas/export-bulk",
-        { ids: [...selectedPersonaIds], format: "native" },
-        "marinara-personas.zip",
-      );
-      if (saveStatus === "saved")
-        toast.success(
-          localizeUi("ui.panels.personaspanel.exportedValue1PersonaValue2", {
-            value1: selectedPersonaIds.size,
-            value2: selectedPersonaIds.size === 1 ? "" : localizeUi("ui.noodle.stageprofileview.s"),
-          }),
+  const handleExportSelected = useCallback(
+    async (format: ExportFormatChoice, overrideIds?: string[]) => {
+      const ids = overrideIds ?? [...selectedPersonaIds];
+      if (ids.length === 0) return;
+      setExportDialogOpen(false);
+      setPendingExportIds(null);
+      setExportingSelected(true);
+      try {
+        let saveStatus: string;
+        if (ids.length === 1) {
+          const singleId = ids[0]!;
+          saveStatus =
+            format === "compatible-png"
+              ? await api.download(`/characters/${singleId}/export-png`, "persona.png")
+              : await api.download(`/characters/personas/${singleId}/export?format=${format}`);
+        } else {
+          const fallbackName =
+            format === "compatible-png"
+              ? "compatible-png-personas.zip"
+              : format === "compatible"
+                ? "compatible-personas.zip"
+                : "marinara-personas.zip";
+          saveStatus = await api.downloadPost("/characters/personas/export-bulk", { ids, format }, fallbackName);
+        }
+        if (saveStatus === "saved")
+          toast.success(
+            localizeUi("ui.panels.personaspanel.exportedValue1PersonaValue2", {
+              value1: ids.length,
+              value2: ids.length === 1 ? "" : localizeUi("ui.noodle.stageprofileview.s"),
+            }),
+          );
+      } catch (error) {
+        toast.error(
+          error instanceof Error ? error.message : localizeUi("ui.panels.personaspanel.failedToExportPersonas"),
+          { id: EXPORT_FAILED_TOAST_ID },
         );
-    } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.panels.personaspanel.failedToExportPersonas"),
-        { id: EXPORT_FAILED_TOAST_ID },
-      );
-    } finally {
-      setExportingSelected(false);
-    }
-  }, [selectedPersonaIds, localizeUi]);
+      } finally {
+        setExportingSelected(false);
+      }
+    },
+    [selectedPersonaIds, localizeUi],
+  );
 
   const handleDeleteSelected = useCallback(async () => {
     const ids = [...selectedPersonaIds];
@@ -727,7 +696,6 @@ export function PersonasPanel() {
     if (folderFilterActive && folderCount === 0) return null;
     const isExpanded = (folderFilterActive && folderCount > 0) || folderExpansion.isExpanded(group.id);
     const renderableMemberIds = folderMemberIds.filter((pid) => personaMap.has(pid));
-    const isEditing = editingGroupId === group.id;
     const subfolders = groupTree
       .childrenOf(group.id)
       .filter((child) => !folderFilterActive || (folderCounts.get(child.id) ?? 0) > 0);
@@ -750,130 +718,18 @@ export function PersonasPanel() {
         }}
         className="flex flex-col rounded-lg transition-colors"
       >
-        {/* Folder header */}
-        <div
-          data-drag-surface
-          role="button"
-          tabIndex={0}
-          aria-expanded={isExpanded}
-          aria-label={localizeUi("ui.panels.agentspanel.value1FolderValue2DoubleTapOrPressF2To", {
-            value1: isExpanded
-              ? localizeUi("ui.panels.ttsconfigcard.collapse")
-              : localizeUi("ui.panels.ttsconfigcard.expand"),
-            value2: group.name,
-          })}
-          title={localizeUi("ui.panels.backgroundpicker.doubleClickDoubleTapOrPressF2ToRename")}
-          className="group relative flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 transition-all hover:bg-[var(--sidebar-accent)]/40 max-md:pr-28 [@media(pointer:coarse)]:pr-28"
-          onClick={(event) =>
-            handleFolderRenameGesture(group.id, event, {
-              onSingleClick: () => folderExpansion.toggle(group.id),
-              onRename: () => {
-                setEditingGroupId(group.id);
-                setEditGroupName(group.name);
-              },
-            })
-          }
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
-            handleFolderRenameKeyDown(event, {
-              onSingleClick: () => folderExpansion.toggle(group.id),
-              onRename: () => {
-                setEditingGroupId(group.id);
-                setEditGroupName(group.name);
-              },
-            });
-          }}
-        >
-          <ChevronRight
-            size="0.75rem"
-            className={cn(
-              "mari-chrome-accent-icon mari-accent-animated shrink-0 transition-transform duration-200 ease-out",
-              isExpanded && "rotate-90",
-            )}
-          />
-          <div className="min-w-0 flex-1">
-            {isEditing ? (
-              <input
-                autoFocus
-                value={editGroupName}
-                onChange={(e) => setEditGroupName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") e.currentTarget.blur();
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setEditingGroupId(null);
-                    setEditGroupName("");
-                  }
-                }}
-                onClick={(e) => e.stopPropagation()}
-                onBlur={() => handleRenameGroup(group.id)}
-                className="w-full rounded bg-transparent px-1 py-0.5 text-xs font-medium outline-none ring-1 ring-emerald-400/30"
-              />
-            ) : (
-              <>
-                <div className="truncate text-xs font-medium text-[var(--muted-foreground)]">{group.name}</div>
-              </>
-            )}
-          </div>
-          {folderCount > 0 && (
-            <span
-              data-folder-item-count="inline"
-              className="shrink-0 text-[0.5625rem] text-[var(--muted-foreground)] max-md:hidden [@media(pointer:coarse)]:hidden"
-            >
-              {folderCount}
-            </span>
-          )}
-
-          <div
-            data-folder-actions
-            className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 shrink-0 items-center gap-0.5 rounded-lg bg-[var(--sidebar)] px-1 py-0.5 opacity-0 shadow-sm ring-1 ring-[var(--border)] transition-opacity group-hover:opacity-100 [@media(pointer:fine)]:group-focus-within:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100 group-hover:[&_button]:pointer-events-auto [@media(pointer:fine)]:group-focus-within:[&_button]:pointer-events-auto max-md:[&_button]:pointer-events-auto [@media(pointer:coarse)]:[&_button]:pointer-events-auto"
-          >
-            {folderCount > 0 && (
-              <span
-                data-folder-item-count="actions"
-                className="hidden px-1 text-[0.5625rem] text-[var(--muted-foreground)] max-md:inline [@media(pointer:coarse)]:inline"
-              >
-                {folderCount}
-              </span>
-            )}
-            {groupTree.depthOf(group.id) < MAX_FOLDER_DEPTH - 1 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleCreateSubfolder(group);
-                }}
-                className="mari-chrome-control mari-chrome-control--small p-1"
-                title={localizeUi("ui.folders.newSubfolder")}
-                aria-label={localizeUi("ui.folders.newSubfolder")}
-              >
-                <FolderPlus size="0.6875rem" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleMoveFolder(group);
-              }}
-              className="mari-chrome-control mari-chrome-control--small p-1"
-              title={localizeUi("ui.folders.moveFolder")}
-              aria-label={localizeUi("ui.folders.moveFolder")}
-            >
-              <FolderInput size="0.6875rem" />
-            </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleDeleteGroup(group);
-              }}
-              className="mari-chrome-control mari-chrome-control--small p-1"
-              title={localizeUi("ui.panels.backgroundpicker.deleteFolder")}
-            >
-              <Trash2 size="0.6875rem" />
-            </button>
-          </div>
-        </div>
+        <LibraryFolderHeader
+          tone="personas"
+          folder={group}
+          expanded={isExpanded}
+          onToggle={() => folderExpansion.toggle(group.id)}
+          count={folderCount}
+          depth={groupTree.depthOf(group.id)}
+          onRename={(name) => updatePGroup.mutate({ id: group.id, name })}
+          onCreateSubfolder={() => void handleCreateSubfolder(group)}
+          onMove={() => void handleMoveFolder(group)}
+          onDelete={() => void handleDeleteGroup(group)}
+        />
 
         {/* Expanded member list */}
         <SmoothFolderContent
@@ -1092,9 +948,10 @@ export function PersonasPanel() {
           onClick: handleCreate,
         }}
         importAction={{
-          label: localizeUi("ui.panels.personaspanel.importPersonas"),
-          title: localizeUi("ui.chat.chatbranchselector.import"),
-          onClick: () => openModal("import-persona"),
+          label: localizeUi("ui.modals.importExport.personasTitle"),
+          title: localizeUi("ui.modals.importExport.personasTitle"),
+          unified: true,
+          onClick: () => setImportExportOpen(true),
         }}
         select={{
           active: selectionMode,
@@ -1139,63 +996,31 @@ export function PersonasPanel() {
       >
         {allTags.length > 0 && (
           <div className="flex flex-wrap gap-1">
-            <button
-              onClick={() => setTagsExpanded(!tagsExpanded)}
-              className={cn(
-                "mari-chrome-control mari-chrome-control--compact",
-                activeTag && "mari-chrome-control--selected",
-              )}
-            >
-              <Tag size="0.625rem" />
-              {localizeUi("ui.panels.backgroundpicker.tagsValue1", { value1: allTags.length })}
-              <ChevronDown size="0.625rem" className={cn("transition-transform", tagsExpanded && "rotate-180")} />
-            </button>
+            <TagFilterPicker
+              tags={allTags}
+              includedTags={includedTags}
+              excludedTags={excludedTags}
+              matchMode={tagMode}
+              onChange={(next) => {
+                setIncludedTags(next.includedTags);
+                setExcludedTags(next.excludedTags);
+              }}
+              onMatchModeChange={setTagMode}
+              onDeleteTag={handleDeleteTag}
+              triggerData={{ "data-persona-tag-filter-trigger": "" }}
+            />
           </div>
         )}
 
-        {allTags.length > 0 && tagsExpanded && (
-          <div className="flex flex-wrap gap-1">
-            {activeTag && (
-              <button
-                onClick={() => setActiveTag(null)}
-                className="mari-chrome-control mari-chrome-control--compact mari-chrome-control--danger"
-              >
-                <X size="0.5rem" /> {localizeUi("lorebook.editor.batch.clear")}
-              </button>
-            )}
-            {allTags.map((tag) => (
-              <div
-                key={tag}
-                role="button"
-                tabIndex={0}
-                onClick={() => setActiveTag(activeTag === tag ? null : tag)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    setActiveTag(activeTag === tag ? null : tag);
-                  }
-                }}
-                className={cn(
-                  "mari-chrome-control mari-chrome-control--compact group/tag cursor-pointer",
-                  activeTag === tag && "mari-chrome-control--selected",
-                )}
-              >
-                {tag}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDeleteTag(tag);
-                  }}
-                  className="ml-0.5 rounded-full p-0.5 transition-colors hover:bg-[var(--destructive)]/20 hover:text-[var(--destructive)]"
-                  title={localizeUi("ui.panels.characterspanel.deleteTagValue1", { value1: tag })}
-                >
-                  <X size="0.5rem" />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
+        <TagFilterActiveChips
+          includedTags={includedTags}
+          excludedTags={excludedTags}
+          matchMode={tagMode}
+          onChange={(next) => {
+            setIncludedTags(next.includedTags);
+            setExcludedTags(next.excludedTags);
+          }}
+        />
       </LibraryToolbar>
 
       {/* Hidden file input for avatar uploads */}
@@ -1209,14 +1034,11 @@ export function PersonasPanel() {
       {isLoading && <PanelListSkeleton rows={2} rowClassName="h-16 rounded-xl" />}
 
       {!isLoading && list.length === 0 && (
-        <div className="flex flex-col items-center gap-2 py-8 text-center">
-          <div className="animate-float flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-400/20 to-teal-500/20">
-            <VenetianMask size="1.25rem" className="text-emerald-400" />
-          </div>
-          <p className="mari-chrome-text-muted text-xs">
-            {localizeUi("ui.panels.personaspanel.noPersonasYetCreateOne")}
-          </p>
-        </div>
+        <EmptyState
+          icon={<VenetianMask size="1.25rem" className="text-emerald-400" />}
+          tileClassName="bg-gradient-to-br from-emerald-400/20 to-teal-500/20"
+          message={localizeUi("ui.panels.personaspanel.noPersonasYetCreateOne")}
+        />
       )}
 
       {draggedPersonaId && (
@@ -1477,6 +1299,14 @@ export function PersonasPanel() {
         <SelectionActionBar
           placement="panel"
           selectedCount={selectedPersonaIds.size}
+          allSelected={list.length > 0 && list.every((persona) => selectedPersonaIds.has(persona.id))}
+          onToggleSelectAll={() => {
+            if (list.length > 0 && list.every((persona) => selectedPersonaIds.has(persona.id))) {
+              setSelectedPersonaIds(new Set());
+            } else {
+              setSelectedPersonaIds(new Set(list.map((persona) => persona.id)));
+            }
+          }}
           extraAction={
             <button
               type="button"
@@ -1489,11 +1319,52 @@ export function PersonasPanel() {
               {localizeUi("lorebook.editor.batch.move")}
             </button>
           }
-          onExport={() => void handleExportSelected()}
+          onExport={() => {
+            setPendingExportIds(null);
+            setExportDialogOpen(true);
+          }}
           onDelete={handleDeleteSelected}
+          onDone={exitSelectionMode}
           exporting={exportingSelected}
         />
       )}
+      <ImportExportModal
+        open={importExportOpen}
+        onClose={() => setImportExportOpen(false)}
+        title={localizeUi("ui.modals.importExport.personasTitle")}
+        importDescription={localizeUi("ui.modals.importExport.personasImportDescription")}
+        exportDescription={localizeUi("ui.modals.importExport.personasExportDescription")}
+        exportEmpty={false}
+        renderExportPicker={({ selectedIds, toggleId, pickGroup, setSelectedIds }) => (
+          <CharacterExportPicker
+            kind="persona"
+            selectedIds={selectedIds}
+            toggleId={toggleId}
+            pickGroup={pickGroup}
+            setSelectedIds={setSelectedIds}
+          />
+        )}
+        onImport={() => openModal("import-persona")}
+        onExport={(ids) => {
+          setPendingExportIds(ids);
+          setExportDialogOpen(true);
+        }}
+        exporting={exportingSelected}
+      />
+      <ExportFormatDialog
+        open={exportDialogOpen}
+        title={localizeUi("ui.personas.personaeditor.exportPersona_ae29ab5")}
+        description={localizeUi(
+          "ui.personas.personaeditor.nativeKeepsMarinaraPersonaMetadataSpritesAndAttachedLorebooks",
+        )}
+        compatibleDescription={localizeUi("ui.modals.export.personaCompatibleDescription")}
+        showPngOption
+        onClose={() => {
+          setExportDialogOpen(false);
+          setPendingExportIds(null);
+        }}
+        onSelect={(format) => void handleExportSelected(format, pendingExportIds ?? undefined)}
+      />
     </div>
   );
 }

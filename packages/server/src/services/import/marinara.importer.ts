@@ -6,14 +6,12 @@ import {
   saveDecodedLorebookImages,
   discardImportedLorebookImages,
 } from "../lorebook/lorebook-images.js";
-// ──────────────────────────────────────────────
-// Import: Marinara Engine native format (.marinara.json)
-// ──────────────────────────────────────────────
 import {
   parseChatImageGenerationRecord,
   normalizeGalleryDescription,
   type ChatImageGenerationRecord,
   type GalleryTagKind,
+  withoutScheduleRunState,
 } from "@marinara-engine/shared";
 import type { DB } from "../../db/connection.js";
 import { readGalleryTagPayload } from "../image/gallery-tag-payload.js";
@@ -59,13 +57,16 @@ import { lorebookEntries, lorebookFolders } from "../../db/schema/index.js";
 import { normalizeTimestampOverrides, type TimestampOverrides } from "./import-timestamps.js";
 import { resolveLorebookEntryRole } from "./lorebook-role.js";
 import { emptyPresetForOverwrite, overwriteCharacterCard, overwritePersonaCard } from "./import-overwrite.js";
-import { access, mkdir, writeFile } from "fs/promises";
-import { join } from "path";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { DATA_DIR } from "../../utils/data-dir.js";
+import { dataPath } from "../../platform/data-layout.js";
 import { extensionFromImageMime, isAllowedImageBuffer, resolveInside } from "../../utils/security.js";
 import { logger } from "../../lib/logger.js";
 import { removeUnattachedAvatarFile } from "../image/avatar-file-lifecycle.js";
 import { encodePersonaCreate } from "../personas/persona-projector.js";
+import { parseStoredGenerationParameters } from "../../routes/generate/generate-route-utils.js";
 
 function resolveNativeSelectiveLogic(value: unknown): "and" | "and_all" | "or" | "not" | "not_all" {
   return value === "and_all" || value === "or" || value === "not" || value === "not_all" ? value : "and";
@@ -148,7 +149,7 @@ async function saveAvatarFromDataUrl(dataUrl: unknown, prefix: string, id: strin
     logger.warn("Skipped invalid %s avatar data for %s", prefix, id);
     return null;
   }
-  const avatarsDir = join(DATA_DIR, "avatars");
+  const avatarsDir = dataPath(DATA_DIR, "avatars");
   await mkdir(avatarsDir, { recursive: true });
   const filename = `${prefix}-${id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${decoded.ext}`;
   const filepath = resolveInside(avatarsDir, filename);
@@ -246,7 +247,7 @@ export async function restoreSprites(sprites: unknown, id: string, catalog?: unk
     });
   }
   if (prepared.length === 0) return;
-  const dir = join(DATA_DIR, "sprites", id);
+  const dir = dataPath(DATA_DIR, "sprites", id);
   await mkdir(dir, { recursive: true });
   // Track names we've already written this batch so two exported sprites
   // whose stems sanitize to the same string (e.g. "happy!" and "happy?" both
@@ -271,7 +272,8 @@ export async function restoreSprites(sprites: unknown, id: string, catalog?: unk
     usedNames.add(safeName);
     try {
       const filepath = resolveInside(dir, safeName);
-      await writeFile(filepath, decoded.buffer);
+      // An update re-imports into the card's own sprite folder, so this may replace a sprite it already shows.
+      await writeFileAtomic(filepath, decoded.buffer);
       restored.set(rawName.replace(/\.[^.]+$/, ""), safeName.replace(/\.[^.]+$/, ""));
     } catch (err) {
       logger.warn(err, "Failed to restore sprite %d for %s", index, id);
@@ -321,7 +323,7 @@ async function restoreOwnerGallery(
 ): Promise<string | null> {
   if (!Array.isArray(gallery) || gallery.length === 0) return null;
   let characterSheetImageId: string | null = null;
-  const dir = join(DATA_DIR, "gallery", ownerFolder, ownerId);
+  const dir = dataPath(DATA_DIR, "gallery", ownerFolder, ownerId);
   await mkdir(dir, { recursive: true });
   for (const item of gallery) {
     if (!item || typeof item !== "object") continue;
@@ -506,7 +508,7 @@ function unwrapFolderManifestEnvelope(value: unknown): ExportEnvelope | null {
   return null;
 }
 
-// ── Character ────────────────────────────────
+// Character
 
 /** Validate and default a native character payload before it reaches storage. */
 export function normalizeNativeCharacterData(data: unknown): CharacterData | null {
@@ -572,6 +574,10 @@ async function importCharacter(data: unknown, db: DB, overwriteId?: string | nul
   const useCharacterSheetAsReference = extensions.useCharacterSheetAsReference === true;
   delete extensions.characterSheetImageId;
   extensions.useCharacterSheetAsReference = false;
+  // Shared plans and link stamps name another install's character ids.
+  if (isJsonRecord(extensions.conversationSchedule)) {
+    extensions.conversationSchedule = withoutScheduleRunState(extensions.conversationSchedule);
+  }
   charData.extensions = extensions;
   const existingImportMetadata =
     extensions.importMetadata && typeof extensions.importMetadata === "object"
@@ -673,7 +679,7 @@ async function importCharacter(data: unknown, db: DB, overwriteId?: string | nul
   };
 }
 
-// ── Persona ──────────────────────────────────
+// Persona
 
 function firstString(...values: unknown[]): string | undefined {
   for (const value of values) {
@@ -873,7 +879,7 @@ async function importPersona(data: unknown, db: DB, overwriteId?: string | null)
   return { success: true, type: "marinara_persona" as const, id: result?.id, name: parsed.name };
 }
 
-// ── Lorebook ─────────────────────────────────
+// Lorebook
 
 async function importLorebook(data: unknown, db: DB, overwriteId?: string | null) {
   return importLorebookPayload(data, db, overwriteId);
@@ -1099,7 +1105,7 @@ async function importLorebookPayload(data: unknown, db: DB, overwriteId?: string
   }
 }
 
-// ── Preset ───────────────────────────────────
+// Preset
 
 async function importPreset(data: unknown, db: DB, overwriteId?: string | null) {
   const storage = createPromptsStorage(db);
@@ -1122,7 +1128,8 @@ async function importPreset(data: unknown, db: DB, overwriteId?: string | null) 
     gameStorySettings: parseGamePresetStorySettings(p.gameStorySettings ?? p.game_story_settings),
     variableGroups: safeParseJson(p.variableGroups, []),
     variableValues: safeParseJson(p.variableValues, {}),
-    parameters: {},
+    // Checked against the parameter schema; storage drops token limits.
+    parameters: parseStoredGenerationParameters(p.parameters) ?? {},
     wrapFormat: (p.wrapFormat as any) ?? "xml",
     scopedRegexMode: resolveScopedRegexMode(p.scopedRegexMode),
     author: String(p.author ?? ""),

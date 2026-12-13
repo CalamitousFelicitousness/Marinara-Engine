@@ -46,7 +46,10 @@ async function preparePage(page: Page, chatId?: string) {
 }
 
 // Casting lives on the speaking connection, so a persona row is added in the connection editor.
-test("personas share the connection's voice casting and assignment shape", async ({ page, request }, testInfo) => {
+test("personas share the connection's voice casting and assignment shape @desktop-only", async ({
+  page,
+  request,
+}, testInfo) => {
   const name = `Voice identity ${testInfo.project.name}`;
   const persona = await create(request, "/characters/personas", { name });
   const character = await create(request, "/characters", { data: { name } });

@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Linear message layout (chat-style rows)
-// ──────────────────────────────────────────────
 import type { ReactNode } from "react";
 import { User } from "lucide-react";
 import { cn } from "../../lib/utils";

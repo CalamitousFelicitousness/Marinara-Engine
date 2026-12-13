@@ -1,7 +1,5 @@
-// ──────────────────────────────────────────────
-// LLM Provider — OpenAI (& OAI-Compatible)
-// ──────────────────────────────────────────────
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../../utils/sha256.js";
+import { historyCacheBreakpointDepth } from "../history-cache-breakpoint.js";
 import {
   BaseLLMProvider,
   ASSISTANT_CONTINUATION_PROMPT,
@@ -294,6 +292,26 @@ export function isCustomGatewayReasoningModel(model: string): boolean {
 
 type ChatCompletionsWireMessage = Record<string, unknown> & { role?: unknown; content?: unknown };
 
+/**
+ * Marks the wire message that ends a history split by Recent History. A symbol key rides along through the wire shaping
+ * (spreads keep it) and is left out when the body is serialized, so the history cache breakpoint is placed on the
+ * message the endpoint actually gets, even after empty tool rounds are folded away.
+ */
+const HISTORY_CACHE_ANCHOR = Symbol("historyCacheAnchor");
+/**
+ * Set when a turn that ends the older history part was folded together with later text: how many of the folded turn's
+ * leading content parts belong to the older part. The cache breakpoint goes on the last of those, not the turn's end.
+ */
+const HISTORY_CACHE_ANCHOR_PARTS = Symbol("historyCacheAnchorParts");
+
+/** How many wire messages come after the marked end of the older history part, or undefined when none is marked. */
+function wireHistoryCacheBreakpointDepth(messages: ChatCompletionsWireMessage[]): number | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if ((messages[index] as Record<symbol, unknown>)[HISTORY_CACHE_ANCHOR] === true) return messages.length - 1 - index;
+  }
+  return undefined;
+}
+
 /** A message's content as content parts: a string becomes one text part, and an empty one none. */
 function wireContentParts(content: unknown): unknown[] {
   if (Array.isArray(content)) return content;
@@ -318,12 +336,35 @@ function alternateWireMessageRoles(messages: ChatCompletionsWireMessage[]): Chat
     const role = isSystem(message) && !result.every(isSystem) ? "user" : message.role;
     const previous = result.at(-1);
     if (previous && previous.role === role && mergeable(previous) && mergeable(message)) {
-      result[result.length - 1] = {
+      const before = previous as Record<symbol, unknown>;
+      const after = message as Record<symbol, unknown>;
+      const keepsBoundary = before[HISTORY_CACHE_ANCHOR] === true && after[HISTORY_CACHE_ANCHOR] !== true;
+      const merged: ChatCompletionsWireMessage = {
         ...previous,
         ...message,
         role,
-        content: joinWireContent(previous.content, message.content),
+        // Folding past the end of the older history part keeps the two as separate content parts, so the cache
+        // breakpoint can still sit at that end.
+        content: keepsBoundary
+          ? [...wireContentParts(previous.content), ...wireContentParts(message.content)]
+          : joinWireContent(previous.content, message.content),
       };
+      const folded = merged as Record<symbol, unknown>;
+      if (keepsBoundary) {
+        folded[HISTORY_CACHE_ANCHOR] = true;
+        folded[HISTORY_CACHE_ANCHOR_PARTS] =
+          typeof before[HISTORY_CACHE_ANCHOR_PARTS] === "number"
+            ? before[HISTORY_CACHE_ANCHOR_PARTS]
+            : wireContentParts(previous.content).length;
+      } else if (after[HISTORY_CACHE_ANCHOR] !== true) {
+        // Neither part ends the older history part where this turn ends.
+        delete folded[HISTORY_CACHE_ANCHOR];
+        delete folded[HISTORY_CACHE_ANCHOR_PARTS];
+      } else {
+        // The later message ends the older part, so the whole turn does.
+        delete folded[HISTORY_CACHE_ANCHOR_PARTS];
+      }
+      result[result.length - 1] = merged;
     } else {
       result.push({ ...message, role });
     }
@@ -459,9 +500,13 @@ function openRouterCacheFamily(model: string): OpenRouterCacheFamily {
 }
 
 /** The content with `mark` added to its last text part, or undefined when it has no text to mark. */
-function contentWithCacheBreakpoint(content: unknown, mark: Record<string, unknown>): unknown[] | undefined {
+function contentWithCacheBreakpoint(
+  content: unknown,
+  mark: Record<string, unknown>,
+  partLimit?: number,
+): unknown[] | undefined {
   const parts = wireContentParts(content);
-  for (let index = parts.length - 1; index >= 0; index--) {
+  for (let index = Math.min(parts.length, partLimit ?? parts.length) - 1; index >= 0; index--) {
     const part = parts[index];
     if (typeof part !== "object" || part === null) continue;
     const { type, text } = part as Record<string, unknown>;
@@ -506,7 +551,12 @@ function withOpenRouterCacheBreakpoints(
     return result;
   }
   const mark = (index: number) => {
-    const content = contentWithCacheBreakpoint(result[index]!.content, breakpoint);
+    const anchorParts = (result[index] as Record<symbol, unknown>)[HISTORY_CACHE_ANCHOR_PARTS];
+    const content = contentWithCacheBreakpoint(
+      result[index]!.content,
+      breakpoint,
+      typeof anchorParts === "number" ? anchorParts : undefined,
+    );
     if (content) result[index] = { ...result[index]!, content };
     return !!content;
   };
@@ -2022,7 +2072,11 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   /** Marks what OpenRouter caches for the model's family (see `openRouterCacheFamily`) when the connection caches. */
-  private applyOpenRouterPromptCaching(body: Record<string, unknown>, options: ChatOptions): void {
+  private applyOpenRouterPromptCaching(
+    body: Record<string, unknown>,
+    options: ChatOptions,
+    messages: ChatMessage[],
+  ): void {
     if (!this.isOpenRouterEndpoint() || !options.enableCaching) return;
     const family = openRouterCacheFamily(options.model);
     // Only Claude takes the 1-hour cache. Every mark of a request gets the same lifetime: Anthropic refuses a top-level
@@ -2040,7 +2094,10 @@ export class OpenAIProvider extends BaseLLMProvider {
         body.messages as ChatCompletionsWireMessage[],
         family,
         cacheControl,
-        normalizeCachingAtDepth(options.cachingAtDepth),
+        // A history split by Recent History caches up to the end of its older part, counted on the messages sent.
+        wireHistoryCacheBreakpointDepth(body.messages as ChatCompletionsWireMessage[]) ??
+          historyCacheBreakpointDepth(messages) ??
+          normalizeCachingAtDepth(options.cachingAtDepth),
       );
     }
     logger.debug("[OpenAI] Enabling OpenRouter prompt caching (%s) for model=%s", family, options.model);
@@ -2138,7 +2195,7 @@ export class OpenAIProvider extends BaseLLMProvider {
    */
   private formatToolCallId(id: string): string {
     if (this.providerKind !== "mistral" || /^[a-zA-Z0-9]{9}$/u.test(id)) return id;
-    return createHash("sha256").update(id).digest("hex").slice(0, 9);
+    return sha256Hex(id).slice(0, 9);
   }
 
   /**
@@ -2186,61 +2243,60 @@ export class OpenAIProvider extends BaseLLMProvider {
     return alternateWireMessageRoles(toolRoleSafeWireMessages(shaped));
   }
 
-  private formatMessages(messages: ChatMessage[], model?: string) {
+  private formatMessages(messages: ChatMessage[], model?: string): ChatCompletionsWireMessage[] {
     const devRole = model && this.usesDeveloperRole(model);
-    return messages
-      .filter((m) => {
-        const reasoningPayload =
-          m.role === "assistant" ? this.assistantReasoningPayload(m.providerMetadata, model) : {};
-        // Keep tool messages and assistant messages with tool_calls regardless of content
-        if (m.role === "tool") return true;
-        if (m.role === "assistant" && m.tool_calls?.length) return true;
-        if (Object.keys(reasoningPayload).length > 0) return true;
-        // Drop messages with no text or provider-native attachments.
-        return m.content?.trim() || m.images?.length || m.files?.length || m.media?.length;
-      })
-      .map((m) => {
-        const reasoningPayload =
-          m.role === "assistant"
-            ? this.assistantReasoningPayload(m.providerMetadata, model, !!m.tool_calls?.length)
-            : {};
-        if (m.role === "tool") {
-          return {
-            role: "tool" as const,
-            content: m.content,
-            tool_call_id: m.tool_call_id && this.formatToolCallId(m.tool_call_id),
-          };
+    const kept = messages.filter((m) => {
+      const reasoningPayload = m.role === "assistant" ? this.assistantReasoningPayload(m.providerMetadata, model) : {};
+      // Keep tool messages and assistant messages with tool_calls regardless of content
+      if (m.role === "tool") return true;
+      if (m.role === "assistant" && m.tool_calls?.length) return true;
+      if (Object.keys(reasoningPayload).length > 0) return true;
+      // Drop messages with no text or provider-native attachments.
+      return m.content?.trim() || m.images?.length || m.files?.length || m.media?.length;
+    });
+    const wire: ChatCompletionsWireMessage[] = kept.map((m) => {
+      const reasoningPayload =
+        m.role === "assistant" ? this.assistantReasoningPayload(m.providerMetadata, model, !!m.tool_calls?.length) : {};
+      if (m.role === "tool") {
+        return {
+          role: "tool" as const,
+          content: m.content,
+          tool_call_id: m.tool_call_id && this.formatToolCallId(m.tool_call_id),
+        };
+      }
+      if (m.role === "assistant" && m.tool_calls?.length) {
+        return {
+          role: "assistant" as const,
+          content: m.content || null,
+          tool_calls:
+            this.providerKind === "mistral"
+              ? m.tool_calls.map((toolCall) => ({ ...toolCall, id: this.formatToolCallId(toolCall.id) }))
+              : this.signedGeminiToolCalls(m.tool_calls, model, reasoningPayload),
+          ...reasoningPayload,
+        };
+      }
+      // Multimodal/file input: use content array format.
+      // Emit files and images before text (matching Anthropic and Google) so trailing
+      // text merged onto the last user turn (e.g. Conversation <Context>, post-history
+      // blocks, or <last_message> wrapping) does not change the KV prefix before the image.
+      if (m.images?.length || m.files?.length || m.media?.length) {
+        const parts: Array<Record<string, unknown>> = [
+          ...OpenAIProvider.openAIFileContentParts(m.files, "chat_completions"),
+        ];
+        for (const img of m.images ?? []) {
+          parts.push({ type: "image_url", image_url: { url: img } });
         }
-        if (m.role === "assistant" && m.tool_calls?.length) {
-          return {
-            role: "assistant" as const,
-            content: m.content || null,
-            tool_calls:
-              this.providerKind === "mistral"
-                ? m.tool_calls.map((toolCall) => ({ ...toolCall, id: this.formatToolCallId(toolCall.id) }))
-                : this.signedGeminiToolCalls(m.tool_calls, model, reasoningPayload),
-            ...reasoningPayload,
-          };
-        }
-        // Multimodal/file input: use content array format.
-        // Emit files and images before text (matching Anthropic and Google) so trailing
-        // text merged onto the last user turn (e.g. Conversation <Context>, post-history
-        // blocks, or <last_message> wrapping) does not change the KV prefix before the image.
-        if (m.images?.length || m.files?.length || m.media?.length) {
-          const parts: Array<Record<string, unknown>> = [
-            ...OpenAIProvider.openAIFileContentParts(m.files, "chat_completions"),
-          ];
-          for (const img of m.images ?? []) {
-            parts.push({ type: "image_url", image_url: { url: img } });
-          }
-          parts.push(...OpenAIProvider.openAIMediaContentParts(m.media));
-          if (m.content) parts.push({ type: "text", text: m.content });
-          return { role: m.role, content: parts };
-        }
-        // Map system → developer for newer OpenAI models
-        const role = m.role === "system" && devRole ? "developer" : m.role;
-        return { role, content: m.content, ...reasoningPayload };
-      });
+        parts.push(...OpenAIProvider.openAIMediaContentParts(m.media));
+        if (m.content) parts.push({ type: "text", text: m.content });
+        return { role: m.role, content: parts };
+      }
+      // Map system → developer for newer OpenAI models
+      const role = m.role === "system" && devRole ? "developer" : m.role;
+      return { role, content: m.content, ...reasoningPayload };
+    });
+    return wire.map((message, index) =>
+      kept[index]!.historyCacheBreakpoint ? { ...message, [HISTORY_CACHE_ANCHOR]: true } : message,
+    );
   }
 
   async *chat(messages: ChatMessage[], options: ChatOptions): AsyncGenerator<string, LLMUsage | void, unknown> {
@@ -2370,7 +2426,7 @@ export class OpenAIProvider extends BaseLLMProvider {
       this.applyChatCompletionsReasoning(body, options);
     }
 
-    this.applyOpenRouterPromptCaching(body, options);
+    this.applyOpenRouterPromptCaching(body, options, messages);
     this.applyServiceTier(body, options);
     this.applyCustomParameters(body, options);
     // Local chat templates may ignore reasoning_effort. Apply this after custom
@@ -2663,7 +2719,7 @@ export class OpenAIProvider extends BaseLLMProvider {
       this.applyChatCompletionsReasoning(body, options);
     }
 
-    this.applyOpenRouterPromptCaching(body, options);
+    this.applyOpenRouterPromptCaching(body, options, messages);
     this.applyServiceTier(body, options);
     this.applyCustomParameters(body, options);
     this.enforceLocalInferenceThinkingDisable(body, options, suppressModelParameters);
@@ -2747,7 +2803,7 @@ export class OpenAIProvider extends BaseLLMProvider {
       };
     }
 
-    // ── Streaming path: stream text tokens via onToken, collect tool calls ──
+    // Streaming path: stream text tokens via onToken, collect tool calls
     if (options.signal?.aborted) {
       await response.body?.cancel().catch(() => {});
       return { content: null, toolCalls: [], finishReason: "abort", usage: undefined };
@@ -2942,9 +2998,7 @@ export class OpenAIProvider extends BaseLLMProvider {
     };
   }
 
-  // ══════════════════════════════════════════════
   // OpenAI Responses API (/responses)
-  // ══════════════════════════════════════════════
 
   /**
    * Convert chat-completion-style messages into Responses API `input` items.
@@ -3079,7 +3133,7 @@ export class OpenAIProvider extends BaseLLMProvider {
   }
 
   private encryptedReasoningKey(item: Record<string, unknown>, model: string): string {
-    return createHash("sha256").update(model).update("\0").update(JSON.stringify(item)).digest("hex");
+    return sha256Hex(`${model}\0${JSON.stringify(item)}`);
   }
 
   /** Remove rejected payloads from this retry and later requests on the same provider/model. */

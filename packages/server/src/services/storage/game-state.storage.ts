@@ -1,7 +1,4 @@
-// ──────────────────────────────────────────────
-// Storage: Game State Snapshots
-// ──────────────────────────────────────────────
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../utils/sha256.js";
 import { eq, and, ne, asc, desc, inArray, lte } from "../../db/file-query.js";
 import type { DB } from "../../db/connection.js";
 import { gameStateSnapshots } from "../../db/schema/index.js";
@@ -31,7 +28,7 @@ export type GameStateVisibleAnchor = { messageId: string; swipeIndex: number };
 
 const MANUAL_OVERRIDE_FIELDS = ["date", "time", "location", "weather", "temperature"] as const;
 /** Tracker values whose Tracker Panel edits are recorded as a fingerprint, so the record stays small. */
-const MANUAL_EDIT_JSON_FIELDS = ["worldCustomFields", "presentCharacters", "personaStats"] as const;
+const MANUAL_EDIT_JSON_FIELDS = ["worldCustomFields", "presentCharacters", "personaStats", "personaPools"] as const;
 /** playerStats holds several trackers, so its edits are recorded per key (`playerStats.activeQuests`). */
 const PLAYER_STATS_EDIT_PREFIX = "playerStats.";
 
@@ -50,6 +47,7 @@ type GameStateUpdateFields = Partial<
     | "presentCharacters"
     | "playerStats"
     | "personaStats"
+    | "personaPools"
     | "fieldLocks"
     | "hiddenTrackerFields"
     | "rulesetLive"
@@ -72,6 +70,7 @@ type LockMigrationStateSource = {
   recentEvents?: unknown;
   playerStats?: unknown;
   personaStats?: unknown;
+  personaPools?: unknown;
   fieldLocks?: unknown;
   hiddenTrackerFields?: unknown;
   createdAt?: unknown;
@@ -115,10 +114,7 @@ function serializeManualOverrides(manualOverrides: Record<string, string> | null
 }
 
 function fingerprintTrackerValue(value: unknown) {
-  return createHash("sha256")
-    .update(JSON.stringify(value ?? null))
-    .digest("hex")
-    .slice(0, 16);
+  return sha256Hex(JSON.stringify(value ?? null)).slice(0, 16);
 }
 
 function storedPlayerStats(row: ManualEditSource | null | undefined): Record<string, unknown> {
@@ -179,6 +175,7 @@ function emptyGameStateRow(chatId: string): GameStateRow {
     recentEvents: "[]",
     playerStats: null,
     personaStats: null,
+    personaPools: null,
     manualOverrides: null,
     fieldLocks: null,
     hiddenTrackerFields: null,
@@ -248,6 +245,7 @@ function buildLockMigrationState(row: LockMigrationStateSource): GameState {
     recentEvents: parseSnapshotJson(row.recentEvents, []),
     playerStats: parseSnapshotJson(row.playerStats, null),
     personaStats: parseSnapshotJson(row.personaStats, null),
+    personaPools: parseSnapshotJson(row.personaPools, null),
     fieldLocks: parseTrackerFieldLocks(row.fieldLocks),
     hiddenTrackerFields: parseTrackerHiddenFields(row.hiddenTrackerFields),
     createdAt: typeof row.createdAt === "string" ? row.createdAt : now(),
@@ -570,6 +568,7 @@ export function createGameStateStorage(db: DB) {
         recentEvents: JSON.stringify(state.recentEvents),
         playerStats: playerStats ? JSON.stringify(playerStats) : null,
         personaStats: state.personaStats ? JSON.stringify(state.personaStats) : null,
+        personaPools: state.personaPools ? JSON.stringify(state.personaPools) : null,
       };
       await db.insert(gameStateSnapshots).values({
         id,
@@ -713,6 +712,11 @@ export function createGameStateStorage(db: DB) {
             ? JSON.parse(latest.personaStats)
             : latest.personaStats
           : null,
+        personaPools: latest?.personaPools
+          ? typeof latest.personaPools === "string"
+            ? JSON.parse(latest.personaPools)
+            : latest.personaPools
+          : null,
         fieldLocks: parseTrackerFieldLocks(latest?.fieldLocks),
         hiddenTrackerFields: parseTrackerHiddenFields(latest?.hiddenTrackerFields),
         rulesetLive: parseStoredRulesetLive(latest?.rulesetLive),
@@ -736,6 +740,7 @@ export function createGameStateStorage(db: DB) {
       if (fields.presentCharacters !== undefined) baseState.presentCharacters = fields.presentCharacters as any;
       if (fields.playerStats !== undefined) baseState.playerStats = fields.playerStats as any;
       if (fields.personaStats !== undefined) baseState.personaStats = fields.personaStats as any;
+      if (fields.personaPools !== undefined) baseState.personaPools = fields.personaPools as any;
       if (fields.fieldLocks !== undefined) {
         baseState.fieldLocks = normalizeTrackerFieldLocksForState(
           fields.fieldLocks,
@@ -772,6 +777,8 @@ export function createGameStateStorage(db: DB) {
         updates.playerStats = fields.playerStats ? JSON.stringify(fields.playerStats) : null;
       if (fields.personaStats !== undefined)
         updates.personaStats = fields.personaStats ? JSON.stringify(fields.personaStats) : null;
+      if (fields.personaPools !== undefined)
+        updates.personaPools = fields.personaPools ? JSON.stringify(fields.personaPools) : null;
       if (fields.hiddenTrackerFields !== undefined)
         updates.hiddenTrackerFields = serializeHiddenTrackerFields(fields.hiddenTrackerFields);
       if (fields.rulesetLive !== undefined) updates.rulesetLive = serializeRulesetLive(fields.rulesetLive);
@@ -796,6 +803,7 @@ export function createGameStateStorage(db: DB) {
           ...(fields.presentCharacters !== undefined ? { presentCharacters: fields.presentCharacters } : {}),
           ...(fields.playerStats !== undefined ? { playerStats: fields.playerStats } : {}),
           ...(fields.personaStats !== undefined ? { personaStats: fields.personaStats } : {}),
+          ...(fields.personaPools !== undefined ? { personaPools: fields.personaPools } : {}),
         });
         updates.fieldLocks = serializeFieldLocks(
           normalizeTrackerFieldLocksForState(fields.fieldLocks, incomingLockMigrationState),

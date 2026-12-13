@@ -1,15 +1,15 @@
-// ──────────────────────────────────────────────
 // Prompt Override Registry — barrel
 //
 // Per-domain entries live in registry/*.ts. This
 // file aggregates them into the lookup table.
-// ──────────────────────────────────────────────
 import type { PromptOverrideKeyDef } from "./types.js";
 
 import {
+  CHARACTERS_AVATAR_PORTRAIT,
   CHARACTERS_EMOJI_SHEET,
   CHARACTERS_GALLERY_BACKGROUND,
   CHARACTERS_LOREBOOK_COVER,
+  CHARACTERS_OUTFIT_PICTURE,
   CHARACTERS_REFERENCE_SHEET,
   CHARACTERS_STICKER_SHEET,
 } from "./registry/characters.js";
@@ -19,6 +19,7 @@ import {
   SPRITES_SINGLE_PORTRAIT,
   SPRITES_SINGLE_FULL_BODY,
   SPRITES_FULL_BODY_SHEET,
+  SPRITES_FULL_BODY_FRAMING,
 } from "./registry/sprites.js";
 import {
   GAME_NPC_PORTRAIT,
@@ -41,6 +42,8 @@ import {
 import { NOODLE_IMAGE_POST, NOODLE_TIMELINE_BASE, NOODLE_TIMELINE_VOICE } from "./registry/noodle.js";
 
 export const PROMPT_OVERRIDE_REGISTRY = [
+  CHARACTERS_AVATAR_PORTRAIT,
+  CHARACTERS_OUTFIT_PICTURE,
   CHARACTERS_REFERENCE_SHEET,
   CHARACTERS_GALLERY_BACKGROUND,
   CHARACTERS_STICKER_SHEET,
@@ -51,6 +54,7 @@ export const PROMPT_OVERRIDE_REGISTRY = [
   SPRITES_ANIMATED_PORTRAIT,
   SPRITES_SINGLE_FULL_BODY,
   SPRITES_FULL_BODY_SHEET,
+  SPRITES_FULL_BODY_FRAMING,
   GAME_NPC_PORTRAIT,
   GAME_BACKGROUND,
   MAPS_LOCATION_ARTWORK,
@@ -93,6 +97,8 @@ export function listPromptOverrideKeys(): string[] {
 
 // Re-export the typed key defs for direct import at call sites.
 export {
+  CHARACTERS_AVATAR_PORTRAIT,
+  CHARACTERS_OUTFIT_PICTURE,
   CHARACTERS_REFERENCE_SHEET,
   CHARACTERS_GALLERY_BACKGROUND,
   CHARACTERS_STICKER_SHEET,
@@ -103,6 +109,7 @@ export {
   SPRITES_ANIMATED_PORTRAIT,
   SPRITES_SINGLE_FULL_BODY,
   SPRITES_FULL_BODY_SHEET,
+  SPRITES_FULL_BODY_FRAMING,
   GAME_NPC_PORTRAIT,
   GAME_BACKGROUND,
   MAPS_LOCATION_ARTWORK,

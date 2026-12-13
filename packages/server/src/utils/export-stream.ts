@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32, createDeflateRaw } from "node:zlib";
@@ -9,7 +8,7 @@ export type JsonSlotPart =
 
 /** A unique object key marking where streamed parts go; place it directly before another key. */
 export function createJsonSlot(): string {
-  return `\u0000slot-${randomUUID()}`;
+  return `\u0000slot-${crypto.randomUUID()}`;
 }
 
 // A multiple of 3, so the base64 of consecutive slices joins into the base64 of the whole file.
@@ -209,7 +208,7 @@ export function uniqueExportName(used: Set<string>, stem: string, extension: str
 
 /** Stream one bulk export ZIP, reading each file only as it is written; repeated names get a number. */
 export function streamExportZip(
-  files: AsyncIterable<{ stem: string; extension: string; content: AsyncIterable<string> }>,
+  files: AsyncIterable<{ stem: string; extension: string; content: AsyncIterable<string | Buffer> }>,
 ): Readable {
   return toByteStream(
     streamZip(
@@ -223,6 +222,6 @@ export function streamExportZip(
   );
 }
 
-export async function* singleChunk(text: string) {
-  yield text;
+export async function* singleChunk(chunk: string | Buffer) {
+  yield chunk;
 }

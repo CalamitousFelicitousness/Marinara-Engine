@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // React Query: chat settings profiles (legacy hook/route names retain "ChatPreset")
-// ──────────────────────────────────────────────
 import { useIsMutating, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { advanceStarredProfileDraft } from "../lib/chat-setup-draft";
 import { useChatStore } from "../stores/chat.store";
@@ -10,10 +8,9 @@ import { chatPresetKeys } from "../lib/chat-keys";
 import { captureChatMetadataVersion, chatKeys, guardServerChatSnapshot, syncCachedChat } from "./use-chats";
 import type { Chat, ChatMode, ChatPreset, ChatPresetSettings } from "@marinara-engine/shared";
 
-export { chatPresetKeys } from "../lib/chat-keys";
-
-export function useChatPresets(mode?: ChatMode | null) {
+export function useChatPresets(mode?: ChatMode | null, options?: { enabled?: boolean }) {
   return useQuery({
+    enabled: options?.enabled ?? true,
     queryKey: chatPresetKeys.list(mode ?? null),
     queryFn: () => api.get<ChatPreset[]>(mode ? `/chat-presets?mode=${encodeURIComponent(mode)}` : "/chat-presets"),
     staleTime: 60_000,
@@ -110,17 +107,24 @@ export function useApplyChatPreset() {
       chatId,
       connectionId,
       keepPersona,
+      keepModel,
+      keepPromptPreset,
     }: {
       presetId: string;
       chatId: string;
       connectionId?: string | null;
       /** The user picked a persona for this chat, so it stays instead of the profile's. */
       keepPersona?: boolean;
+      /** The chat keeps its own Model and prompt preset (bulk apply from the chats list). */
+      keepModel?: boolean;
+      keepPromptPreset?: boolean;
       initialSetupProfile?: ChatPreset;
     }) =>
       api.post<Chat>(`/chat-presets/${presetId}/apply/${chatId}`, {
         ...(connectionId !== undefined && { connectionId }),
         ...(keepPersona && { keepPersona }),
+        ...(keepModel && { keepModel }),
+        ...(keepPromptPreset && { keepPromptPreset }),
       }),
     onMutate: ({ chatId }) => ({ metadataVersion: captureChatMetadataVersion(chatId) }),
     onSuccess: (data, variables, context) => {

@@ -1,11 +1,9 @@
-// ──────────────────────────────────────────────
 // Speaker-segment parsing for merged multi-character conversation replies.
 // A merged reply carries several characters' turns in one message, either as
 // <speaker name="Name">...</speaker> tags or as `Name: text` / `Name:\ntext` prefixes. The client
 // splits on these for the grouped display; the server splits on them to attribute
 // reactions to the exact part they were aimed at. Shared so the two sides can
 // never drift: a segment index stored by one is resolvable by the other.
-// ──────────────────────────────────────────────
 import { normalizeTextForMatch } from "./text-matching.js";
 import {
   formatSpeakerTag,
@@ -83,6 +81,45 @@ export function decodeEncodedSpeakerTags(value: string): string {
   }
 
   return result + value.slice(outputCursor);
+}
+
+/** One part of a Roleplay reply as it is drawn: a speaker's tagged dialogue, or the narration around it (null). */
+export interface RoleplaySpeakerPart {
+  speaker: string | null;
+  text: string;
+}
+
+/** An opening tag in either spelling (name in group 1 or 2) or a closing tag (neither group set). */
+function roleplaySpeakerTagRegex(): RegExp {
+  return new RegExp(`${speakerOpenTagRegex().source}|${speakerCloseTagRegex().source}`, "gi");
+}
+
+/**
+ * Split a Roleplay reply into its speaker-tag parts for display, closing the tags it left open (#10593): an
+ * opener while another tag is open closes that tag first, and a stray `</speaker>` with nothing open is dropped.
+ * `openSpeaker` continues a tag left open by the text before this piece, as when Markdown splits a reply into blocks;
+ * `openAtEnd` names the tag still open after it. Protect Markdown code first, since a tag inside code is text.
+ */
+export function splitRoleplaySpeakerParts(
+  text: string,
+  openSpeaker: string | null = null,
+): { parts: RoleplaySpeakerPart[]; openAtEnd: string | null } {
+  const parts: RoleplaySpeakerPart[] = [];
+  let speaker = openSpeaker;
+  let last = 0;
+  const push = (end: number) => {
+    if (end <= last) return;
+    const previous = parts[parts.length - 1];
+    if (previous && previous.speaker === speaker) previous.text += text.slice(last, end);
+    else parts.push({ speaker, text: text.slice(last, end) });
+  };
+  for (const match of text.matchAll(roleplaySpeakerTagRegex())) {
+    push(match.index);
+    last = match.index + match[0].length;
+    speaker = match[1] !== undefined || match[2] !== undefined ? speakerNameFromMatch(match) : null;
+  }
+  push(text.length);
+  return { parts, openAtEnd: speaker };
 }
 
 /**
@@ -283,6 +320,19 @@ export function groupConsecutiveSegments(segments: SpeakerSegment[]): GroupedSeg
  */
 export function splitGroupedSegmentDisplayLines(segment: GroupedSegment): string[] {
   return segment.lines.flatMap((chunk) => chunk.split(/\r?\n/)).filter((line) => line.trim().length > 0);
+}
+
+/**
+ * How many different speakers a grouped reply gives a reaction target: segments
+ * with a speaker and some text, counted by name. With one, a per-speaker picker
+ * adds nothing over the whole-message one, so the client keeps React on the bar.
+ */
+export function countReactableSpeakers(segments: readonly GroupedSegment[] | null | undefined): number {
+  const speakers = new Set<string>();
+  for (const segment of segments ?? []) {
+    if (segment.speaker && segment.lines.join("\n").trim()) speakers.add(normalizeTextForMatch(segment.speaker));
+  }
+  return speakers.size;
 }
 
 /**

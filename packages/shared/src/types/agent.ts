@@ -1,7 +1,3 @@
-// ──────────────────────────────────────────────
-// Agent System Types
-// ──────────────────────────────────────────────
-
 import { BUILT_IN_AGENT_MANIFESTS, replaceBuiltInAgentManifestRegistry } from "../features/agents/agent-registry.js";
 import type { BuiltInAgentManifest } from "../features/agents/agent-manifest.types.js";
 import type { AgentToolConfig, ToolDefinition } from "../features/function-calls/tool-definitions.js";
@@ -10,7 +6,21 @@ import type { ChatMode, ParameterTrace } from "./chat.js";
 import type { WrapFormat } from "./prompt.js";
 import type { WardrobeSpriteLink } from "../utils/wardrobe-sprites.js";
 import type { WardrobeOutfitChoice } from "../utils/wardrobe.js";
+
+/** The player's Wardrobe as Persona Stats sees it (#10465). Absent when the card has no outfit or Form. */
+export interface PersonaWardrobeChoices {
+  /** The card the user plays: a persona, or a character card used as the persona. */
+  id: string;
+  kind: "persona" | "character";
+  outfits: WardrobeOutfitChoice[];
+  outfitId: string | null;
+  /** The worn outfit is the card's soft default (#10170), not this chat's pick. */
+  outfitIsDefault: boolean;
+  forms: WardrobeOutfitChoice[];
+  formId: string | null;
+}
 import type { LorebookIncludeSource, MacroDecisionAnswers } from "../utils/macro-engine.js";
+import { isJsonRecord } from "../utils/json-record.js";
 
 /** When in the generation pipeline an agent runs. */
 export type AgentPhase =
@@ -114,21 +124,17 @@ export interface AgentPromptTemplateOption {
   description?: string;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 export function parseAgentSettingsRecord(value: unknown): Record<string, unknown> {
   if (!value) return {};
   if (typeof value === "string") {
     try {
       const parsed = JSON.parse(value);
-      return isRecord(parsed) ? parsed : {};
+      return isJsonRecord(parsed) ? parsed : {};
     } catch {
       return {};
     }
   }
-  return isRecord(value) ? value : {};
+  return isJsonRecord(value) ? value : {};
 }
 
 export const AGENT_CONFIG_DELETED_SETTING_KEY = "deletedFromLibrary";
@@ -172,14 +178,14 @@ function getUniquePromptTemplateId(id: string, usedIds: Set<string>): string {
 export function normalizeAgentPromptTemplateOptions(value: unknown): AgentPromptTemplateOption[] {
   const entries = Array.isArray(value)
     ? value
-    : isRecord(value)
-      ? Object.entries(value).map(([id, entry]) => (isRecord(entry) ? { ...entry, id } : entry))
+    : isJsonRecord(value)
+      ? Object.entries(value).map(([id, entry]) => (isJsonRecord(entry) ? { ...entry, id } : entry))
       : [];
   const usedIds = new Set<string>();
   const options: AgentPromptTemplateOption[] = [];
 
   for (const [index, entry] of entries.entries()) {
-    if (!isRecord(entry)) continue;
+    if (!isJsonRecord(entry)) continue;
     const promptTemplate =
       typeof entry.promptTemplate === "string"
         ? entry.promptTemplate
@@ -234,7 +240,7 @@ export function resolveDefaultAgentPromptTemplateId(settingsValue: unknown): str
 }
 
 export function normalizeAgentPromptTemplateSelectionMap(value: unknown): Record<string, string> {
-  if (!isRecord(value)) return {};
+  if (!isJsonRecord(value)) return {};
   const selections: Record<string, string> = {};
   for (const [agentType, promptTemplateId] of Object.entries(value)) {
     if (typeof promptTemplateId !== "string") continue;
@@ -451,6 +457,10 @@ export interface AgentContext {
   characterTrackerHistory?: import("./game-state.js").PresentCharacter[];
   /** Character Tracker fields switched off when this run started, for filtering tracker previous output (#10266). */
   characterTrackerFieldsOff?: readonly import("../features/agents/tracker-character-fields.js").CharacterTrackerField[];
+  personaStatsFieldSettings?: import("../features/agents/tracker-persona-fields.js").PersonaStatsFieldSettings;
+  /** Persona Stats is active and supplies live pools for this chat. */
+  personaPoolsLive?: boolean;
+  liveCharacterPoolKeys?: ReadonlySet<string>;
   /** User persona info */
   persona: {
     name: string;
@@ -468,6 +478,8 @@ export interface AgentContext {
     /** Sent instead of the card when the agent's Persona source is set to Public Face. */
     publicFace?: string;
     personaStats?: { enabled: boolean; bars: Array<{ name: string; value: number; max: number; color: string }> };
+    /** The persona's Wardrobe outfits and Forms and the worn ones, for Persona Stats changing them (#10465). */
+    wardrobe?: PersonaWardrobeChoices;
     rpgStats?: {
       enabled: boolean;
       attributes: Array<{ name: string; value: number }>;
@@ -846,7 +858,7 @@ export function setAgentLorebookContextMode(
 
 export function normalizeCustomAgentContextSources(settings: unknown): CustomAgentContextSources {
   const stored = parseAgentSettingsRecord(settings).contextSources;
-  if (!isRecord(stored)) return { ...DEFAULT_CUSTOM_AGENT_CONTEXT_SOURCES };
+  if (!isJsonRecord(stored)) return { ...DEFAULT_CUSTOM_AGENT_CONTEXT_SOURCES };
 
   const normalized = { ...DEFAULT_CUSTOM_AGENT_CONTEXT_SOURCES };
   for (const source of CUSTOM_AGENT_CONTEXT_SOURCE_IDS) {
@@ -861,7 +873,8 @@ export function getAgentContextSources(config: {
   settings: unknown;
 }): CustomAgentContextSources {
   const settings = parseAgentSettingsRecord(config.settings);
-  if (config.isCustomAgent || isRecord(settings.contextSources)) return normalizeCustomAgentContextSources(settings);
+  if (config.isCustomAgent || isJsonRecord(settings.contextSources))
+    return normalizeCustomAgentContextSources(settings);
   return {
     chatHistory: true,
     characters: true,

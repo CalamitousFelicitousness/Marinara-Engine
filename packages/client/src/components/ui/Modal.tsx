@@ -1,8 +1,6 @@
-// ──────────────────────────────────────────────
 // Reusable animated modal shell
 // Uses CSS animations instead of framer-motion to
 // avoid double-animation under React.StrictMode.
-// ──────────────────────────────────────────────
 import {
   useEffect,
   useLayoutEffect,
@@ -78,10 +76,10 @@ interface ModalProps {
   dragThrough?: boolean;
   /** Keep surrounding libraries interactive, without a backdrop or focus trap. */
   modeless?: boolean;
-  /** Always open on the omnibar's layer, above every other app overlay (app dialogs, even over a package screen). */
+  /** Open above the omnibar, floating UI Editor (+1) and screen picker (+2). */
   topLayer?: boolean;
-  /** Stacking: `default`; `omnibar` = the omnibar's layer (same as `topLayer`); `top` = one above the omnibar, for dialogs opened from inside it. */
-  layer?: "default" | "omnibar" | "top";
+  /** Stacking: `default`; `omnibar` = the omnibar's layer (same as `topLayer`); `top` = one above the omnibar, for dialogs opened from inside it; `app-dialog` also sits above the UI Editor. */
+  layer?: "default" | "omnibar" | "top" | "app-dialog";
   /** `blur` (default) dims and blurs; `dark` dims more, for image viewers; `solid` = `opaque`; `none` shows no backdrop (an outside tap still closes). */
   backdrop?: "blur" | "dark" | "solid" | "none";
 }
@@ -258,6 +256,8 @@ export function Modal({
       if (!modeless) {
         if (e.key !== "Escape" || closeDisabled) return;
         if (!overlayRegistrationRef.current?.isTopmost()) return;
+        // Consume Escape before the editor or screen behind this dialog hears it.
+        e.preventDefault();
         onClose();
         return;
       }
@@ -317,7 +317,8 @@ export function Modal({
       tracking = false;
       if (e.touches.length !== 1) return;
       const target = e.target as Element;
-      if (target.closest("input, textarea, select, [contenteditable='true']")) return;
+      // A control that owns its touch gesture (a reorder grip, #10468) is not the start of a pull.
+      if (target.closest("input, textarea, select, [contenteditable='true'], [data-sheet-gesture]")) return;
       // Only from the top: any scroller between the finger and the panel must be scrolled up.
       for (let el: Element | null = target; el && el !== panel; el = el.parentElement) if (el.scrollTop > 0) return;
       tracking = true;
@@ -394,7 +395,7 @@ export function Modal({
       aria-labelledby={labelledBy}
       data-chat-floating-panel={chatFloatingPanel ? "true" : undefined}
       data-component={dataComponent}
-      className={`mari-modal${backdrop === "solid" ? " mari-modal--opaque" : ""} fixed inset-x-0 overflow-clip top-[var(--mari-visual-viewport-offset-top,0px)] h-[var(--mari-visual-viewport-height,100dvh)] ${layer === "top" ? "z-[calc(var(--mari-layer-omnibar)+1)]" : overOmnibar || layer === "omnibar" ? "z-(--mari-layer-omnibar)" : "z-[10000]"} flex items-center justify-center ${sheet ? "max-sm:items-end max-sm:p-0! max-sm:pt-[calc(env(safe-area-inset-top)+2.5rem)]!" : ""} ${dragThrough || modeless || animating === "exit" ? "pointer-events-none" : ""} ${modeless ? "pt-16! sm:pl-[var(--dialog-left)]! sm:pr-[var(--dialog-right)]!" : ""} ${
+      className={`mari-modal${backdrop === "solid" ? " mari-modal--opaque" : ""} fixed inset-x-0 overflow-clip top-[var(--mari-visual-viewport-offset-top,0px)] h-[var(--mari-visual-viewport-height,100dvh)] ${layer === "app-dialog" ? "z-[calc(var(--mari-layer-omnibar)+3)]" : layer === "top" ? "z-[calc(var(--mari-layer-omnibar)+1)]" : overOmnibar || layer === "omnibar" ? "z-(--mari-layer-omnibar)" : "z-[10000]"} flex items-center justify-center ${sheet ? "max-sm:items-end max-sm:p-0! max-sm:pt-[calc(env(safe-area-inset-top)+2.5rem)]!" : ""} ${dragThrough || modeless || animating === "exit" ? "pointer-events-none" : ""} ${modeless ? "pt-16! sm:pl-[var(--dialog-left)]! sm:pr-[var(--dialog-right)]!" : ""} ${
         mobileFullscreen
           ? "p-0 sm:p-4 sm:pl-[max(1rem,var(--mari-safe-area-inset-left))] sm:pr-[max(1rem,var(--mari-safe-area-inset-right))]"
           : "p-3 max-md:pt-[max(0.75rem,env(safe-area-inset-top))] max-md:pb-[max(0.75rem,var(--mari-safe-area-inset-bottom,env(safe-area-inset-bottom)))] sm:p-4 sm:pl-[max(1rem,var(--mari-safe-area-inset-left))] sm:pr-[max(1rem,var(--mari-safe-area-inset-right))]"

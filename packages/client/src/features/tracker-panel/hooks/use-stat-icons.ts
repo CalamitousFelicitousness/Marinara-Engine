@@ -24,12 +24,18 @@ interface ResolvedStatIcon {
 }
 
 export interface StatIconLookup {
-  resolvePersonaStatIcon: (statName: string, occurrence: number) => ResolvedStatIcon;
-  setPersonaStatIcon: (statName: string, occurrence: number, icon: SupportedStatIcon | null | undefined) => void;
+  resolvePersonaStatIcon: (statName: string, occurrence: number, group?: "pools") => ResolvedStatIcon;
+  setPersonaStatIcon: (
+    statName: string,
+    occurrence: number,
+    icon: SupportedStatIcon | null | undefined,
+    group?: "pools",
+  ) => void;
   remapPersonaStatIcons: (
     previousStats: CharacterStat[],
     nextStats: CharacterStat[],
     previousIndexForNext: (nextIndex: number) => number | undefined,
+    group?: "pools",
   ) => void;
   resolveCharacterStatIcon: (
     character: PresentCharacter,
@@ -108,6 +114,11 @@ function resolveOwnerAssignments(overrides: Record<string, TrackerStatIconAssign
     }
   }
   return { owner: owners.primary, assignments: [] };
+}
+
+/** Persona pools keep their own icon bucket, apart from the persona's stats. */
+function personaStatOwner(personaOwner: string | null, group?: "pools"): string | null {
+  return group === "pools" && personaOwner ? `${personaOwner}:pools` : personaOwner;
 }
 
 export function useStatIcons({
@@ -242,39 +253,39 @@ export function useStatIcons({
 
   return useMemo<StatIconLookup>(
     () => ({
-      resolvePersonaStatIcon: (statName, occurrence) => {
-        const { getWritableOverrides: readOverrides, personaOwner } = latest.current;
-        const writableOverrides = readOverrides();
-        const value = personaOwner
-          ? resolveStatIconAssignment(writableOverrides[personaOwner] ?? [], statName, occurrence)
+      resolvePersonaStatIcon: (statName, occurrence, group) => {
+        const owner = personaStatOwner(latest.current.personaOwner, group);
+        const writableOverrides = latest.current.getWritableOverrides();
+        const value = owner
+          ? resolveStatIconAssignment(writableOverrides[owner] ?? [], statName, occurrence)
           : undefined;
         const fallback = resolveStatIconAssignment(latest.current.personaProfileIcons, statName, occurrence) ?? null;
         return { value, displayIcon: value === undefined ? fallback : value };
       },
-      setPersonaStatIcon: (statName, occurrence, icon) => {
-        const personaOwner = latest.current.personaOwner;
-        if (!personaOwner) return;
+      setPersonaStatIcon: (statName, occurrence, icon, group) => {
+        const owner = personaStatOwner(latest.current.personaOwner, group);
+        if (!owner) return;
         latest.current.persistOwner((currentOverrides) => {
           const nextOverrides = { ...currentOverrides };
-          const assignments = setStatIconAssignment(currentOverrides[personaOwner] ?? [], statName, occurrence, icon);
-          if (assignments.length > 0) nextOverrides[personaOwner] = assignments;
-          else delete nextOverrides[personaOwner];
+          const assignments = setStatIconAssignment(currentOverrides[owner] ?? [], statName, occurrence, icon);
+          if (assignments.length > 0) nextOverrides[owner] = assignments;
+          else delete nextOverrides[owner];
           return nextOverrides;
         });
       },
-      remapPersonaStatIcons: (previousStats, nextStats, previousIndexForNext) => {
-        const personaOwner = latest.current.personaOwner;
-        if (!personaOwner) return;
+      remapPersonaStatIcons: (previousStats, nextStats, previousIndexForNext, group) => {
+        const owner = personaStatOwner(latest.current.personaOwner, group);
+        if (!owner) return;
         latest.current.persistOwner((currentOverrides) => {
           const nextOverrides = { ...currentOverrides };
           const assignments = remapStatIconAssignments(
-            currentOverrides[personaOwner] ?? [],
+            currentOverrides[owner] ?? [],
             previousStats,
             nextStats,
             previousIndexForNext,
           );
-          if (assignments.length > 0) nextOverrides[personaOwner] = assignments;
-          else delete nextOverrides[personaOwner];
+          if (assignments.length > 0) nextOverrides[owner] = assignments;
+          else delete nextOverrides[owner];
           return nextOverrides;
         });
       },

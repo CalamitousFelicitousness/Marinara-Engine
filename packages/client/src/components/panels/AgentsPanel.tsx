@@ -1,15 +1,10 @@
 import { useLibraryFolderDrag } from "../../hooks/use-library-folder-drag";
 import { useLibraryOrder } from "../../hooks/use-library-order";
-// ──────────────────────────────────────────────
-// Panel: Agents
-// ──────────────────────────────────────────────
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import {
   Sparkles,
   Copy,
   Plus,
-  ChevronDown,
-  ChevronRight,
   Trash2,
   PenLine,
   Radar,
@@ -31,9 +26,9 @@ import {
   MessageSquare,
   SlidersHorizontal,
   FolderInput,
-  FolderPlus,
 } from "lucide-react";
 import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import { NeedsModelChip, agentModelNeed } from "../connections/NeedsModelChip";
 import { useUIStore, type ResourcePanelSort } from "../../stores/ui.store";
 import {
@@ -61,6 +56,7 @@ import {
   useUninstallCapabilityPackage,
 } from "../../hooks/use-capability-packages";
 import {
+  isJsonRecord,
   BUILT_IN_AGENTS,
   DEFAULT_AGENT_TOOLS,
   communityRulesetId,
@@ -89,10 +85,9 @@ import {
   promptMoveToFolder,
   promptNewFolderName,
   promptNewSubfolderName,
-  showChoiceDialog,
   showConfirmDialog,
 } from "../../lib/app-dialogs";
-import { folderTree, MAX_FOLDER_DEPTH, nestFolders } from "../../lib/folder-tree";
+import { folderTree, nestFolders } from "../../lib/folder-tree";
 import { cn } from "../../lib/utils";
 import { usePanelListColumns } from "../layout/panel-layout";
 import { notifyDecisionImport } from "../../lib/decision-import-notice";
@@ -114,7 +109,10 @@ import {
   readTextFilesFromFileList,
   type FolderPackageImportEntry,
 } from "../../lib/folder-package-transfer";
-import { isZipFile, readTextFilesFromZip } from "../../lib/read-zip-text";
+import { formatZipReadError, isZipFile, readTextFilesFromZip } from "../../lib/read-zip-text";
+import { ImportFileModal, type ImportFileResult } from "../modals/ImportFileModal";
+import { ImportExportModal } from "../modals/ImportExportModal";
+import { SHEET_BUTTON_SECONDARY } from "../ui/neutral-surface-styles";
 import { SelectionActionBar } from "../ui/SelectionActionBar";
 import {
   useCreateLibraryFolder,
@@ -124,9 +122,9 @@ import {
   useUpdateLibraryFolder,
   type LibraryFolder,
 } from "../../hooks/use-library-folders";
-import { handleFolderRenameKeyDown, useFolderRenameGesture } from "../../hooks/use-folder-rename-gesture";
 import { SmoothFolderContent } from "../ui/SmoothFolderContent";
 import { buildFolderCollapseActions, LibraryToolbar, useFolderExpansion } from "../ui/LibraryToolbar";
+import { LibraryFolderHeader } from "../ui/LibraryFolderHeader";
 import { AgentArtwork } from "../agents/AgentArtwork";
 import { AgentModelMeta } from "../agents/AgentModelMeta";
 import { AgentModeFilter, type AgentModeFilterValue } from "../agents/AgentModeFilter";
@@ -169,13 +167,16 @@ const STORE_SECTION_ICONS: Record<OrganizerSectionId, ReactNode> = {
 import { useChatStore } from "../../stores/chat.store";
 import { requestChatSettingsSectionOpen } from "../../lib/chat-floating-ui-events";
 import { confirmEditorLeave } from "../../lib/editor-leave";
+import { readBlobAsDataUrl } from "../../lib/read-file";
 import { useUpdateChatMetadata } from "../../hooks/use-chats";
 import { useConnections } from "../../hooks/use-connections";
 import { useAsideOpener } from "../../hooks/use-panel-aside";
 import { parseChatMetadata } from "../../lib/chat-display";
 import { Checkbox } from "../ui/Checkbox";
 import { Select } from "../ui/Select";
+import { PanelSection } from "../ui/PanelSection";
 import { PanelVirtualList } from "./PanelVirtualList";
+import { COARSE_POINTER_QUERY, PHONE_LAYOUT_QUERY, useMatchMedia } from "../../hooks/use-match-media";
 
 type JsonRecord = Record<string, unknown>;
 type NormalizedAgentImport = NonNullable<ReturnType<typeof normalizeAgentImportEntry>>;
@@ -200,10 +201,6 @@ type PendingRulesetImport = {
 };
 const AGENT_GRADIENT_SURFACE =
   "mari-panel-gradient-surface mari-panel-gradient--agents text-[var(--mari-panel-gradient-text)]";
-
-function isJsonRecord(value: unknown): value is JsonRecord {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function parseAgentSettings(value: unknown): JsonRecord {
   if (isJsonRecord(value)) return value;
@@ -240,31 +237,6 @@ function serializeAgentConfig(agent: AgentConfigRow): AgentTransferConfig {
     settings,
     ...(resultType ? { resultType } : {}),
   };
-}
-
-function useTouchSafeAgentDragMode() {
-  const readTouchSafeMode = useCallback(() => {
-    if (typeof window === "undefined") return false;
-    return window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(max-width: 767px)").matches;
-  }, []);
-  const [touchSafeMode, setTouchSafeMode] = useState(readTouchSafeMode);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const coarsePointerQuery = window.matchMedia("(pointer: coarse)");
-    const mobileViewportQuery = window.matchMedia("(max-width: 767px)");
-    const update = () => setTouchSafeMode(readTouchSafeMode());
-
-    update();
-    coarsePointerQuery.addEventListener("change", update);
-    mobileViewportQuery.addEventListener("change", update);
-    return () => {
-      coarsePointerQuery.removeEventListener("change", update);
-      mobileViewportQuery.removeEventListener("change", update);
-    };
-  }, [readTouchSafeMode]);
-
-  return touchSafeMode;
 }
 
 function createBuiltInAgentConfigRow(
@@ -372,6 +344,9 @@ export function AgentsPanel() {
   const imageTargetAgentIdRef = useRef<string | null>(null);
   const [agentImportError, setAgentImportError] = useState<string | null>(null);
   const [agentImportSuccess, setAgentImportSuccess] = useState<string | null>(null);
+  const [agentImportModalOpen, setAgentImportModalOpen] = useState(false);
+  const [agentImportLoading, setAgentImportLoading] = useState(false);
+  const [agentImportExportOpen, setAgentImportExportOpen] = useState(false);
   const [pendingAgentImport, setPendingAgentImport] = useState<PendingAgentImport | null>(null);
   const [pendingRulesetImport, setPendingRulesetImport] = useState<PendingRulesetImport | null>(null);
   const [rulesetImportFailure, setRulesetImportFailure] = useState<string | null>(null);
@@ -382,12 +357,11 @@ export function AgentsPanel() {
   const [selectedAgentIds, setSelectedAgentIds] = useState<Set<string>>(new Set());
   const [exportingSelected, setExportingSelected] = useState(false);
   const [movingSelected, setMovingSelected] = useState(false);
-  const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
-  const [editFolderName, setEditFolderName] = useState("");
   const [draggedAgentId, setDraggedAgentId] = useState<string | null>(null);
   const suppressAgentClickRef = useRef(false);
-  const handleFolderRenameGesture = useFolderRenameGesture();
-  const touchSafeAgentDragMode = useTouchSafeAgentDragMode();
+  const coarsePointer = useMatchMedia(COARSE_POINTER_QUERY);
+  const phoneLayout = useMatchMedia(PHONE_LAYOUT_QUERY);
+  const touchSafeAgentDragMode = coarsePointer || phoneLayout;
   const nativeAgentDragEnabled = !touchSafeAgentDragMode;
   const agentImportsEnabled = agentImportPolicy?.enabled === true;
   const agentImportsDisabledHelp = localizeUi("settings.agentImports.enableFirst");
@@ -405,23 +379,13 @@ export function AgentsPanel() {
     [agentImportsDisabledHelp, agentImportsEnabled],
   );
 
-  const chooseAgentImportSource = useCallback(async () => {
+  const chooseAgentImportSource = useCallback(() => {
     if (!agentImportsEnabled) {
       openAgentImportPicker("file");
       return;
     }
-
-    const source = await showChoiceDialog({
-      title: localizeUi("ui.panels.agentspanel.importAgents"),
-      message: localizeUi("ui.panels.agentspanel.chooseAgentFilesOrFolder"),
-      choices: [
-        { key: "file", label: localizeUi("ui.panels.gameassetssettings.chooseFiles"), tone: "accent" },
-        { key: "folder", label: localizeUi("ui.chat.musicdjsetupfields.chooseFolder"), tone: "accent" },
-        { key: "ruleset", label: localizeUi("game.ruleset.import.choice"), tone: "accent" },
-      ],
-    });
-    if (source === "file" || source === "folder" || source === "ruleset") openAgentImportPicker(source);
-  }, [agentImportsEnabled, localizeUi, openAgentImportPicker]);
+    setAgentImportModalOpen(true);
+  }, [agentImportsEnabled, openAgentImportPicker]);
 
   const agentConfigRows = useMemo(() => (agentConfigs ?? []) as AgentConfigRow[], [agentConfigs]);
   const availableBuiltInAgents = useMemo(() => {
@@ -509,7 +473,7 @@ export function AgentsPanel() {
       try {
         await updateChatMetadata.mutateAsync({ id: chat.id, activeAgentIds: next });
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : localizeUi("ui.panels.agentspanel.removeFromChatFailed"));
+        toastError(error, localizeUi("ui.panels.agentspanel.removeFromChatFailed"));
         return;
       }
       toast.success(localizeUi("commandCenter.actions.removedFromChat", { name: agent.name }), {
@@ -715,9 +679,7 @@ export function AgentsPanel() {
       await uninstallCapabilityPackage.mutateAsync(packageId);
       toast.success(localizeUi("ui.agents.agentcatalogview.value1Uninstalled", { value1: name }));
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.agents.agentcatalogview.agentUninstallFailed"),
-      );
+      toastError(error, localizeUi("ui.agents.agentcatalogview.agentUninstallFailed"));
     }
   };
 
@@ -757,12 +719,11 @@ export function AgentsPanel() {
           toast.success(localizeUi("ui.agents.agentcatalogview.value1Uninstalled", { value1: name }));
         }
       } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : packageId
-              ? localizeUi("ui.agents.agentcatalogview.agentUninstallFailed")
-              : localizeUi("ui.panels.agentspanel.failedToDeleteValue1AgentValue2", { value1: 1, value2: "" }),
+        toastError(
+          error,
+          packageId
+            ? localizeUi("ui.agents.agentcatalogview.agentUninstallFailed")
+            : localizeUi("ui.panels.agentspanel.failedToDeleteValue1AgentValue2", { value1: 1, value2: "" }),
         );
       }
     },
@@ -801,7 +762,7 @@ export function AgentsPanel() {
           exitSelectionMode();
         }
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : localizeUi("ui.folders.moveFailed"));
+        toastError(error, localizeUi("ui.folders.moveFailed"));
       }
     } finally {
       setMovingSelected(false);
@@ -879,16 +840,6 @@ export function AgentsPanel() {
     });
   };
 
-  const handleRenameFolder = useCallback(
-    (folderId: string) => {
-      const name = editFolderName.trim();
-      if (name) updateAgentFolder.mutate({ id: folderId, name });
-      setEditingFolderId(null);
-      setEditFolderName("");
-    },
-    [editFolderName, updateAgentFolder],
-  );
-
   const handleAgentDrop = useCallback(
     (folderId: string | null, agentIds?: string[]) => {
       if (!draggedAgentId) return;
@@ -962,7 +913,7 @@ export function AgentsPanel() {
             }),
           );
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : localizeUi("ui.panels.agentspanel.failedToExportAgents"));
+        toastError(error, localizeUi("ui.panels.agentspanel.failedToExportAgents"));
       } finally {
         setExportingSelected(false);
       }
@@ -985,7 +936,7 @@ export function AgentsPanel() {
         toast.success(localizeUi("ui.panels.agentspanel.copiedValue1", { value1: getAgentLibraryDisplayName(agent) }));
         if (createdId) openAgentDetail(createdId);
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : localizeUi("ui.panels.agentspanel.failedToCopyAgent"));
+        toastError(error, localizeUi("ui.panels.agentspanel.failedToCopyAgent"));
       }
     },
     [builtInAgentIds, capabilityAgentRegistryReady, createAgent, openAgentDetail, localizeUi, packageIdByAgentType],
@@ -1135,59 +1086,135 @@ export function AgentsPanel() {
     });
   }, []);
 
-  const handleImportAgents = useCallback(
-    async (event: ChangeEvent<HTMLInputElement>) => {
+  const processRulesetFilesRef = useRef<(files: File[]) => Promise<void>>(async () => undefined);
+
+  const processAgentFiles = useCallback(
+    async (files: File[]): Promise<ImportFileResult[] | void> => {
       setAgentImportError(null);
       setAgentImportSuccess(null);
-      const file = event.target.files?.[0];
-      if (!file) return;
+      if (files.length === 0) return;
       if (!agentImportsEnabled) {
         setAgentImportError(agentImportsDisabledHelp);
-        event.target.value = "";
-        return;
+        return [{ filename: files[0]!.name, success: false, message: agentImportsDisabledHelp }];
       }
 
+      setAgentImportLoading(true);
       try {
-        const entries = isZipFile(file)
-          ? await (async () => {
-              const files = await readTextFilesFromZip(file);
-              const agents = collectFolderPackageEntries(files, {
-                rootFilenames: ["marinara-agents.json", "marinara-agent.json"],
-                collectionKeys: ["agents"],
-              });
-              const functions = collectFolderPackageEntries(files, {
-                rootFilenames: ["marinara-agents.json", "marinara-agent.json", "marinara-functions.json"],
-                collectionKeys: ["functions", "customTools", "tools"],
-              });
-              return {
-                agents,
-                skippedFunctionCount: countSkippedAgentImportFunctions(agents, functions),
-              };
-            })()
-          : await (async () => {
-              const parsed = JSON.parse(await file.text());
-              // A Game Mode ruleset or its language pack is imported as a ruleset, never read for agents.
-              if (isRulesetPackageFile(parsed)) throw new Error(localizeUi("game.ruleset.import.useRulesetImport"));
-              if (isRulesetLocalePackFile(parsed))
-                throw new Error(localizeUi("game.ruleset.import.packUseRulesetImport"));
-              return {
-                agents: getAgentImportEntries(parsed).map((raw): FolderPackageImportEntry => ({
-                  raw,
-                  path: file.name,
-                  basePath: "",
-                  resolveTextFile: () => null,
-                })),
-                skippedFunctionCount: getFolderImportEntries(parsed, ["functions", "customTools", "tools"]).length,
-              };
-            })();
-        prepareAgentEntries(entries.agents, "file", entries.skippedFunctionCount);
-      } catch (error) {
-        setAgentImportError(error instanceof Error ? error.message : "Failed to import agents");
-      }
+        const allAgents: FolderPackageImportEntry[] = [];
+        let totalSkippedFunctions = 0;
+        const errors: ImportFileResult[] = [];
+        const rulesetFiles: File[] = [];
 
-      event.target.value = "";
+        for (const file of files) {
+          try {
+            if (!isZipFile(file)) {
+              const parsed = JSON.parse(await file.text());
+              if (
+                isRulesetPackageFile(parsed) ||
+                isRulesetLocalePackFile(parsed) ||
+                parseRulesetDefinition(parsed).ok
+              ) {
+                rulesetFiles.push(file);
+                continue;
+              }
+              const entries = getAgentImportEntries(parsed).map((raw): FolderPackageImportEntry => ({
+                raw,
+                path: file.name,
+                basePath: "",
+                resolveTextFile: () => null,
+              }));
+              if (entries.length === 0) {
+                errors.push({
+                  filename: file.name,
+                  success: false,
+                  message: localizeUi("ui.panels.agentspanel.noAgentsFound"),
+                });
+                continue;
+              }
+              allAgents.push(...entries);
+              totalSkippedFunctions += getFolderImportEntries(parsed, ["functions", "customTools", "tools"]).length;
+              continue;
+            }
+
+            const zipFiles = await readTextFilesFromZip(file);
+            const agents = collectFolderPackageEntries(zipFiles, {
+              rootFilenames: ["marinara-agents.json", "marinara-agent.json"],
+              collectionKeys: ["agents"],
+            });
+            if (agents.length === 0) {
+              errors.push({
+                filename: file.name,
+                success: false,
+                message: localizeUi("ui.panels.agentspanel.noAgentsFound"),
+              });
+              continue;
+            }
+            const functions = collectFolderPackageEntries(zipFiles, {
+              rootFilenames: ["marinara-agents.json", "marinara-agent.json", "marinara-functions.json"],
+              collectionKeys: ["functions", "customTools", "tools"],
+            });
+            allAgents.push(...agents);
+            totalSkippedFunctions += countSkippedAgentImportFunctions(agents, functions);
+          } catch (error) {
+            const message = isZipFile(file)
+              ? formatZipReadError(error, localizeUi)
+              : error instanceof Error
+                ? error.message
+                : localizeUi("ui.modals.importcharactermodal.importFailed");
+            errors.push({ filename: file.name, success: false, message });
+          }
+        }
+
+        if (rulesetFiles.length > 0 && allAgents.length === 0 && errors.length === 0) {
+          setAgentImportModalOpen(false);
+          await processRulesetFilesRef.current(rulesetFiles);
+          return;
+        }
+
+        if (rulesetFiles.length > 0) {
+          errors.push({
+            filename: rulesetFiles.map((file) => file.name).join(", "),
+            success: false,
+            message: localizeUi("ui.panels.agentspanel.rulesetMixedSkipped", { count: rulesetFiles.length }),
+          });
+        }
+
+        const hasValidAgent = allAgents.some((entry) => Boolean(normalizeAgentImportEntry(entry.raw)));
+        if (hasValidAgent) {
+          setAgentImportModalOpen(false);
+          prepareAgentEntries(allAgents, "file", totalSkippedFunctions);
+          if (errors.length > 0) {
+            setAgentImportError(errors.map((err) => `${err.filename}: ${err.message}`).join(" "));
+          }
+          return;
+        }
+
+        if (errors.length === 0) {
+          errors.push({
+            filename: files[0]!.name,
+            success: false,
+            message: localizeUi("ui.panels.agentspanel.noValidAgentsFound"),
+          });
+        }
+        return errors;
+      } finally {
+        setAgentImportLoading(false);
+      }
     },
     [agentImportsDisabledHelp, agentImportsEnabled, localizeUi, prepareAgentEntries],
+  );
+
+  const handleImportAgents = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(event.target.files ?? []);
+      event.target.value = "";
+      if (files.length === 0) return;
+      const results = await processAgentFiles(files);
+      if (results && results[0] && !results[0].success) {
+        setAgentImportError(results[0].message);
+      }
+    },
+    [processAgentFiles],
   );
 
   const handleImportAgentFolder = useCallback(
@@ -1221,12 +1248,10 @@ export function AgentsPanel() {
 
   // A ruleset is parsed with the SAME shared parser the server stores it through, so a file that
   // cannot work is refused here, with the author's own issues, before anything is sent.
-  const handleRulesetFileSelected = useCallback(
-    async (event: ChangeEvent<HTMLInputElement>) => {
+  const processRulesetFiles = useCallback(
+    async (files: File[]) => {
       setAgentImportError(null);
       setAgentImportSuccess(null);
-      const files = Array.from(event.target.files ?? []);
-      event.target.value = "";
       if (!files.length) return;
       if (!agentImportsEnabled) {
         setAgentImportError(agentImportsDisabledHelp);
@@ -1336,6 +1361,16 @@ export function AgentsPanel() {
     },
     [agentImportsDisabledHelp, agentImportsEnabled, localizeUi],
   );
+  processRulesetFilesRef.current = processRulesetFiles;
+
+  const handleRulesetFileSelected = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(event.target.files ?? []);
+      event.target.value = "";
+      await processRulesetFiles(files);
+    },
+    [processRulesetFiles],
+  );
 
   const handleConfirmRulesetImport = useCallback(async () => {
     const pending = pendingRulesetImport;
@@ -1393,7 +1428,7 @@ export function AgentsPanel() {
             ? Number(error.payload.games) || 0
             : null;
         if (inUse === null) {
-          toast.error(error instanceof Error ? error.message : localizeUi("game.ruleset.remove.failed"));
+          toastError(error, localizeUi("game.ruleset.remove.failed"));
           return;
         }
         const forced = await showConfirmDialog({
@@ -1406,7 +1441,7 @@ export function AgentsPanel() {
         try {
           await remove(true);
         } catch (retryError) {
-          toast.error(retryError instanceof Error ? retryError.message : localizeUi("game.ruleset.remove.failed"));
+          toastError(retryError, localizeUi("game.ruleset.remove.failed"));
         }
       }
     },
@@ -1526,30 +1561,22 @@ export function AgentsPanel() {
         return;
       }
 
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const image = typeof reader.result === "string" ? reader.result : "";
-        if (!image) {
-          toast.error(localizeUi("ui.panels.agentspanel.couldNotReadThatImage"));
-          return;
-        }
-
-        try {
-          await uploadAgentImage.mutateAsync({ id: agentId, image });
-          toast.success(localizeUi("ui.panels.agentspanel.agentPictureUpdated"));
-        } catch (error) {
-          toast.error(
-            error instanceof Error ? error.message : localizeUi("ui.panels.agentspanel.failedToUploadAgentPicture"),
-          );
-        } finally {
+      void readBlobAsDataUrl(file).then(
+        async (image) => {
+          try {
+            await uploadAgentImage.mutateAsync({ id: agentId, image });
+            toast.success(localizeUi("ui.panels.agentspanel.agentPictureUpdated"));
+          } catch (error) {
+            toastError(error, localizeUi("ui.panels.agentspanel.failedToUploadAgentPicture"));
+          } finally {
+            imageTargetAgentIdRef.current = null;
+          }
+        },
+        () => {
           imageTargetAgentIdRef.current = null;
-        }
-      };
-      reader.onerror = () => {
-        imageTargetAgentIdRef.current = null;
-        toast.error(localizeUi("ui.panels.agentspanel.couldNotReadThatImage"));
-      };
-      reader.readAsDataURL(file);
+          toast.error(localizeUi("ui.panels.agentspanel.couldNotReadThatImage"));
+        },
+      );
     },
     [uploadAgentImage, localizeUi],
   );
@@ -1570,7 +1597,6 @@ export function AgentsPanel() {
     if (agentFilterActive && matches === 0) return null;
     const folderCount = agentFilterActive ? matches : subtreeIds.size;
     const subfolders = agentFolderTree.childrenOf(folder.id);
-    const isEditing = editingFolderId === folder.id;
     const folderAgents = manualOrder.orderItems(
       sortBasicPanelItems(
         folder.itemIds
@@ -1602,124 +1628,18 @@ export function AgentsPanel() {
         }}
         className="flex flex-col rounded-lg transition-colors"
       >
-        <div
-          data-drag-surface
-          role="button"
-          tabIndex={0}
-          aria-expanded={isExpanded}
-          aria-label={localizeUi("ui.panels.agentspanel.value1FolderValue2DoubleTapOrPressF2To", {
-            value1: isExpanded
-              ? localizeUi("ui.panels.ttsconfigcard.collapse")
-              : localizeUi("ui.panels.ttsconfigcard.expand"),
-            value2: folder.name,
-          })}
-          title={localizeUi("ui.panels.backgroundpicker.doubleClickDoubleTapOrPressF2ToRename")}
-          className="group relative flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 transition-all hover:bg-[var(--sidebar-accent)]/40 max-md:pr-28 [@media(pointer:coarse)]:pr-28"
-          onClick={(event) =>
-            handleFolderRenameGesture(folder.id, event, {
-              onSingleClick: () => folderExpansion.toggle(folder.id),
-              onRename: () => {
-                setEditingFolderId(folder.id);
-                setEditFolderName(folder.name);
-              },
-            })
-          }
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
-            handleFolderRenameKeyDown(event, {
-              onSingleClick: () => folderExpansion.toggle(folder.id),
-              onRename: () => {
-                setEditingFolderId(folder.id);
-                setEditFolderName(folder.name);
-              },
-            });
-          }}
-        >
-          <ChevronRight
-            size="0.75rem"
-            className={cn(
-              "mari-chrome-accent-icon mari-accent-animated shrink-0 transition-transform duration-200 ease-out",
-              isExpanded && "rotate-90",
-            )}
-          />
-          <div className="min-w-0 flex-1">
-            {isEditing ? (
-              <input
-                autoFocus
-                value={editFolderName}
-                onChange={(event) => setEditFolderName(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") event.currentTarget.blur();
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    setEditingFolderId(null);
-                    setEditFolderName("");
-                  }
-                }}
-                onClick={(event) => event.stopPropagation()}
-                onBlur={() => handleRenameFolder(folder.id)}
-                className="w-full rounded bg-transparent px-1 py-0.5 text-xs font-medium outline-none ring-1 ring-[var(--border)]"
-              />
-            ) : (
-              <div className="truncate text-xs font-medium text-[var(--muted-foreground)]">{folder.name}</div>
-            )}
-          </div>
-          {folderCount > 0 && (
-            <span
-              data-folder-item-count="inline"
-              className="shrink-0 text-[0.5625rem] text-[var(--muted-foreground)] max-md:hidden [@media(pointer:coarse)]:hidden"
-            >
-              {folderCount}
-            </span>
-          )}
-          <div
-            data-folder-actions
-            className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 shrink-0 items-center gap-0.5 rounded-lg bg-[var(--sidebar)] px-1 py-0.5 opacity-0 shadow-sm ring-1 ring-[var(--border)] transition-opacity group-hover:opacity-100 [@media(pointer:fine)]:group-focus-within:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100 group-hover:[&_button]:pointer-events-auto [@media(pointer:fine)]:group-focus-within:[&_button]:pointer-events-auto max-md:[&_button]:pointer-events-auto [@media(pointer:coarse)]:[&_button]:pointer-events-auto"
-          >
-            {folderCount > 0 && (
-              <span
-                data-folder-item-count="actions"
-                className="hidden px-1 text-[0.5625rem] text-[var(--muted-foreground)] max-md:inline [@media(pointer:coarse)]:inline"
-              >
-                {folderCount}
-              </span>
-            )}
-            {agentFolderTree.depthOf(folder.id) < MAX_FOLDER_DEPTH - 1 && (
-              <button
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void handleCreateSubfolder(folder);
-                }}
-                className="mari-chrome-control mari-chrome-control--small p-1"
-                title={localizeUi("ui.folders.newSubfolder")}
-                aria-label={localizeUi("ui.folders.newSubfolder")}
-              >
-                <FolderPlus size="0.6875rem" />
-              </button>
-            )}
-            <button
-              onClick={(event) => {
-                event.stopPropagation();
-                void handleMoveFolder(folder);
-              }}
-              className="mari-chrome-control mari-chrome-control--small p-1"
-              title={localizeUi("ui.folders.moveFolder")}
-              aria-label={localizeUi("ui.folders.moveFolder")}
-            >
-              <FolderInput size="0.6875rem" />
-            </button>
-            <button
-              onClick={(event) => {
-                event.stopPropagation();
-                handleDeleteFolder(folder);
-              }}
-              className="mari-chrome-control mari-chrome-control--small p-1"
-              title={localizeUi("ui.panels.backgroundpicker.deleteFolder")}
-            >
-              <Trash2 size="0.6875rem" />
-            </button>
-          </div>
-        </div>
+        <LibraryFolderHeader
+          tone="agents"
+          folder={folder}
+          expanded={isExpanded}
+          onToggle={() => folderExpansion.toggle(folder.id)}
+          count={folderCount}
+          depth={agentFolderTree.depthOf(folder.id)}
+          onRename={(name) => updateAgentFolder.mutate({ id: folder.id, name })}
+          onCreateSubfolder={() => void handleCreateSubfolder(folder)}
+          onMove={() => void handleMoveFolder(folder)}
+          onDelete={() => handleDeleteFolder(folder)}
+        />
         <SmoothFolderContent
           open={isExpanded}
           className="ml-4 border-l border-[var(--border)]/20 pb-1 pl-1"
@@ -1793,10 +1713,10 @@ export function AgentsPanel() {
           onClick: handleCreateAgent,
         }}
         importAction={{
-          label: localizeUi("ui.panels.agentspanel.importAgents"),
-          title: localizeUi("ui.panels.agentspanel.importAgents"),
-          onClick: () => void chooseAgentImportSource(),
-          disabledReason: !agentImportsEnabled || agentImportPolicyLoading ? agentImportsDisabledHelp : undefined,
+          label: localizeUi("ui.modals.importExport.agentsTitle"),
+          title: localizeUi("ui.modals.importExport.agentsTitle"),
+          unified: true,
+          onClick: () => setAgentImportExportOpen(true),
         }}
         select={{
           active: selectionMode,
@@ -2160,6 +2080,14 @@ export function AgentsPanel() {
         <SelectionActionBar
           placement="panel"
           selectedCount={selectedAgents.length}
+          allSelected={selectableAgents.length > 0 && selectableAgents.every((agent) => selectedAgentIds.has(agent.id))}
+          onToggleSelectAll={() => {
+            if (selectableAgents.length > 0 && selectableAgents.every((agent) => selectedAgentIds.has(agent.id))) {
+              setSelectedAgentIds(new Set());
+            } else {
+              setSelectedAgentIds(new Set(selectableAgents.map((agent) => agent.id)));
+            }
+          }}
           extraAction={
             <button
               type="button"
@@ -2174,10 +2102,68 @@ export function AgentsPanel() {
           }
           onExport={() => void handleExportSelectedAgents()}
           onDelete={handleDeleteSelectedAgents}
+          onDone={exitSelectionMode}
           deleteDisabled={!capabilityAgentRegistryReady}
           exporting={exportingSelected}
         />
       )}
+
+      <ImportExportModal
+        open={agentImportExportOpen}
+        onClose={() => setAgentImportExportOpen(false)}
+        title={localizeUi("ui.modals.importExport.agentsTitle")}
+        importDescription={localizeUi("ui.modals.importExport.agentsImportDescription")}
+        exportDescription={localizeUi("ui.modals.importExport.agentsExportDescription")}
+        importDisabledReason={!agentImportsEnabled || agentImportPolicyLoading ? agentImportsDisabledHelp : undefined}
+        items={selectableAgents.map((agent) => ({ id: agent.id, name: agent.name }))}
+        folders={agentFolders}
+        onImport={() => void chooseAgentImportSource()}
+        onExport={(ids) => {
+          const idSet = new Set(ids);
+          void exportAgentsList(selectableAgents.filter((agent) => idSet.has(agent.id)));
+        }}
+        exporting={exportingSelected}
+      />
+
+      <ImportFileModal
+        open={agentImportModalOpen}
+        onClose={() => setAgentImportModalOpen(false)}
+        title={localizeUi("ui.panels.agentspanel.importAgents")}
+        prompt={localizeUi("ui.modals.import.dropAgentFiles")}
+        accept=".json,.zip,.ruleset.json,application/json,application/zip"
+        badges={[
+          { label: localizeUi("ui.modals.importcharactermodal.json") },
+          { label: localizeUi("ui.modals.import.zip") },
+          { label: localizeUi("ui.modals.import.ruleset") },
+        ]}
+        onImportFiles={processAgentFiles}
+        extraContent={
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={agentImportLoading}
+              onClick={() => {
+                setAgentImportModalOpen(false);
+                openAgentImportPicker("folder");
+              }}
+              className={`${SHEET_BUTTON_SECONDARY} flex-1 justify-center disabled:opacity-45`}
+            >
+              {localizeUi("ui.chat.musicdjsetupfields.chooseFolder")}
+            </button>
+            <button
+              type="button"
+              disabled={agentImportLoading}
+              onClick={() => {
+                setAgentImportModalOpen(false);
+                openAgentImportPicker("ruleset");
+              }}
+              className={`${SHEET_BUTTON_SECONDARY} flex-1 justify-center disabled:opacity-45`}
+            >
+              {localizeUi("game.ruleset.import.choice")}
+            </button>
+          </div>
+        }
+      />
 
       <Modal
         open={pendingAgentImport !== null}
@@ -2524,7 +2510,7 @@ function renderAgentCard({
             if (!(await confirmEditorLeave(ui, localizeUi("commandCenter.dirtyEditor")))) return;
             ui.closeAllDetails();
             // On phones the panel covers the chat, so close it to show the drawer.
-            if (window.matchMedia("(max-width: 767px)").matches) ui.closeRightPanel();
+            if (window.matchMedia(PHONE_LAYOUT_QUERY).matches) ui.closeRightPanel();
             // Next frame: the chat view has mounted its listener, and the panel's close is done.
             // Custom agents share one menu in Chat Settings.
             requestAnimationFrame(() =>
@@ -2602,50 +2588,13 @@ function renderAgentCard({
   );
 }
 
-// ── Collapsible section ──
 /**
  * The built-in agents' cards in a wide floating window: as many columns as fit cards of about the sidebar's width,
  * matching the virtual lists' two and three columns (usePanelListColumns).
  */
 const AGENT_CARD_GRID_CLASS = "grid gap-1 grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))]";
 
-function PanelSection({
-  title,
-  icon,
-  action,
-  defaultOpen = true,
-  children,
-}: {
-  title: string;
-  icon: ReactNode;
-  action?: ReactNode;
-  defaultOpen?: boolean;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-
-  return (
-    <div className="mt-1">
-      <div className="flex items-center justify-between">
-        <button
-          onClick={() => setOpen((o) => !o)}
-          className="flex items-center gap-1.5 px-1 py-1 text-left text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--muted-foreground)]"
-        >
-          <ChevronDown
-            size="0.75rem"
-            className={cn("text-[var(--muted-foreground)] transition-transform", open && "rotate-180")}
-          />
-          <span className="text-[var(--muted-foreground)]">{icon}</span>
-          {title}
-        </button>
-        {action}
-      </div>
-      {open && <div className="mt-1 flex flex-col gap-1">{children}</div>}
-    </div>
-  );
-}
-
-// ── Tile packs (worldgen W9a): what each setting family's overworld and towns are drawn with ──
+// Tile packs: what each setting family's overworld and towns are drawn with
 
 const TILE_PACK_FAMILIES = new Set(["fantasy", "wuxia", "modern", "jazz_age", "scifi", "wasteland"]);
 
@@ -2673,7 +2622,7 @@ function TilePacksSection() {
       );
       for (const note of result.notes.slice(0, 3)) toast.info(note);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("game.tilePacks.importFailed"));
+      toastError(error, t("game.tilePacks.importFailed"));
     }
   };
   const onExport = async (packId: string, name: string) => {
@@ -2681,7 +2630,7 @@ function TilePacksSection() {
       const { pack } = await api.get<{ pack: TilePack }>(`/game-tile-packs/pack?id=${encodeURIComponent(packId)}`);
       downloadJsonFile(pack, `${name.replace(/[^\w.-]+/g, "_")}.tilepack.json`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("game.tilePacks.exportFailed"));
+      toastError(error, t("game.tilePacks.exportFailed"));
     }
   };
   const onRemove = async (packId: string, name: string) => {
@@ -2695,7 +2644,7 @@ function TilePacksSection() {
     try {
       await removePack.mutateAsync(packId);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("game.tilePacks.removeFailed"));
+      toastError(error, t("game.tilePacks.removeFailed"));
     }
   };
 

@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
 // Lorebook: Keyword Scanner
 // Scans chat messages against lorebook entry keys
 // and returns activated entries respecting all
 // matching rules (regex, whole-word, case, selective).
-// ──────────────────────────────────────────────
 import type {
   ActivationCondition,
   LorebookActivationSource,
@@ -651,7 +649,6 @@ export function scanForActivatedEntries(
       activatedIds.add(entry.id);
     };
 
-    // Test primary keys
     const { matched, matchedKeys } = testPrimaryKeys(entry.keys, entryScanText, matchOptions);
     if (!matched) {
       tryDecisionTrigger();
@@ -681,7 +678,7 @@ export function scanForActivatedEntries(
     activatedIds.add(entry.id);
   }
 
-  // ── Semantic matching: add vector matches that weren't already activated ──
+  // Semantic matching: add vector matches that weren't already activated
   if (
     (chatEmbedding && chatEmbedding.length > 0) ||
     Array.from(semanticEmbeddingsByLorebookId.values()).some((embedding) => embedding && embedding.length > 0)
@@ -789,7 +786,6 @@ export function scanForActivatedEntries(
     }
   }
 
-  // Apply group selection
   const afterGroups = applyGroupSelection(activated, random, options.groupSeed);
 
   // Sort by injection order (lower = higher priority)

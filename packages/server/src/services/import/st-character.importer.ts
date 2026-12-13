@@ -1,8 +1,5 @@
 import { syncCharacterBookFromLorebook } from "../lorebook/character-book-sync.js";
 import { discardRestoredWardrobeImages, restoreWardrobeImages } from "../lorebook/wardrobe-images.js";
-// ──────────────────────────────────────────────
-// Importer: SillyTavern Character (JSON / V2 Card / CharX)
-// ──────────────────────────────────────────────
 import type { DB } from "../../db/connection.js";
 import { characters as charactersTable } from "../../db/schema/index.js";
 import { eq } from "../../db/file-query.js";
@@ -17,10 +14,13 @@ import {
   capImportedRulesetSheets,
   containsDecisionStatements,
   dropUnreadableOnboarding,
+  isJsonRecord,
   isPatternSafe,
   ONBOARDING_MAX_QUESTIONS,
   splitCharacterDescription,
+  withoutScheduleRunState,
   type DescriptionSplitResult,
+  bytesToBase64,
 } from "@marinara-engine/shared";
 import type {
   CharacterBookEntryPosition,
@@ -29,18 +29,19 @@ import type {
   CreateRegexScriptInput,
   RegexPlacement,
 } from "@marinara-engine/shared";
-import { existsSync, mkdirSync } from "fs";
-import { unlink, writeFile } from "fs/promises";
-import { join } from "path";
-import { randomUUID } from "crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { DATA_DIR } from "../../utils/data-dir.js";
+import { dataPath } from "../../platform/data-layout.js";
 import { isAllowedImageBuffer } from "../../utils/security.js";
 import { parseJsonBytes } from "../../utils/large-json.js";
 import { openZipArchive, type ZipArchive } from "../../lib/zip-reader.js";
 import { normalizeTimestampOverrides, type TimestampOverrides } from "./import-timestamps.js";
+import { overwritePersonaCard } from "./import-overwrite.js";
 import { restoreSprites } from "./marinara.importer.js";
 
-const AVATAR_DIR = join(DATA_DIR, "avatars");
+const AVATAR_DIR = dataPath(DATA_DIR, "avatars");
 /** The import routes' upload limit. A .charx reads its card and icon up to the same size, so raising
  *  the limit raises both. */
 export const IMPORT_BODY_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -185,6 +186,8 @@ export interface STCharacterImportOptions {
    * "merge" (default) keeps yours and brings in the author's changes, "card" takes the card's, "mine" keeps yours.
    */
   creatorNotes?: CreatorNotesUpdate;
+  /** Which card library the imported card lands in (defaults to "character"). */
+  library?: "character" | "persona";
 }
 
 /** A character in the library that an imported card may be a newer release of. */
@@ -430,7 +433,7 @@ export async function importSTCharacter(raw: Record<string, unknown>, db: DB, op
       const avatarBuffer = Buffer.from(base64, "base64");
       const imageInfo = isAllowedImageBuffer(avatarBuffer, declaredExt ? `.${declaredExt}` : undefined);
       if (imageInfo) {
-        const filename = `${randomUUID()}.${imageInfo.ext}`;
+        const filename = `${crypto.randomUUID()}.${imageInfo.ext}`;
         const filePath = join(AVATAR_DIR, filename);
         await beforeCardWrite(async () => {
           ensureAvatarDir();
@@ -442,12 +445,14 @@ export async function importSTCharacter(raw: Record<string, unknown>, db: DB, op
   }
 
   // Overwrite on a name match replaces the card the way a card update does. A target that went away
-  // between the question and the answer, or sits in the persona library, falls back to creating.
+  // between the question and the answer, or sits in another library than the import, falls back to creating.
   const overwriteId = options?.overwriteId?.trim() || null;
   const overwriteTarget = overwriteId ? await storage.getById(overwriteId) : null;
-  const updateId =
-    options?.updateCharacterId ||
-    (overwriteTarget && overwriteTarget.library !== "persona" ? overwriteTarget.id : null);
+  const replaceTarget =
+    overwriteTarget && (overwriteTarget.library ?? "character") === (options?.library ?? "character")
+      ? overwriteTarget
+      : null;
+  const updateId = options?.updateCharacterId || replaceTarget?.id || null;
   if (updateId) {
     // A failure before the card write starts leaves the restored pictures unused. Once it has started, a failure
     // (its read-back, regex scripts, lorebook) may come after a saved card that names them: keep them then.
@@ -462,6 +467,7 @@ export async function importSTCharacter(raw: Record<string, unknown>, db: DB, op
       },
       db,
       characterId: updateId,
+      persona: !options?.updateCharacterId && replaceTarget?.library === "persona",
       raw,
       data,
       rawEmbeddedLorebook,
@@ -483,7 +489,14 @@ export async function importSTCharacter(raw: Record<string, unknown>, db: DB, op
 
   let character: unknown;
   try {
-    character = await storage.create(data, avatarPath, normalizedTimestamps);
+    // Shared plans and link stamps name other characters' ids; a new card plans its own. An update keeps its own.
+    // Stripped on `data` itself, since later writes (the embedded lorebook's beforeCommit) spread its extensions.
+    if (isJsonRecord(data.extensions?.conversationSchedule)) {
+      data.extensions.conversationSchedule = withoutScheduleRunState(
+        data.extensions.conversationSchedule,
+      ) as typeof data.extensions.conversationSchedule;
+    }
+    character = await storage.create(data, avatarPath, normalizedTimestamps, null, options?.library);
   } catch (err) {
     // The picture was saved first; without a character it would stay behind as an orphan file.
     await removeUnusedImportedAvatar(db, avatarPath);
@@ -787,17 +800,22 @@ export type CharacterMatchCandidates = Array<{
   updatedAt: string;
 }>;
 
-export async function loadCharacterMatchCandidates(db: DB): Promise<CharacterMatchCandidates> {
+export async function loadCharacterMatchCandidates(
+  db: DB,
+  library?: "character" | "persona",
+): Promise<CharacterMatchCandidates> {
   const rows = await db
     .select({
       id: charactersTable.id,
       data: charactersTable.data,
       avatarPath: charactersTable.avatarPath,
       updatedAt: charactersTable.updatedAt,
+      library: charactersTable.library,
     })
     .from(charactersTable);
   const candidates: CharacterMatchCandidates = [];
   for (const row of rows) {
+    if (library && (row.library ?? "character") !== library) continue;
     try {
       const data = JSON.parse(row.data) as unknown;
       if (!data || typeof data !== "object") continue;
@@ -877,6 +895,7 @@ const USER_OWNED_EXTENSION_KEYS = new Set([
   "conversationStatusOverride",
   "conversationSchedule",
   "conversationScheduleAutoRenew",
+  "conversationScheduleLinks",
   "phoneticName",
   "combatIcon",
   "rulesetSheets",
@@ -888,11 +907,13 @@ const USER_OWNED_EXTENSION_KEYS = new Set([
 // so a card whose description now holds everything does not repeat it in Appearance and Backstory.
 const CARD_TEXT_EXTENSION_KEYS = ["appearance", "backstory"] as const;
 
-async function updateCharacterFromCard(input: {
+type CardUpdateInput = {
   /** Called right before the card is written: from then on its wardrobe pictures may belong to a saved card. */
   onCardWriteStarted?: () => void;
   db: DB;
   characterId: string;
+  /** The target is a persona: the card is written through the persona codec. */
+  persona?: boolean;
   raw: Record<string, unknown>;
   data: CharacterData;
   rawEmbeddedLorebook: unknown;
@@ -905,7 +926,81 @@ async function updateCharacterFromCard(input: {
   embeddedSpriteCatalog: unknown;
   split: DescriptionSplitResult | null;
   options: STCharacterImportOptions;
-}) {
+};
+
+/** What a card update takes from the card: its fields and tags onto `current`, and its own extension keys. */
+function cardUpdateWrite(current: CharacterData, input: Pick<CardUpdateInput, "raw" | "data" | "options">) {
+  const { data } = input;
+  const currentExtensions = (current.extensions ?? {}) as Record<string, unknown>;
+  const cardExtensionKeys = new Set(Object.keys(rawCardExtensions(input.raw)));
+
+  const extensions: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data.extensions)) {
+    if (USER_OWNED_EXTENSION_KEYS.has(key)) continue;
+    if (cardExtensionKeys.has(key)) extensions[key] = value;
+  }
+  for (const key of CARD_TEXT_EXTENSION_KEYS) extensions[key] = data.extensions[key] ?? "";
+  const newBrowserSource = data.extensions.botBrowserSource;
+  if (typeof newBrowserSource === "string" && newBrowserSource) extensions.botBrowserSource = newBrowserSource;
+  const currentImportMetadata =
+    currentExtensions[IMPORT_METADATA_KEY] && typeof currentExtensions[IMPORT_METADATA_KEY] === "object"
+      ? (currentExtensions[IMPORT_METADATA_KEY] as Record<string, unknown>)
+      : {};
+  const newImportMetadata = data.extensions[IMPORT_METADATA_KEY] as Record<string, unknown>;
+  const currentEmbedded =
+    currentImportMetadata.embeddedLorebook && typeof currentImportMetadata.embeddedLorebook === "object"
+      ? (currentImportMetadata.embeddedLorebook as Record<string, unknown>)
+      : {};
+
+  const { tags: cardTags, extensions: _cardExtensions, ...cardFields } = data;
+  void _cardExtensions;
+  const notesChoice = input.options.creatorNotes ?? "merge";
+  if (notesChoice !== "card") {
+    const mine = typeof current.creator_notes === "string" ? current.creator_notes : "";
+    const base =
+      typeof currentImportMetadata.importedCreatorNotes === "string"
+        ? currentImportMetadata.importedCreatorNotes
+        : null;
+    cardFields.creator_notes =
+      notesChoice === "mine" ? mine : mergeCreatorNotes(base, mine, cardFields.creator_notes ?? "");
+  }
+  const tags = [...(Array.isArray(current.tags) ? current.tags : [])];
+  const tagKeys = new Set(tags.map(tagKey));
+  for (const tag of cardTags) {
+    if (!tagKeys.has(tagKey(tag))) {
+      tags.push(tag);
+      tagKeys.add(tagKey(tag));
+    }
+  }
+  return { fields: { ...cardFields, tags }, extensions, currentImportMetadata, newImportMetadata, currentEmbedded };
+}
+
+/** A persona Replace, written as a patch so the persona's own fields and anything saved meanwhile stay. */
+async function replacePersonaFromCard(input: CardUpdateInput, keepPicture: boolean) {
+  const existing = await createCharactersStorage(input.db).getById(input.characterId);
+  if (!existing) return null;
+  const write = cardUpdateWrite(JSON.parse(existing.data) as CharacterData, input);
+  // An undefined key is removed by the persona write's merge.
+  const extensions: Record<string, unknown> = {
+    ...write.extensions,
+    ...(keepPicture ? {} : { avatarCrop: undefined }),
+    [IMPORT_METADATA_KEY]: {
+      ...write.newImportMetadata,
+      embeddedLorebook: { hasEmbeddedLorebook: input.hasEmbeddedLorebook },
+    },
+  };
+  input.onCardWriteStarted?.();
+  const updated = await overwritePersonaCard(
+    input.db,
+    input.characterId,
+    { data: { ...write.fields, extensions }, ...(keepPicture ? {} : { avatarPath: input.avatarPath }) },
+    false,
+    `Replaced by an import of ${input.data.name}`,
+  );
+  return { updated, currentEmbedded: write.currentEmbedded, currentImportMetadata: write.currentImportMetadata };
+}
+
+async function updateCharacterFromCard(input: CardUpdateInput) {
   const { db, characterId, data } = input;
   const storage = createCharactersStorage(db);
   const keepPicture = !input.useCardPicture || !input.avatarPath;
@@ -918,76 +1013,44 @@ async function updateCharacterFromCard(input: {
     currentImportMetadata: Record<string, unknown>;
   } | null;
   try {
-    outcome = await withCharacterUpdateQueue(characterId, async () => {
-      const existing = await storage.getById(characterId);
-      if (!existing) return null;
-      const current = JSON.parse(existing.data) as CharacterData;
-      const currentExtensions = (current.extensions ?? {}) as Record<string, unknown>;
-      const cardExtensionKeys = new Set(Object.keys(rawCardExtensions(input.raw)));
-
-      const extensions: Record<string, unknown> = { ...currentExtensions };
-      for (const [key, value] of Object.entries(data.extensions)) {
-        if (USER_OWNED_EXTENSION_KEYS.has(key)) continue;
-        if (cardExtensionKeys.has(key)) extensions[key] = value;
-      }
-      for (const key of CARD_TEXT_EXTENSION_KEYS) extensions[key] = data.extensions[key] ?? "";
-      // The new picture needs its own framing.
-      if (!keepPicture) delete extensions.avatarCrop;
-      const newBrowserSource = data.extensions.botBrowserSource;
-      if (typeof newBrowserSource === "string" && newBrowserSource) extensions.botBrowserSource = newBrowserSource;
-      const currentImportMetadata =
-        currentExtensions[IMPORT_METADATA_KEY] && typeof currentExtensions[IMPORT_METADATA_KEY] === "object"
-          ? (currentExtensions[IMPORT_METADATA_KEY] as Record<string, unknown>)
-          : {};
-      const newImportMetadata = data.extensions[IMPORT_METADATA_KEY] as Record<string, unknown>;
-      const currentEmbedded =
-        currentImportMetadata.embeddedLorebook && typeof currentImportMetadata.embeddedLorebook === "object"
-          ? (currentImportMetadata.embeddedLorebook as Record<string, unknown>)
-          : {};
-      extensions[IMPORT_METADATA_KEY] = {
-        ...currentImportMetadata,
-        ...newImportMetadata,
-        embeddedLorebook: { ...currentEmbedded, hasEmbeddedLorebook: input.hasEmbeddedLorebook },
-      };
-
-      const { tags: cardTags, extensions: _cardExtensions, ...cardFields } = data;
-      void _cardExtensions;
-      const notesChoice = input.options.creatorNotes ?? "merge";
-      if (notesChoice !== "card") {
-        const mine = typeof current.creator_notes === "string" ? current.creator_notes : "";
-        const base =
-          typeof currentImportMetadata.importedCreatorNotes === "string"
-            ? currentImportMetadata.importedCreatorNotes
-            : null;
-        cardFields.creator_notes =
-          notesChoice === "mine" ? mine : mergeCreatorNotes(base, mine, cardFields.creator_notes ?? "");
-      }
-      const tags = [...(Array.isArray(current.tags) ? current.tags : [])];
-      const tagKeys = new Set(tags.map(tagKey));
-      for (const tag of cardTags) {
-        if (!tagKeys.has(tagKey(tag))) {
-          tags.push(tag);
-          tagKeys.add(tagKey(tag));
-        }
-      }
-      const versionReason = "Updated from a newer card";
-      // Version history keeps the card as it was, even with Automatic versioning off, so the update can be undone.
-      if (currentExtensions.versioningEnabled === false) {
-        await storage.createVersionSnapshot(characterId, { source: "card-update", reason: versionReason });
-      }
-      input.onCardWriteStarted?.();
-      const updated = await storage.update(
-        characterId,
-        { ...cardFields, tags, extensions } as CharacterData,
-        keepPicture ? undefined : input.avatarPath,
-        {
-          mergeExtensions: false,
-          versionSource: "card-update",
-          versionReason,
-        },
-      );
-      return { updated, currentEmbedded, currentImportMetadata };
-    });
+    outcome = input.persona
+      ? await replacePersonaFromCard(input, keepPicture)
+      : await withCharacterUpdateQueue(characterId, async () => {
+          const existing = await storage.getById(characterId);
+          if (!existing) return null;
+          const current = JSON.parse(existing.data) as CharacterData;
+          const currentExtensions = (current.extensions ?? {}) as Record<string, unknown>;
+          const write = cardUpdateWrite(current, input);
+          const extensions: Record<string, unknown> = { ...currentExtensions, ...write.extensions };
+          // The new picture needs its own framing.
+          if (!keepPicture) delete extensions.avatarCrop;
+          extensions[IMPORT_METADATA_KEY] = {
+            ...write.currentImportMetadata,
+            ...write.newImportMetadata,
+            embeddedLorebook: { ...write.currentEmbedded, hasEmbeddedLorebook: input.hasEmbeddedLorebook },
+          };
+          const versionReason = "Updated from a newer card";
+          // Version history keeps the card as it was, even with Automatic versioning off, so the update can be undone.
+          if (currentExtensions.versioningEnabled === false) {
+            await storage.createVersionSnapshot(characterId, { source: "card-update", reason: versionReason });
+          }
+          input.onCardWriteStarted?.();
+          const updated = await storage.update(
+            characterId,
+            { ...write.fields, extensions } as CharacterData,
+            keepPicture ? undefined : input.avatarPath,
+            {
+              mergeExtensions: false,
+              versionSource: "card-update",
+              versionReason,
+            },
+          );
+          return {
+            updated,
+            currentEmbedded: write.currentEmbedded,
+            currentImportMetadata: write.currentImportMetadata,
+          };
+        });
   } catch (err) {
     await removeUnusedImportedAvatar(db, input.avatarPath);
     throw err;
@@ -1162,7 +1225,7 @@ export async function importCharX(buf: Buffer, db: DB, options?: STCharacterImpo
         const data = entry.read(IMPORT_BODY_LIMIT_BYTES);
         const imageInfo = isAllowedImageBuffer(data, `.${ext}`);
         if (imageInfo) {
-          avatarDataUrl = `data:${imageInfo.mimeType};base64,${data.toString("base64")}`;
+          avatarDataUrl = `data:${imageInfo.mimeType};base64,${bytesToBase64(data)}`;
           break;
         }
       }
@@ -1409,7 +1472,7 @@ function resolveCharXAsset(zip: ZipArchive, uri: string, ext?: string): string |
   const fileExt = ext ?? zipPath.split(".").pop() ?? "png";
   const imageInfo = isAllowedImageBuffer(data, `.${fileExt}`);
   if (!imageInfo) return null;
-  return `data:${imageInfo.mimeType};base64,${data.toString("base64")}`;
+  return `data:${imageInfo.mimeType};base64,${bytesToBase64(data)}`;
 }
 
 function normalizeV2(raw: Record<string, unknown>): CharacterData {

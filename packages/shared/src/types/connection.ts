@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// API Connection Types
-// ──────────────────────────────────────────────
 import { TTS_SOURCE_DEFINITIONS, TTS_SOURCE_IDS } from "../constants/tts-sources.js";
 
 /** Supported API providers. */
@@ -199,7 +196,10 @@ export interface APIConnection {
   imagePath: string | null;
   /** Maximum context window size for this model */
   maxContext: number;
-  /** Where maxContext came from: "user", "server", "catalog", or "" (not recorded). See `connectionMaxContextOrigin`. */
+  /**
+   * Where maxContext came from: "user", "server", "catalog", or "" (not recorded).
+   * See `mayRefreshConnectionMaxContext`.
+   */
   maxContextSource?: string;
   /** Whether this connection is the default */
   isDefault: boolean;

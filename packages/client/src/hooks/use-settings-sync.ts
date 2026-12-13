@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Hook: Cross-device UI settings sync
-// ──────────────────────────────────────────────
 // On mount: fetches the server's saved settings blob and overlays it onto the
 // UI store so every browser/device sees the same shared preferences. Device-
 // local preferences such as interface and chat text size stay in browser
@@ -25,6 +23,8 @@ import { api } from "../lib/api-client";
 import { translate } from "../localization/i18n";
 import { normalizeConversationTimeZone } from "../lib/conversation-time-zone";
 import { normalizeApprovedRemoteImageUrls } from "../lib/remote-images";
+import { normalizeComposerMenuPins } from "../lib/composer-menu-pins";
+import { normalizeMessageActionPins } from "../lib/message-action-pins";
 import { foldAppBackgroundColor, normalizeUiStyleOverrides, normalizeUiStylePresets } from "../lib/ui-style-overrides";
 import { normalizeChatWidgetFont } from "../lib/font-family";
 import { migrateSyncedTrackerPanelSize } from "../lib/tracker-panel-size";
@@ -42,6 +42,7 @@ import {
   normalizeConversationBackgroundImageOpacity,
   normalizeMariCompanionWidthRem,
   normalizeRoleplayChatWidthPercent,
+  normalizeConversationWidthPercent,
   normalizeSidebarSide,
   normalizeOmnibarWindowWidthRem,
   normalizeOmnibarWindowHeightRem,
@@ -97,6 +98,9 @@ export function omitLocalOnlySettings(settings: ParsedSettings): ParsedSettings 
   if ("roleplayChatWidthPercent" in sanitized) {
     sanitized.roleplayChatWidthPercent = normalizeRoleplayChatWidthPercent(sanitized.roleplayChatWidthPercent);
   }
+  for (const key of ["conversationBubbleWidthPercent", "conversationMessageBoxWidthPercent"] as const) {
+    if (key in sanitized) sanitized[key] = normalizeConversationWidthPercent(sanitized[key]);
+  }
   // #9818 retired her window sliders; a copy saved before that must not come back as a stray setting.
   delete sanitized.mariWindowHeightRem;
   delete sanitized.mariWindowWidthRem;
@@ -114,6 +118,12 @@ export function omitLocalOnlySettings(settings: ParsedSettings): ParsedSettings 
   }
   if ("uiStylePresets" in sanitized) {
     sanitized.uiStylePresets = normalizeUiStylePresets(sanitized.uiStylePresets);
+  }
+  if ("messageActionPins" in sanitized) {
+    sanitized.messageActionPins = normalizeMessageActionPins(sanitized.messageActionPins);
+  }
+  if ("composerMenuPins" in sanitized) {
+    sanitized.composerMenuPins = normalizeComposerMenuPins(sanitized.composerMenuPins);
   }
   if ("chatSettingsQuickAccess" in sanitized) {
     const pinned = sanitized.chatSettingsQuickAccess;

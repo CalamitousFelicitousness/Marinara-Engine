@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Chat: Conversation View — Discord-style composite
-// ──────────────────────────────────────────────
 import {
   Fragment,
   Suspense,
@@ -32,8 +29,10 @@ import { hasActiveTextSelection } from "../../lib/text-selection";
 import { useConversationGamesStore } from "../../stores/conversation-games.store";
 import { useUIStore } from "../../stores/ui.store";
 import { playConfiguredNotificationPing } from "../../lib/notification-sound";
+import { getBackgroundBlurStyle } from "../../lib/backgrounds";
 import { rememberBoundedSetValue } from "../../lib/bounded-set";
 import { useRenderTimer } from "../../lib/perf-diagnostics";
+import type { ConversationSelfieRequest } from "../../lib/selfie-command-args";
 import { messageHasPendingPostProcessing } from "../../lib/chat-message-extra";
 import {
   getTranscriptRenderWindow,
@@ -70,6 +69,7 @@ import {
   useKeepLatestChatMessageVisible,
 } from "../../hooks/use-visual-viewport-chat-bottom";
 import { Spinner } from "../ui/Spinner";
+import { PHONE_LAYOUT_QUERY } from "../../hooks/use-match-media";
 
 const ConversationAutonomousEffects = lazy(async () => {
   const module = await import("./ConversationAutonomousEffects");
@@ -104,7 +104,7 @@ interface ConversationViewProps {
   onToggleHiddenFromAI: (messageId: string, current: boolean) => void;
   onPeekPrompt: (messageId?: string) => void;
   onIllustrate?: (prompt?: string, messageRange?: [string, string]) => void | Promise<void>;
-  onGenerateSelfie?: (characterId?: string) => void | Promise<void>;
+  onGenerateSelfie?: (request?: ConversationSelfieRequest) => void | Promise<void>;
   onGenerateVideo?: (characterId?: string) => void | Promise<void>;
   lastAssistantMessageId: string | null;
   onOpenSettings: (event?: ReactMouseEvent<HTMLElement>, options?: { initialSection?: "autonomous" | null }) => void;
@@ -290,14 +290,6 @@ function splitAssistantContentLines(content: string, charName?: string | null): 
 // from replaying when the user navigates away from a chat and comes back.
 const globalSeenKeys = new Set<string>();
 const MAX_GLOBAL_SEEN_KEYS = 5_000;
-
-function getBackgroundBlurStyle(blurPx: number): Pick<CSSProperties, "filter" | "transform"> {
-  if (blurPx <= 0) return {};
-  return {
-    filter: `blur(${blurPx}px)`,
-    transform: `scale(${Math.min(1.08, 1 + blurPx * 0.0025)})`,
-  };
-}
 
 function ConversationBackground({
   url,
@@ -525,6 +517,8 @@ export function ConversationView({
   const chatBackground = useUIStore((s) => s.chatBackground);
   const chatBackgroundBlur = useUIStore((s) => s.chatBackgroundBlur);
   const conversationBackgroundImageOpacity = useUIStore((s) => s.conversationBackgroundImageOpacity);
+  const conversationBubbleWidthPercent = useUIStore((s) => s.conversationBubbleWidthPercent);
+  const conversationMessageBoxWidthPercent = useUIStore((s) => s.conversationMessageBoxWidthPercent);
   const reduceAmbientEffects = useReducedAmbientEffects();
   const gradientStyle = useMemo(() => {
     const g = convoGradient[theme];
@@ -635,7 +629,7 @@ export function ConversationView({
     if (shouldKeepMobileComposerOpen) setMobileHistoryComposerCollapsed(false);
   }, [shouldKeepMobileComposerOpen]);
 
-  // ── Scroll tracking ──
+  // Scroll tracking
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -644,7 +638,7 @@ export function ConversationView({
       const nearBottom = distFromBottom < 150;
       const currentTop = el.scrollTop;
       const previousComposerTop = composerScrollTopRef.current;
-      const isMobile = typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
+      const isMobile = typeof window !== "undefined" && window.matchMedia(PHONE_LAYOUT_QUERY).matches;
       const composerHasFocus = document.activeElement?.matches("[data-chat-composer]") === true;
       if (!isMobile || shouldKeepMobileComposerOpen || composerHasFocus || nearBottom) {
         setMobileHistoryComposerCollapsed(false);
@@ -831,7 +825,7 @@ export function ConversationView({
     transcriptWindow.hiddenAfterCount,
   ]);
 
-  // ── Build message list with day separators ──
+  // Build message list with day separators
   // Assistant multi-line reveal is presentation-only: a real message can carry
   // display parts, but actions/edit/delete/regenerate still target one message.
   // Strip leaked timestamps like [16:08] or [18.03.2026] from assistant content.
@@ -1040,7 +1034,7 @@ export function ConversationView({
     streamingDraftKey && streamingBubbleDraft.key === streamingDraftKey ? streamingBubbleDraft.text : "";
   const liveStreamContentParts = streamingBubblePreview ? [streamingBubblePreview] : undefined;
 
-  // ── Staggered reveal for assistant display parts ──
+  // Staggered reveal for assistant display parts
   // Reveal chunks inside one real message so Classic gets cadence without fake rows.
   const [visiblePartCounts, setVisiblePartCounts] = useState<Record<string, number>>({});
   const [visibleSegmentCounts, setVisibleSegmentCounts] = useState<Record<string, number>>({});
@@ -1277,7 +1271,21 @@ export function ConversationView({
     <div
       className="mari-chat-area mari-card-css relative flex flex-1 flex-col overflow-hidden"
       data-chat-mode="conversation"
-      style={{ ...gradientStyle, isolation: "isolate" }}
+      data-conversation-custom-bubble-width={conversationBubbleWidthPercent !== null || undefined}
+      data-conversation-custom-message-box-width={conversationMessageBoxWidthPercent !== null || undefined}
+      style={
+        {
+          ...gradientStyle,
+          isolation: "isolate",
+          // globals.css applies them on wide screens only. 100cqw is the chat pane (AppShell's mari-main container).
+          ...(conversationBubbleWidthPercent !== null && {
+            "--mari-conversation-custom-bubble-width": `${conversationBubbleWidthPercent}cqw`,
+          }),
+          ...(conversationMessageBoxWidthPercent !== null && {
+            "--mari-conversation-custom-message-box-width": `${conversationMessageBoxWidthPercent}%`,
+          }),
+        } as CSSProperties
+      }
     >
       {chatBackground ? (
         <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden" aria-hidden="true">
@@ -1294,7 +1302,7 @@ export function ConversationView({
           />
         </div>
       ) : null}
-      {/* ── Messages scroll area ── */}
+      {/* Messages scroll area */}
       {/* The scroll padding clears the see-through header, so messages scrolled or revealed to the top land below it. */}
       {/* ponytail: 4rem fits the one-row header (about 3.5rem on phones); measure it like Roleplay if it ever wraps. */}
       <div
@@ -1563,7 +1571,7 @@ export function ConversationView({
       </div>
       <PinnedImageOverlay activeChatId={chatId} />
 
-      {/* ── Autonomous message toast notification ── */}
+      {/* Autonomous message toast notification */}
       {hasAutonomousMessaging && (
         <Suspense fallback={null}>
           <ConversationAutonomousEffects
@@ -1576,7 +1584,7 @@ export function ConversationView({
         </Suspense>
       )}
 
-      {/* ── End Scene bar (above input) ── */}
+      {/* End Scene bar (above input) */}
       {sceneInfo?.variant === "scene" && sceneInfo.sceneChatId && onConcludeScene && (
         <EndSceneBar
           sceneChatId={sceneInfo.sceneChatId}
@@ -1611,7 +1619,7 @@ export function ConversationView({
       {/* Setup modals mounted once here (stable position) so they never double-render.
           Keyed by chatId so their internal selection state resets on a chat switch
           (matches ConversationInput below) — otherwise stale selected ids would
-          inflate botCount and could deal an empty botCharacterIds list. */}
+          carry over into the next chat's setup. */}
       {/* Keys must be unique across this whole children list — ConversationInput
           below is also keyed by chatId, and duplicate sibling keys make React
           duplicate/orphan the setup modals (stuck un-closable "Start UNO"). */}
@@ -1630,7 +1638,7 @@ export function ConversationView({
         />
       )}
 
-      {/* ── Input area ── */}
+      {/* Input area */}
       <ConversationInput
         key={chatId}
         mobileHistoryCollapsed={mobileHistoryComposerCollapsed}
@@ -1653,6 +1661,7 @@ export function ConversationView({
         onIllustrate={onIllustrate}
         onGenerateSelfie={onGenerateSelfie}
         onGenerateVideo={onGenerateVideo}
+        personaName={personaInfo?.name ?? null}
       />
     </div>
   );

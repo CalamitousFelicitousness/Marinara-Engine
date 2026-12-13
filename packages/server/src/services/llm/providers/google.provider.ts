@@ -1,7 +1,4 @@
-// ──────────────────────────────────────────────
-// LLM Provider — Google Gemini
-// ──────────────────────────────────────────────
-import { createHash, createSign } from "crypto";
+import { createHash, createSign } from "node:crypto";
 import {
   ASSISTANT_CONTINUATION_PROMPT,
   BaseLLMProvider,
@@ -810,7 +807,7 @@ export class GoogleProvider extends BaseLLMProvider {
       };
     }
 
-    // ── SSE streaming path (tools attached, thinking off) ──
+    // SSE streaming path (tools attached, thinking off)
     if (options.signal?.aborted) {
       await response.body?.cancel().catch(() => {});
       return { content: null, toolCalls: [], finishReason: "abort", usage: undefined };
@@ -1069,7 +1066,7 @@ export class GoogleProvider extends BaseLLMProvider {
       throw llmHttpErrorFromResponse(`${label} error ${response.status}: ${sanitizeApiError(errorText)}`, response);
     }
 
-    // ── Non-streaming path (also used for proxy thinking turns) ──
+    // Non-streaming path (also used for proxy thinking turns)
     if (!useStreaming) {
       const json = JSON.parse(await readDecodedText()) as GeminiResponsePayload;
       const candidate = json.candidates?.[0];
@@ -1098,7 +1095,7 @@ export class GoogleProvider extends BaseLLMProvider {
       return;
     }
 
-    // ── SSE streaming path ──
+    // SSE streaming path
     if (options.signal?.aborted) {
       await response.body?.cancel().catch(() => {});
       return;

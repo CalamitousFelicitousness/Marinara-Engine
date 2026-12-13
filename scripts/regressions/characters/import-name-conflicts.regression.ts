@@ -175,6 +175,61 @@ try {
     assert.ok(characterConflict && characterConflict.existingId !== personaId, "the new card is a character");
   }
 
+  // A persona card checks names against personas, and Replace overwrites that persona in place
+  {
+    const upload = async (url: string, filename: string, payload: unknown, fields: Record<string, string> = {}) => {
+      const form = new FormData();
+      form.append("files", new Blob([JSON.stringify(payload)], { type: "application/json" }), filename);
+      for (const [name, value] of Object.entries(fields)) form.append(name, value);
+      const request = new Request("http://localhost/", { method: "POST", body: form });
+      const response = await app!.inject({
+        method: "POST",
+        url,
+        payload: Buffer.from(await request.arrayBuffer()),
+        headers: { "content-type": request.headers.get("content-type")! },
+      });
+      assert.equal(response.statusCode, 200, response.body);
+      return response.json().results[0] as Record<string, any>;
+    };
+
+    await post("/api/import/st-character", card("Kestrel", "the character"));
+    const characterOnly = await upload(
+      "/api/import/st-character/inspect?library=persona",
+      "kestrel.json",
+      card("Kestrel", "a persona"),
+    );
+    assert.equal(characterOnly.conflict, undefined, "a persona card does not collide with a character of its name");
+
+    const persona = await post("/api/characters/personas", { name: "Tamsin", description: "the persona" });
+    const personaId = persona.body.id as string;
+    await post("/api/import/st-character", card("Tamsin", "the character"));
+    const inspected = await upload(
+      "/api/import/st-character/inspect?library=persona",
+      "tamsin.json",
+      card("Tamsin", "replacement"),
+    );
+    assert.equal(inspected.conflict?.kind, "persona", "a persona card collides with the persona of its name");
+    assert.equal(inspected.conflict?.existingId, personaId, "and not with the character of that name");
+
+    const replaced = await upload(
+      "/api/import/st-character/batch?library=persona",
+      "tamsin.json",
+      card("Tamsin", "replacement"),
+      { overwriteTargets: JSON.stringify([{ filename: "tamsin.json", existingId: personaId }]) },
+    );
+    assert.equal(replaced.success, true, "the persona Replace succeeds");
+    assert.equal(replaced.characterId, personaId, "and keeps the persona's id");
+    const saved = (await get("/api/characters/personas/" + personaId)).body;
+    assert.equal(saved.description, "replacement", "the persona carries the card's content");
+    const personas = (await get("/api/characters/personas/list")).body as Array<Record<string, unknown>>;
+    assert.equal(personas.filter((row) => row.name === "Tamsin").length, 1, "no second persona is added");
+    const versions = (await get("/api/characters/personas/" + personaId + "/versions")).body as unknown[];
+    assert.ok(versions.length > 0, "the replaced persona is recoverable from version history");
+    const tamsins = (await characterRows()).filter((row) => cardOf(row).name === "Tamsin");
+    assert.equal(tamsins.length, 1, "the character list holds only the character of that name");
+    assert.equal(cardOf(tamsins[0]!).description, "the character", "and leaves it untouched");
+  }
+
   // A native file replaces the card but not what the library owns: the star, the versioning
   // switch and the chats' alternative picks. The replaced card is always in version history.
   {

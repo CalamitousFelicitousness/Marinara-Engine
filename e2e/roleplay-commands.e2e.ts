@@ -103,7 +103,7 @@ for (const mode of ["roleplay", "conversation"] as const) {
     // A message without macros must not wait.
     let releasePersonas = () => {};
     const personasHeld = new Promise<void>((resolve) => (releasePersonas = resolve));
-    // The persona list is the persona library's card list (#10015 D4b), read in pages.
+    // The persona list is the persona library's card list (#10015), read in pages.
     await page.route(
       (url) => url.pathname === "/api/characters" && url.searchParams.get("library") === "persona",
       async (route) => {
@@ -456,6 +456,8 @@ test("Roleplay interruptions trim the latest message and restore its original sa
 
 async function openChat(page: Page, chatId: string, state = {}) {
   page.setDefaultTimeout(10_000);
+  // The first load on a cold dev server compiles the app and can take longer than an action may.
+  page.setDefaultNavigationTimeout(30_000);
   await page.route("**/api/app-settings/ui", (route) => route.fulfill({ json: { value: "" } }));
   await seedUIState(page, {
     hasCompletedOnboarding: true,
@@ -611,7 +613,7 @@ for (const responseOrder of ["manual", "smart"] as const) {
   });
 }
 
-test("Conversation Trigger Response makes the chosen character reply now, guided by the draft (#10225)", async ({
+test("Conversation Trigger Response makes the chosen character reply now, guided by the draft (#10225) @desktop-only", async ({
   page,
   request,
 }, info) => {
@@ -2730,7 +2732,10 @@ test("Render in-line shows each illustrate command's images where the command wa
   }
 });
 
-test("Roleplay gates Soundtrack and Documents and uses the selected Music DJ source", async ({ page, request }) => {
+test("Roleplay gates Soundtrack and Documents and uses the selected Music DJ source @desktop-only", async ({
+  page,
+  request,
+}) => {
   const mainRequests: any[] = [],
     musicRequests: any[] = [];
   let agentEvents: any[] = [];

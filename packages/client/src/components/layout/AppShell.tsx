@@ -1,11 +1,10 @@
-// ──────────────────────────────────────────────
-// Layout: Main App Shell (the chat, and one sidebar for Chats and the panels)
-// ──────────────────────────────────────────────
 import { useQueryClient } from "@tanstack/react-query";
 import { preloadedLazy } from "../../lib/preloaded-lazy";
 import { DelayedFallback } from "../ui/DelayedFallback";
 import { TopBar } from "./TopBar";
+import { FLOAT_VIEW_CHANGE_EVENT } from "../ui/use-snap-float";
 import { GlobalOmnibar } from "./GlobalOmnibarHost";
+import { EditorFloatHost } from "./EditorFloatHost";
 import { PanelFloatHosts } from "./PanelFloatHosts";
 import { usePanelFloatAvailable } from "./PanelFloatHost";
 import { PanelHomes, PanelSlot } from "./PanelHome";
@@ -14,6 +13,7 @@ import { YouTubeMobileWidget } from "../chat/YouTubePlayer";
 import { LocalMusicMobileWidget } from "../chat/LocalMusicPlayer";
 import { ChatResourceMobileDropDock } from "../chat/ChatResourceMobileDropDock";
 import {
+  isFloatableEditorOpen,
   isMobileShellViewport,
   MOBILE_SHELL_MEDIA_QUERY,
   isFloatPanel,
@@ -80,6 +80,7 @@ import { TRACKER_PANEL_BUBBLE_ID, useFloatingWindowStore } from "../../stores/fl
 import { closeTrackerPanel } from "../../lib/tracker-panel-surface";
 import { isModalOverlayOpen } from "../../lib/layer-stack";
 import { useCardEditorLibraryRouting } from "../../hooks/use-card-editor-library-routing";
+import { REDUCED_MOTION_QUERY } from "../../hooks/use-match-media";
 
 const ChatArea = preloadedLazy(() => import("../chat/ChatArea").then((module) => module.ChatArea));
 const CardEditorScreen = preloadedLazy(() =>
@@ -656,6 +657,27 @@ export function AppShell({
   }, []);
 
   const shellOverlayMode = isMobile;
+  // Desktop only: the top bar spans the window above the sidebar and the docks. Phones keep their own shell. The bar
+  // stays where it is in the tree and is only drawn across the top (fixed), so turning this on or off never remounts
+  // it: its music and YouTube players keep playing as they were.
+  const fullWidthTopBar = useUIStore((s) => s.fullWidthTopBar) && !shellOverlayMode;
+  const fullWidthTopBarRef = useRef<HTMLDivElement>(null);
+  const [fullWidthTopBarHeight, setFullWidthTopBarHeight] = useState(0);
+  // The shell makes room for the bar's height, and the docked windows start below it (readFloatView): both follow it
+  // when it comes, goes or changes height (hidden for a fullscreen Home app), without waiting for a window resize.
+  useLayoutEffect(() => {
+    const bar = fullWidthTopBarRef.current;
+    const update = () => {
+      setFullWidthTopBarHeight(fullWidthTopBar && bar ? bar.offsetHeight : 0);
+      window.dispatchEvent(new Event(FLOAT_VIEW_CHANGE_EVENT));
+    };
+    update();
+    if (!fullWidthTopBar || !bar || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [fullWidthTopBar]);
+  const editorPresentation = useUIStore((s) => s.editorFloat.presentation);
   // Chats and the panels share one sidebar (one sheet on a phone or tablet). An open panel takes Chats' place.
   const oneSidebarPanel = rightPanelOpen ? "right" : sidebarOpen ? "chats" : null;
   const mobileNavigationPanel = shellOverlayMode ? oneSidebarPanel : null;
@@ -729,7 +751,7 @@ export function AppShell({
       root.style.setProperty("--mari-chat-ui-inset-right", `${chatUiInsetRight}px`);
     };
     // Matches the globals.css rule that turns the slide off (reduced motion): nothing to wait for.
-    const noSlide = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const noSlide = window.matchMedia(REDUCED_MOTION_QUERY).matches;
     if (!chatUiInsetPublishedRef.current || noSlide) return publish();
     // A root style write restyles the whole app. Publish once a sidebar has slid or a resize drag has
     // paused, not in the frame that starts the slide or on every drag move. Only floating chat UI reads it.
@@ -745,7 +767,7 @@ export function AppShell({
     [],
   );
 
-  // ── Center-area compact detection ──
+  // Center-area compact detection
   // Side panels can shrink the center pane below the chat chrome's usable desktop
   // width even when the viewport itself is desktop-sized. Switch that pane to the
   // compact chat layout before toolbar controls begin colliding.
@@ -1018,19 +1040,26 @@ export function AppShell({
     <LorebookEditor />
   ) : null;
 
-  const showAmbientDecor = isPageActive && !activeChatId && !detailView && !botBrowserOpen && !gameAssetsBrowserOpen;
   const hasDetailView = detailView != null;
+  // A section editor can float over the chat (#10447). It sits in its float host on the full page too, chosen by the
+  // editor and not the viewport, so floating it, docking it back or crossing the phone breakpoint never remounts it.
+  const floatableEditorOpen = useUIStore(isFloatableEditorOpen) && hasDetailView;
+  const editorFloating = floatableEditorOpen && !shellOverlayMode && editorPresentation === "float";
+  // What the detail view hides: everything but a floating editor, which leaves the chat live and visible under it.
+  const detailCoversChat = hasDetailView && !editorFloating;
+  const showAmbientDecor =
+    isPageActive && !activeChatId && !detailCoversChat && !botBrowserOpen && !gameAssetsBrowserOpen;
   const trackerPanelModeAvailable = activeChat?.mode === "roleplay";
   const trackerPanelActive = trackerPanelEnabled && trackerPanelOpen && trackerPanelSurfaceOpen;
   const trackerPanelDetached = trackerPanelWindowTarget !== null;
   const trackerPanelSurfaceAvailable =
-    trackerPanelModeAvailable && !botBrowserOpen && !gameAssetsBrowserOpen && !hasDetailView;
+    trackerPanelModeAvailable && !botBrowserOpen && !gameAssetsBrowserOpen && !detailCoversChat;
   // The chat preference chooses the surface; its Trackers button controls visibility.
   const trackerPanelVisible = trackerPanelActive && trackerPanelSurfaceAvailable && !trackerPanelDetached;
   const chatSurfaceActive =
     !botBrowserOpen &&
     !gameAssetsBrowserOpen &&
-    !hasDetailView &&
+    !detailCoversChat &&
     (!shellOverlayMode || (!sidebarOpen && !rightPanelOpen && !trackerPanelVisible));
   const trackerWindowHost = trackerPanelWindowTarget?.popup ?? window;
 
@@ -1152,10 +1181,13 @@ export function AppShell({
         showAmbientDecor && "retro-scanlines noise-bg geometric-grid",
       )}
       style={
-        floatDockLeft || floatDockRight
+        floatDockLeft || floatDockRight || fullWidthTopBar
           ? ({
-              "--mari-dock-left": `${floatDockLeft}px`,
-              "--mari-dock-right": `${floatDockRight}px`,
+              ...(floatDockLeft || floatDockRight
+                ? { "--mari-dock-left": `${floatDockLeft}px`, "--mari-dock-right": `${floatDockRight}px` }
+                : {}),
+              // The full-width bar is drawn over the shell's top: the shell's row starts below it.
+              ...(fullWidthTopBar ? { paddingTop: fullWidthTopBarHeight } : {}),
             } as CSSProperties)
           : undefined
       }
@@ -1199,7 +1231,14 @@ export function AppShell({
           shellOverlayMode && hasDetailView && "z-50",
         )}
       >
-        <TopBar mobileTopbarNavigation={shellOverlayMode} />
+        {/* Not drawn (contents) unless the bar is full width; always here, so the bar never remounts. */}
+        <div
+          ref={fullWidthTopBarRef}
+          data-full-width-top-bar={fullWidthTopBar ? "" : undefined}
+          className={fullWidthTopBar ? "fixed inset-x-0 top-0 z-20" : "contents"}
+        >
+          <TopBar mobileTopbarNavigation={shellOverlayMode} />
+        </div>
         <div className="mari-app-background-paint relative flex flex-1 flex-col overflow-hidden">
           {/* Browser — kept mounted once opened so state persists across close/reopen */}
           <MountOnceWhenOpened open={botBrowserOpen} overlay>
@@ -1214,7 +1253,7 @@ export function AppShell({
             data-chat-covered={chatSurfaceActive ? undefined : "true"}
             className={cn(
               "mari-app-background-paint flex flex-1 flex-col overflow-hidden",
-              (botBrowserOpen || gameAssetsBrowserOpen || (!shellOverlayMode && hasDetailView)) && "hidden",
+              (botBrowserOpen || gameAssetsBrowserOpen || (!shellOverlayMode && detailCoversChat)) && "hidden",
             )}
             // Chat Settings and the chat's control bubbles open beside the Tracker window rather than under it.
             style={
@@ -1226,7 +1265,7 @@ export function AppShell({
             }
           >
             <Suspense fallback={<MainPaneFallback />}>
-              {(shellOverlayMode || !hasDetailView) && (
+              {(shellOverlayMode || !detailCoversChat) && (
                 <ChatArea
                   chatWindowIntroAllowed={
                     chatWindowIntroAllowed &&
@@ -1254,7 +1293,10 @@ export function AppShell({
                 aria-label={localizeUi("ui.layout.appshell.detailEditor")}
                 tabIndex={-1}
                 className={cn(
-                  "mari-detail-editor-surface mari-app-background-paint flex min-h-0 flex-1 flex-col overflow-hidden",
+                  // Floating, it takes no room beside the chat: its window is fixed over it.
+                  editorFloating
+                    ? "contents"
+                    : "mari-detail-editor-surface mari-app-background-paint flex min-h-0 flex-1 flex-col overflow-hidden",
                   shellOverlayMode &&
                     cn(
                       "mari-mobile-detail-sheet !fixed bottom-0 z-50 bg-[var(--background)]/95 shadow-2xl backdrop-blur-xl",
@@ -1264,7 +1306,13 @@ export function AppShell({
                     ),
                 )}
               >
-                <Suspense fallback={<MainPaneFallback />}>{detailView}</Suspense>
+                {floatableEditorOpen ? (
+                  <EditorFloatHost floating={editorFloating} canFloat={!shellOverlayMode}>
+                    <Suspense fallback={<MainPaneFallback />}>{detailView}</Suspense>
+                  </EditorFloatHost>
+                ) : (
+                  <Suspense fallback={<MainPaneFallback />}>{detailView}</Suspense>
+                )}
               </motion.aside>
             )}
           </AnimatePresence>
@@ -1470,6 +1518,7 @@ export function AppShell({
           className="absolute inset-y-0 z-40 hidden w-1 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--primary)]/30 focus-visible:bg-[var(--primary)]/40 focus-visible:outline-none md:block"
           style={{
             ...sidebarResize.separatorProps.style,
+            ...(fullWidthTopBar ? { top: fullWidthTopBarHeight } : {}),
             ...(sidebarOnLeft
               ? { left: floatDockSameSide + (desktopSidebarOpen ? liveSidebarWidth : 0) }
               : { right: floatDockSameSide + (desktopSidebarOpen ? Math.max(0, liveSidebarWidth - 4) : 0) }),

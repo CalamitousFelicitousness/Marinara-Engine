@@ -23,6 +23,7 @@ import { useTranslation as useUiTranslation } from "react-i18next";
 import { ProfessorMariAttachment, isProfessorMariImageAttachment } from "./mari-chat-helpers";
 import { WorkspaceToolCall } from "./mari-tool-presentation";
 import { Spinner } from "../../ui/Spinner";
+import { ComposerAttachmentViewer, type ComposerAttachmentViewing } from "../composer/ComposerAttachmentChips";
 
 /**
  * Text cut off mid-write: a bold or code span she has opened but not closed yet is closed for her, so it shows
@@ -42,7 +43,7 @@ export function closeStreamingMarkers(text: string): string {
   return out;
 }
 
-/** Slice 72: a name in her answer that opens its record (it replaces the reference cards under the answer). */
+/** A name in her answer that opens its record (it replaces the reference cards under the answer). */
 type MariReplyLink = {
   resource: MariReferencedResource;
   term: string;
@@ -206,7 +207,7 @@ export const CompactMarkdown = memo(function CompactMarkdown({
   content: string;
   /** Still being written: a caret leads the words and half-written bold/code shows as it will end up. */
   streaming?: boolean;
-  /** Slice 72: names to turn into links (a finished answer only). */
+  /** Names to turn into links (a finished answer only). */
   links?: readonly MariReplyLink[];
   onOpenLink?: (resource: MariReferencedResource) => void;
   /** Your `@` tokens in a sent message, marked as they were in the composer. */
@@ -332,7 +333,7 @@ export function ProfessorMariAttachedFiles({
   );
 }
 
-/** R11: files ride in the composer's top row as chips (thumbnail or file icon, name, ×), before "Aware of". */
+/** Files ride in the composer's top row as chips (thumbnail or file icon, name, ×), before "Aware of". */
 export function ProfessorMariAttachmentPreviews({
   attachments,
   isReading,
@@ -343,16 +344,29 @@ export function ProfessorMariAttachmentPreviews({
   onRemove: (index: number) => void;
 }) {
   const { t: localizeUi } = useUiTranslation();
+  // #10545: a picture chip opens the chat composers' picture viewer; her chips keep their pill look.
+  const [viewing, setViewing] = useState<ComposerAttachmentViewing | null>(null);
   return (
     <>
       {attachments.map((attachment, index) => (
         <span key={`${attachment.name}-${index}`} className="mari-composer-chip" title={attachment.name}>
           {isProfessorMariImageAttachment(attachment) ? (
-            <img src={attachment.data} alt="" className="mari-composer-chip__thumb" draggable={false} />
+            <button
+              type="button"
+              onClick={() => setViewing({ index, openedAt: new Date().toISOString() })}
+              className="mari-composer-chip__open"
+              aria-label={localizeUi("chat.input.viewAttachment", { name: attachment.name })}
+              title={localizeUi("chat.input.viewAttachment", { name: attachment.name })}
+            >
+              <img src={attachment.data} alt="" className="mari-composer-chip__thumb" draggable={false} />
+              <span className="mari-composer-chip__text">{attachment.name}</span>
+            </button>
           ) : (
-            <FileText aria-hidden="true" />
+            <>
+              <FileText aria-hidden="true" />
+              <span className="mari-composer-chip__text">{attachment.name}</span>
+            </>
           )}
-          <span className="mari-composer-chip__text">{attachment.name}</span>
           <button
             type="button"
             onClick={() => onRemove(index)}
@@ -370,6 +384,7 @@ export function ProfessorMariAttachmentPreviews({
           <span className="mari-composer-chip__text">{localizeUi("ui.chat.chatinput.readingFile")}</span>
         </span>
       ) : null}
+      <ComposerAttachmentViewer attachments={attachments} viewing={viewing} onClose={() => setViewing(null)} overMari />
     </>
   );
 }
@@ -447,7 +462,7 @@ export function MariReasoningPanel({
   );
 }
 
-/** Slice 72: a record's face beside its name (a step, a phase, a reply link): its avatar, else its initial. */
+/** A record's face beside its name (a step, a phase, a reply link): its avatar, else its initial. */
 export function MariFace({
   type,
   name,

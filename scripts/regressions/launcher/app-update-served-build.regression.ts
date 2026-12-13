@@ -1,7 +1,7 @@
 // regression-layout: source-path the service worker registration is checked in main.tsx and the PWA plugin's own text.
 /**
  * A waiting service worker prompts a refresh only when the page runs a build the server no longer
- * serves: a page loaded after a restart already runs the new build (playtest 2026-10-23).
+ * serves: a page loaded after a restart already runs the new build.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

@@ -1,10 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { useTranslation as useUiTranslation } from "react-i18next";
-import { useBackDismiss } from "../../hooks/use-back-dismiss";
-import { useDialogFocusScope } from "../../hooks/use-dialog-focus-scope";
-import { isBrowserExtensionUi } from "../../lib/chat-floating-ui-events";
-import { isModalOverlayOpen } from "../../lib/layer-stack";
 import { type FloatLimits, type FloatRect, type FloatView } from "../../lib/snap-dock-layout";
 import { FLOATING_WINDOW_Z_BASE } from "../../stores/floating-window.store";
 import { useUIStore } from "../../stores/ui.store";
@@ -12,15 +8,14 @@ import { useCardPacking } from "../ui/card-packing";
 import { FloatZonePreview } from "../ui/FloatZonePreview";
 import { Modal } from "../ui/Modal";
 import { NEUTRAL_SURFACE_VARIABLES } from "../ui/neutral-surface-styles";
+import { useFloatWindowDismiss } from "../ui/use-float-window-dismiss";
 import { floatRemPx, SnapFloatResizeHandles, useSnapFloat, type SnapFloatPlace } from "../ui/use-snap-float";
 
-// ──────────────────────────────────────────────
 // The connection editor's floating window (#10124)
 //
 // On a computer the editor floats like the panels: no backdrop, moved by its header, resized at its edges, docked at
 // a side or full screen. One place for every connection (ui.store connectionEditorFloat). Not a panel: no top-bar
 // button, no sidebar. The shared snap float (use-snap-float) does the moving; this is only its frame.
-// ──────────────────────────────────────────────
 
 export const CONNECTION_EDITOR_DOCK_ID = "connection-editor";
 
@@ -37,8 +32,6 @@ function startRect(view: FloatView, remPx: number): FloatRect {
 }
 
 const readPlace = (): SnapFloatPlace => useUIStore.getState().connectionEditorFloat;
-/** No dialog is open above it (a Modal; menus and popovers are not counted). */
-const notUnderModal = () => !isModalOverlayOpen();
 
 /**
  * Over the panels' windows: it opens from Connections, and a panel raised by a press stays behind it. FloatingWindow's
@@ -103,7 +96,7 @@ export function ConnectionEditorFloat({
   const sectionRef = useRef<HTMLElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  // Wide enough, its sections sit in two columns (Q2 of #10124), so a wide window scrolls less. Measured on its body,
+  // Wide enough, its sections sit in two columns (#10124), so a wide window scrolls less. Measured on its body,
   // so it follows a resize or a dock as it happens; another connection packs its own sections afresh.
   const [columns, setColumns] = useState(false);
   useLayoutEffect(() => {
@@ -130,30 +123,9 @@ export function ConnectionEditorFloat({
     startRect,
   });
 
-  // Focus moves into the window when it opens (the window itself: its Close is disabled while it loads or saves) and
-  // back to what opened it when it closes, unless a dialog (a Modal) is open above it then.
-  // With no backdrop it traps nothing.
-  useDialogFocusScope(true, sectionRef, sectionRef, undefined, undefined, notUnderModal, false);
-
-  // Escape and the back gesture close it as they closed the dialog it was: only while focus is in it, and never
-  // past a dialog or menu open above it (a confirm, a picker), which takes the key first.
-  const closeRef = useRef({ onClose, closeDisabled });
-  closeRef.current = { onClose, closeDisabled };
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
-      if (isBrowserExtensionUi(event.target) || isModalOverlayOpen()) return;
-      const section = sectionRef.current;
-      const inside = event.target instanceof Node && section?.contains(event.target);
-      if (!inside && !section?.contains(document.activeElement)) return;
-      if (!closeRef.current.closeDisabled) closeRef.current.onClose();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
-  useBackDismiss(true, () => {
-    if (!closeRef.current.closeDisabled) closeRef.current.onClose();
-  });
+  // Focus moves into the window (the window itself: its Close is disabled while it loads or saves); Escape and the
+  // back gesture close it as they closed the dialog it was.
+  useFloatWindowDismiss(true, sectionRef, onClose, closeDisabled);
 
   const zone = place.zone;
   return (

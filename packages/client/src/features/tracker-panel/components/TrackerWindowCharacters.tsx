@@ -101,6 +101,7 @@ export function TrackerWindowCharacters({
     activeChatId: chatId,
     customFields: [],
     personaStats: [],
+    personaPools: [],
     presentCharacters: characters,
     quests: [],
     patchField,

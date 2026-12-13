@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { totalmem } from "node:os";
 import { fileURLToPath } from "node:url";
+import { getHeapStatistics } from "node:v8";
 
 // Measured Vite heap needs. Without PWA generation (low-memory) it runs out of memory at 1152 MiB
 // and passes at 1280 MiB; with it (desktop) it runs out at 1280 MiB and passes at 1536 MiB.
@@ -11,6 +12,9 @@ const DESKTOP_HEAP = { targetMb: 2048, floorMb: 1536 };
 // The flag as one of the options Node reads, however its name is spelled (Node reads - and _ alike),
 // including the -percentage form (Node 24+).
 const HEAP_OPTION = /^--max[-_]old[-_]space[-_]size(?:[-_]percentage)?(?:=|$)/u;
+// tsc building the server runs out of memory at 1984 MiB and passes at 2048 MiB; it gets 3072 MiB
+// when half the device's memory allows, and never less than Node's own default.
+const DESKTOP_BUILD_HEAP_TARGET_MB = 3072;
 
 /**
  * NODE_OPTIONS split into options as Node reads it: whitespace separates them, double quotes group
@@ -64,6 +68,25 @@ export function resolveClientBuildHeapMb({
     constrainedMemoryBytes > 0 ? Math.min(totalMemoryBytes, constrainedMemoryBytes) : totalMemoryBytes;
   const deviceCapMb = Math.floor(memoryBytes / 1024 / 1024 / 2 / 128) * 128;
   return Math.min(targetMb, Math.max(floorMb, deviceCapMb));
+}
+
+/**
+ * The heap (MiB) the server build's tsc runs with, or null to keep the inherited limit: when Node's
+ * own default is already enough, or when NODE_OPTIONS already sets a heap (the user's, which wins).
+ */
+export function resolveDesktopClientBuildHeapMb({
+  env = process.env,
+  totalMemoryBytes = totalmem(),
+  constrainedMemoryBytes = process.constrainedMemory?.() ?? 0,
+  defaultHeapMb = Math.floor(getHeapStatistics().heap_size_limit / 1024 / 1024),
+} = {}) {
+  if (splitNodeOptions(env.NODE_OPTIONS ?? "").some((option) => HEAP_OPTION.test(option))) return null;
+  // 0, or more than the machine's memory, when there is no container limit.
+  const memoryBytes =
+    constrainedMemoryBytes > 0 ? Math.min(totalMemoryBytes, constrainedMemoryBytes) : totalMemoryBytes;
+  const deviceCapMb = Math.floor(memoryBytes / 1024 / 1024 / 2 / 128) * 128;
+  const heapMb = Math.min(DESKTOP_BUILD_HEAP_TARGET_MB, deviceCapMb);
+  return heapMb > defaultHeapMb ? heapMb : null;
 }
 
 /**

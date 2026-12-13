@@ -10,10 +10,10 @@
  *   - Import refusals and the install gate.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
 import {
   applyRulesetCombatChoice,
   createRulesetEncounter,
@@ -23,7 +23,6 @@ import {
   rulesetCombatOptions,
   rulesetSheetBuildSchema,
   rulesetWindowOptions,
-  supportedCapabilityApi,
   RULESET_PASS_OPTION,
   type RulesetCatalogEntry,
   type RulesetCombatStep,
@@ -34,21 +33,18 @@ import {
 } from "../../../../packages/shared/src/index.js";
 import type { TacticalGrid } from "../../../../packages/shared/src/features/tactical-combat/types.js";
 
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 const dataDir = mkdtempSync(join(tmpdir(), "marinara-move-after-"));
 process.env.DATA_DIR = dataDir;
 process.env.FILE_STORAGE_DIR = join(dataDir, "storage");
 const { getCapabilityPackageInstallIssue } =
   await import("../../../../packages/server/src/services/capability-packages/package-manager.service.js");
-const { createCombatDirector } = await import("../../../../packages/server/src/services/game/combat-director.service.js");
+const { createCombatDirector } =
+  await import("../../../../packages/server/src/services/game/combat-director.service.js");
 const { commandRulesetCombatDirector, createRulesetFight, rulesetDirectorStage, syncRulesetCombatants } =
   await import("../../../../packages/server/src/services/game/ruleset-combat-director.service.js");
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 280);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   const fiveE = (edit: (doc: Record<string, any>) => void = () => {}): Record<string, any> => {
     const doc = JSON.parse(fiveEText) as Record<string, any>;
     edit(doc);
@@ -251,8 +247,7 @@ try {
     assert.deepEqual(at(moved.state, "dragon"), { x: 10, y: 3 }, "elsewhere it flies on");
   }
 
-  // ── A blow that drops the last of the party: they still roll to live, so the fight goes on (laptop
-  //    pass 8 2026-10-26), and the dragon flies on as it would ──
+  // ── A blow that drops the last of the party: they still roll to live, so the fight goes on, and the dragon flies on as it would ──
   {
     const state = fight({ frail: true });
     who(state, "rogue").defeated = true;

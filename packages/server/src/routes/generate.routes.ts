@@ -28,6 +28,9 @@ import {
   backgroundTimeOfDay,
   AUDIO_MIME_MAP,
   getRoleplaySoundSource,
+  resolvePersonaStatsFieldSettings,
+  utf8ByteLength,
+  bytesToBase64,
 } from "@marinara-engine/shared";
 import {
   GAME_STARTING_GEAR_TAKEN_KEY,
@@ -52,12 +55,14 @@ import {
   type LorebookImageNotice,
 } from "../services/generation/lorebook-image-prompt.js";
 import {
+  KNOWLEDGE_PAGE_PICTURES_MEMORY_KEY,
   WRITER_REFERENCE_MEMORY_KEY,
   WRITER_REFERENCE_NAMES_MEMORY_KEY,
   collectWriterReferencePictures,
   imageConnectionTakesEntryPictures,
   imageModelGetsReferencePictures,
   readWriterReferenceNames,
+  writerRejectsPictures,
   writerVisionKey,
   type WriterReferencePayload,
 } from "../services/image/writer-reference-pictures.js";
@@ -160,16 +165,14 @@ import { saveHiddenCommandAnchor } from "./generate/hidden-command-anchor.js";
 import { saveGeneratedReply } from "./generate/save-generated-reply.js";
 import { buildGenerationInfoExtra } from "./generate/saved-message-extra.js";
 import { addsVisibleText, errorMessageWithCause, runToolRounds } from "./generate/tool-rounds.js";
-// ──────────────────────────────────────────────
 // Routes: Generation (SSE Streaming with Tool Use + Agent Pipeline)
-// ──────────────────────────────────────────────
 import type { FastifyInstance } from "fastify";
 import type { input as SchemaInput } from "zod";
 import { readChatMetadataSecret } from "../utils/stored-secrets.js";
 import { translateGeneratedMessage } from "../services/translation.service.js";
-import { randomInt, randomUUID } from "crypto";
-import { readFile } from "fs/promises";
-import { extname } from "path";
+import { randomInt } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
 import {
   DECISION_PROMPT_QUESTION_LIMIT_SETTINGS_KEY,
   parseDecisionPromptQuestionLimit,
@@ -191,8 +194,6 @@ import {
   hasDeferredRelocationConditionals,
   collectDeferredRelocationConditionOperands,
   DEFERRED_RELOCATION_CONDITIONAL_TOKEN_RE,
-  parseDeferredConditionalPayload,
-  selectConditionalPayloadBranch,
   appendChatSummaryEntryToMetadata,
   isAgentAvailableInChatMode,
   isAgentConfigDeleted,
@@ -222,8 +223,6 @@ import {
   normalizeVideoPromptInstructions,
   normalizeIllustratorVideoMode,
   normalizeTextForMatch,
-  formatSpeakerTag,
-  SPEAKER_CLOSE_TAG,
   stripLeadingMessageTimestamps,
   parseManagedGenerationParameterDefinitions,
   estimateTextTokens,
@@ -603,6 +602,7 @@ import {
 import { executeToolCalls } from "../services/tools/tool-executor.js";
 import { createAgentPipeline, type ResolvedAgent, type AgentInjection } from "../services/agents/agent-pipeline.js";
 import { DATA_DIR } from "../utils/data-dir.js";
+import { dataPath } from "../platform/data-layout.js";
 import {
   buildAgentReferenceContextBlock,
   effectiveAgentPromptTemplate,
@@ -613,6 +613,7 @@ import {
   resolveAgentResultType,
   type AgentExecConfig,
 } from "../services/agents/agent-executor.js";
+import { configuredPersonaPools } from "../services/agents/persona-stat-bars.js";
 import { matchCustomAgentActivation } from "./generate/agent-activation.js";
 import { listCharacterSprites } from "../services/game/sprite.service.js";
 import {
@@ -646,6 +647,7 @@ import {
   matchLibraryBackgroundForPlace,
   readBackgroundLibrary,
 } from "../services/generation/illustrator-background-reuse.js";
+import { readBackgroundMeta } from "../services/background-library-meta.js";
 import {
   loadGalleryBackgroundPins,
   locationBackgroundPinsApply,
@@ -693,7 +695,13 @@ import { countConversationMessagesAfterSummaryAnchor } from "../services/convers
 import { shouldAttachSummariesToAgents } from "../services/generation/roleplay-summary-retrieval.js";
 import { executeKnowledgeRetrieval } from "../services/agents/knowledge-retrieval.js";
 import { executeKnowledgeRouter } from "../services/agents/knowledge-router.js";
-import { extractFileText, getSourceFilePath } from "./knowledge-sources.routes.js";
+import { extractFileText, getFilePageSource, getSourceFilePath } from "./knowledge-sources.routes.js";
+import {
+  FILE_PAGES_TO_SEND,
+  choosePagesToSend,
+  resolveFilePageEmbedder,
+  searchFilePages,
+} from "../services/knowledge/file-pages.js";
 import { messageReplySchema, PROFESSOR_MARI_ID } from "@marinara-engine/shared";
 import { chunkAndEmbedMessages } from "../services/memory-recall.js";
 import {
@@ -730,12 +738,14 @@ import {
   collectLatestTrackerCharacterHistory,
   createLocalSidecarGenerationConnection,
   extractImageAttachmentDataUrls,
+  keepsHistoryCacheBoundary,
   postProcessMessages,
   appendSeparateAgentInjectionMessage,
   capSummarizedHistory,
   computeSummaryHideIds,
   computeSummaryMessageRange,
   selectRollingSummaryMessages,
+  groupSpeakerInstruction,
   injectIntoOutputFormatOrLastUser,
   getMessageConversationStartCharacterIds,
   getMessageHiddenFromAICharacterIds,
@@ -819,6 +829,7 @@ import {
   conversationPromptHistoryContent,
   formatConversationGroupOutputFormat,
   appendSentMediaNotes,
+  appendUserMediaNotes,
   isSentVideoAttachment,
   resolvePresetModePrompt,
 } from "./generate/conversation-prompt-formatting.js";
@@ -934,6 +945,7 @@ import {
 import { applyPromptPatchOperations } from "../services/generation/prompt-patch-runtime.js";
 import {
   applyAgentResultEffect,
+  personaWardrobeOwner,
   type BackgroundEffectTarget,
   type TrackerEffectTarget,
 } from "../services/generation/agent-result-effects/index.js";
@@ -1098,6 +1110,16 @@ import {
   type GenerationPromptMessage,
 } from "../services/generation/prompt-message-scope.js";
 import {
+  EMPTY_CONVERSATION_CONTEXT_MACRO_SLOTS,
+  decodeDeferredRelocationConditionals,
+  isRelocationConditionOperand,
+  relocationKeyForOperand,
+  replaceConversationContextMacro,
+  resolveConversationContextMacroSlots,
+  type ConversationContextMacroSlots,
+  type ConversationRelocationMacroKey,
+} from "../services/generation/conversation-context-macros.js";
+import {
   collectPastReasoningMetadata,
   limitPastReasoningMetadata,
   readChatCompletionsReasoningMetadata,
@@ -1166,7 +1188,10 @@ import {
 } from "../services/generation/committed-tracker-context.js";
 import {
   loadCharacterTrackerFieldsOff,
+  loadPersonaStatsFieldSettings,
+  omitPersonaStatsFieldsFromAgentContext,
   omitCharacterTrackerFieldsFromAgentContext,
+  resolveLivePromptPools,
 } from "../services/agents/agent-tracker-context.js";
 import { loadPriorBeholderState } from "../services/agents/beholder-state.js";
 import { gameGmPromptDecisionTexts, injectGameGmPromptRuntime } from "../services/generation/game-gm-prompt-runtime.js";
@@ -1215,164 +1240,6 @@ const PROFESSOR_MARI_INTERNAL_CHAT_MARKER = "professor-mari";
 const INDIVIDUAL_CONVERSATION_LOREBOOK_TOKEN = "__MARINARA_INDIVIDUAL_CONVERSATION_LOREBOOK__";
 /** How long a new request for a chat waits for that chat's stopped generation to unwind before refusing. */
 const STOPPED_GENERATION_RELEASE_WAIT_MS = 10_000;
-type ConversationContextMacroKey =
-  "context" | "commands" | "reactRules" | "replyRules" | "memories" | "lorebook" | "aboutMe";
-type ConversationRelocationMacroKey = Exclude<ConversationContextMacroKey, "aboutMe">;
-type ConversationContextMacroSlots = Record<ConversationContextMacroKey, boolean>;
-
-const CONVERSATION_RELOCATION_MACRO_KEYS: readonly ConversationRelocationMacroKey[] = [
-  "context",
-  "commands",
-  "reactRules",
-  "replyRules",
-  "memories",
-  "lorebook",
-];
-
-const EMPTY_CONVERSATION_CONTEXT_MACRO_SLOTS: ConversationContextMacroSlots = {
-  context: false,
-  commands: false,
-  reactRules: false,
-  replyRules: false,
-  memories: false,
-  lorebook: false,
-  aboutMe: false,
-};
-
-const CONVERSATION_CONTEXT_MACRO_ALIASES: Record<ConversationContextMacroKey, string[]> = {
-  context: ["context", "status"],
-  commands: ["commands", "commandList"],
-  reactRules: ["reactRules", "emojiReact"],
-  // Relocates the custom-emoji/sticker "reply" advertisement (the parity gap
-  // next to {{reactRules}}); rendered in conversation-custom-assets.ts (#3438).
-  // Single macro covering both emoji and sticker reply rules — deliberately no
-  // emoji-only/sticker-only aliases, since every alias renders the same block.
-  replyRules: ["replyRules"],
-  memories: ["memories", "memoryRecall"],
-  lorebook: ["lorebook", "lore"],
-  // Detection-only slot: when the preset hand-places participant bios via the
-  // {{char_about}} / {{persona_about}} field macros, suppress the automatic
-  // about-me block so it isn't duplicated (#3436). No placement alias — these
-  // field macros are rendered by the shared macro engine's flat pass.
-  aboutMe: ["char_about", "persona_about"],
-};
-
-function conversationContextMacroPattern(key: ConversationContextMacroKey): RegExp {
-  const aliases = CONVERSATION_CONTEXT_MACRO_ALIASES[key].map((alias) => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  return new RegExp(`\\{\\{\\s*(?:${aliases.join("|")})\\s*\\}\\}`, "gi");
-}
-
-// Maps a {{#if}} operand (bare `memories` or braced `{{memories}}`) back to its
-// relocation key, or null. A quoted literal (`"memories"`) or a dotted/prefixed
-// operand (`user.status`) is NOT a reference; About-me fields are excluded (they
-// are engine-resolved convo fields, not route-filled). Drives BOTH the defer
-// predicate and the token-based slot detection so the two can never disagree —
-// which a loose {{#if}}-body regex could not guarantee (#3449).
-function relocationKeyForOperand(operand: string): ConversationRelocationMacroKey | null {
-  const normalized = operand
-    .trim()
-    .replace(/^\{\{\s*|\s*\}\}$/g, "")
-    .replace(/^@/, "")
-    .trim()
-    .toLowerCase();
-  if (!normalized) return null;
-  for (const key of CONVERSATION_RELOCATION_MACRO_KEYS) {
-    if (CONVERSATION_CONTEXT_MACRO_ALIASES[key].some((alias) => alias.toLowerCase() === normalized)) return key;
-  }
-  return null;
-}
-
-function isRelocationConditionOperand(operand: string): boolean {
-  return relocationKeyForOperand(operand) !== null;
-}
-
-// Bare-placeholder detection only. Conditional references are OR'd in afterward
-// from the ACTUAL deferred tokens (collectDeferredRelocationConditionOperands +
-// relocationKeyForOperand), so slot detection stays in lock-step with the defer
-// decision — the previous loose regex over `{{#if …}}` bodies over-matched a
-// relocation word inside a quoted literal / dotted operand and dropped the
-// underlying retrieval (#3449).
-function resolveConversationContextMacroSlots(template: string): ConversationContextMacroSlots {
-  const slots: ConversationContextMacroSlots = { ...EMPTY_CONVERSATION_CONTEXT_MACRO_SLOTS };
-  for (const key of Object.keys(CONVERSATION_CONTEXT_MACRO_ALIASES) as ConversationContextMacroKey[]) {
-    slots[key] = conversationContextMacroPattern(key).test(template);
-  }
-  return slots;
-}
-
-/**
- * Evaluate deferred relocation {{#if}} tokens (encoded during the conversation
- * prompt pass, #3448) now that every relocation value is known, substituting
- * the inner relocation macros ({{memories}} etc.) from the same value map. The
- * values are seeded as variables under every alias spelling so bare and braced
- * operands both resolve. Mutates `messages` in place.
- */
-function decodeDeferredRelocationConditionals(
-  messages: GenerationPromptMessage[],
-  relocationValues: Record<ConversationRelocationMacroKey, string>,
-  baseContext: MacroContext,
-  options: { preserveKeys?: ReadonlySet<ConversationRelocationMacroKey> } = {},
-): void {
-  if (!messages.some((message) => hasDeferredRelocationConditionals(message.content))) return;
-
-  const relocationVariables: Record<string, string> = {};
-  for (const key of CONVERSATION_RELOCATION_MACRO_KEYS) {
-    const value = (relocationValues[key] ?? "").trim();
-    for (const alias of CONVERSATION_CONTEXT_MACRO_ALIASES[key]) {
-      relocationVariables[alias] = value;
-      relocationVariables[alias.toLowerCase()] = value;
-    }
-  }
-  const evalContext: MacroContext = {
-    ...baseContext,
-    variables: { ...baseContext.variables, ...relocationVariables },
-    localVariables: { ...baseContext.localVariables },
-  };
-
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]!;
-    if (!hasDeferredRelocationConditionals(message.content)) continue;
-    messages[index] = {
-      ...message,
-      content: message.content.replace(DEFERRED_RELOCATION_CONDITIONAL_TOKEN_RE, (match, encoded: string) => {
-        const payload = parseDeferredConditionalPayload(encoded);
-        if (!payload) {
-          logger.error("[generate/conversation] Malformed deferred relocation conditional token; dropping block");
-          return "";
-        }
-        const preserved = collectDeferredRelocationConditionOperands(match).some((operand) => {
-          const key = relocationKeyForOperand(operand);
-          return key ? options.preserveKeys?.has(key) === true : false;
-        });
-        if (preserved) return match;
-        const selected = selectConditionalPayloadBranch(payload, evalContext, { trimResult: false });
-        return resolveMacros(selected, evalContext, { trimResult: false });
-      }),
-    };
-  }
-}
-
-function replaceConversationContextMacro(
-  messages: GenerationPromptMessage[],
-  key: ConversationContextMacroKey,
-  content: string | null | undefined,
-): boolean {
-  const pattern = conversationContextMacroPattern(key);
-  let replaced = false;
-  const replacement = content?.trim() ?? "";
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]!;
-    pattern.lastIndex = 0;
-    if (!pattern.test(message.content)) continue;
-    pattern.lastIndex = 0;
-    messages[index] = {
-      ...message,
-      content: message.content.replace(pattern, replacement).trim(),
-    };
-    replaced = true;
-  }
-  return replaced;
-}
 
 /** Trusted callers construct the request; this runner does not authorize remote participants. */
 export type GenerationRunner = (
@@ -1682,7 +1549,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       : abortController.signal;
     const agentAbortController = new AbortController();
     const agentSignal = AbortSignal.any([generationSignal, agentAbortController.signal]);
-    const generationId = randomUUID();
+    const generationId = crypto.randomUUID();
     const customLorebookReadBehindRunKeys = new Set<string>();
     const presenceSkips = new ConversationPresenceSkips();
     const activeGenerationRecord: ActiveGeneration = {
@@ -1738,7 +1605,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         ? input.narrativeDirectorMode
         : null;
 
-    // ── Discord webhook URL (parsed once, used for mirroring below) ──
+    // Discord webhook URL (parsed once, used for mirroring below)
     // Stored encrypted (plain from older versions); the server resolves it, the browser only sees a mask.
     const discordWebhookUrl = readChatMetadataSecret(earlyMeta, "discordWebhookUrl");
     let pendingUserDiscordMsg = "";
@@ -1754,7 +1621,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
     // Save user message — skip for impersonate (no real user message to save)
     if (!input.impersonate && (input.userMessage || input.attachments?.length || input.pendingSpatialTransition)) {
-      // ── Commit game state: lock in the game state the user was seeing ──
+      // Commit game state: lock in the game state the user was seeing
       // Find the last assistant message's active swipe and commit its game state.
       // This ensures swipes/regens always use the state from the user's accepted turn.
       let spatialGameStateSnapshotId: string | null = null;
@@ -1908,7 +1775,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
     let runsChatModel = !impersonateConnectionOverride && fallbackConnectionId === chat.connectionId;
     let memoryRecallConnectionId = connId === "random" ? "random" : undefined;
 
-    // ── Random connection: pick one from the random pool ──
+    // Random connection: pick one from the random pool
     if (connId === "random") {
       const pool = await connections.listRandomPool().catch(releaseActiveGenerationAndRethrow);
       if (!pool.length) {
@@ -1993,7 +1860,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       impersonateFallbackConnection ??
       (await connections.getFallbackForMain().catch(releaseActiveGenerationAndRethrow));
     const mainFallbackBaseUrl = mainFallbackConnection ? resolveBaseUrl(mainFallbackConnection) : "";
-    let chatMeta = roomGenerationMetadata(parseExtra(chat.metadata));
+    // Summary entries live in their own table (#10629); the prompt reads them from chatMeta with the other settings.
+    const withChatSummaryEntries = async (raw: unknown): Promise<Record<string, unknown>> => ({
+      ...roomGenerationMetadata(parseExtra(raw)),
+      summaryEntries: await chats.getSummaryEntries(input.chatId, raw),
+    });
+    let chatMeta = await withChatSummaryEntries(chat.metadata).catch(releaseActiveGenerationAndRethrow);
     const requestTimeZone = normalizePromptTimeZone(input.userTimeZone);
     const storedPromptTimeZone = normalizePromptTimeZone(chatMeta.promptTimeZone);
     const conversationTimeZone =
@@ -2006,7 +1878,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           (current) => ({ ...current, promptTimeZone: requestTimeZone }),
           { touchUpdatedAt: false },
         );
-        if (updatedChat) chatMeta = roomGenerationMetadata(parseExtra(updatedChat.metadata));
+        if (updatedChat) chatMeta = await withChatSummaryEntries(updatedChat.metadata);
       } catch (err) {
         logger.warn(err, "[generate] Failed to remember timezone for chat %s", input.chatId);
       }
@@ -2114,14 +1986,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           { touchUpdatedAt: false },
         );
         if (updatedChat) {
-          chatMeta = roomGenerationMetadata(parseExtra(updatedChat.metadata));
+          chatMeta = await withChatSummaryEntries(updatedChat.metadata);
         }
       } catch (err) {
         logger.warn(err, "[generate] Failed to record autonomous accounting for chat %s", input.chatId);
       }
     };
 
-    // ── SSE progress helper: tells the client what phase we're in ──
+    // SSE progress helper: tells the client what phase we're in
     const sendProgress = (phase: string) => {
       sendSseEvent(reply, { type: "progress", data: { phase } });
     };
@@ -2168,9 +2040,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
     };
 
     try {
-      // ── Turn-game bot seats (UNO, etc.): drive the active game's bot players and
-      //    short-circuit the normal conversation pipeline. Gated by an explicit
-      //    flag so it can never affect a regular chat/roleplay generation. ──
+      // Turn-game bot seats (UNO, etc.): drive the active game's bot players and
+      // short-circuit the normal conversation pipeline. Gated by an explicit
+      // flag so it can never affect a regular chat/roleplay generation.
       if (input.turnGameBots && requestChatMode === "conversation") {
         await runTurnGameBotTurns({
           db: app.db,
@@ -2290,7 +2162,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       const supportsHiddenFromAI = chatMode === "conversation" || chatMode === "roleplay";
       const preferLatestVisibleGameState = shouldPreferLatestVisibleGameState(input);
 
-      // ── Conversation-start filter: find the latest "isConversationStart" marker ──
+      // Conversation-start filter: find the latest "isConversationStart" marker
       let startIdx = 0;
       for (let i = operationMessages.length - 1; i >= 0; i--) {
         const extra = parseExtra(operationMessages[i]!.extra);
@@ -2318,7 +2190,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       let regenerateUserMessage: SimpleMessage | null = null;
       let regenerateUserSourceMessage: SimpleMessage | null = null;
 
-      // ── Regeneration as swipe: exclude the target message from context ──
+      // Regeneration as swipe: exclude the target message from context
       if (input.regenerateMessageId) {
         regenMsg = scopedMessages.find((m: any) => m.id === input.regenerateMessageId);
         if (!regenMsg) {
@@ -2414,7 +2286,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             : { acceptedTravel: acceptedSpatialTravel },
         chatMeta,
       );
-      // The walk this turn tells (worldgen W8): a regeneration tells its reply's own again, else a new
+      // The walk this turn tells: a regeneration tells its reply's own again, else a new
       // turn tells the walk the game has pending. A continuation and the player's own turn tell none.
       const turnWalkPromise: Promise<WorldWalk | null> =
         chatMode === "game" && !input.impersonate && !input.continueMessageId
@@ -2427,7 +2299,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               return worldWalkFromMetadata(chatMeta);
             })()
           : Promise.resolve(null);
-      // The visit in town this turn tells (worldgen W8b), as the walk is told.
+      // The visit in town this turn tells, as the walk is told.
       const turnVisitPromise: Promise<WorldTownVisit | null> =
         chatMode === "game" && !input.impersonate && !input.continueMessageId
           ? (async () => {
@@ -2476,7 +2348,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               };
             })()
           : Promise.resolve({ walk: null, left: null });
-      // The story's turn (worldgen W10): what its script trips before this reply, read once (when the
+      // The story's turn: what its script trips before this reply, read once (when the
       // prompt is built, the player named by then) for the Game Master's prompt and for the reply, so both
       // tell the same turn. A continuation trips nothing, as it tells no walk.
       // The Game Master's intro message (1.339), on the reply that opens the game: the Experience's when its
@@ -2656,7 +2528,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         return row ? (parseGameStateRow(row as Record<string, unknown>) as unknown as Record<string, unknown>) : null;
       };
 
-      // ── Context message limit (from chat metadata, off by default) ──
+      // Context message limit (from chat metadata, off by default)
       const lorebookKeeperSettings = getLorebookKeeperSettings(chatMeta);
       const contextMessageLimit = chatMeta.contextMessageLimit as number | null;
       if (
@@ -2708,6 +2580,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         impersonate: input.impersonate,
         impersonateBlockAgents: input.impersonateBlockAgents,
       });
+      const personaFieldSettings = await loadPersonaStatsFieldSettings(agentsStore);
       const roleplayCommandAgentIds = new Set<string>();
       if (chatMode === "roleplay" && !input.impersonate) {
         if (isRoleplayCommandAllowed(chatMeta, "illustrate", null)) roleplayCommandAgentIds.add("illustrator");
@@ -2767,6 +2640,13 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           .map((agent) => agent.type as string),
       );
       const chatActiveAgentIds = rawChatActiveAgentIds.filter((agentId) => !deletedBuiltInAgentTypes.has(agentId));
+      const { personaPoolsLive, liveCharacterPoolKeys } = await resolveLivePromptPools({
+        agentsEnabled: chatEnableAgents,
+        activeAgentIds: chatActiveAgentIds,
+        personaFieldSettings,
+        characterFieldsOff: await loadCharacterTrackerFieldsOff(agentsStore),
+        readSnapshot: () => rawSelectedGameStateSnapshotPromise,
+      });
       const agentPromptTemplateSelections = normalizeAgentPromptTemplateSelectionMap(chatMeta.agentPromptTemplateIds);
       const hasPerChatAgentList = chatActiveAgentIds.length > 0;
       const perChatAgentSet = new Set(chatActiveAgentIds);
@@ -2801,8 +2681,28 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       ) => {
         if (!messageId || !updatedAttachments) return;
         try {
-          await chats.updateMessageExtra(messageId, { attachments: updatedAttachments });
-          return true;
+          // Captioning waits on the vision model. Merge only its caption fields into the message as it is now (read
+          // inside the message's patch queue, which version selection also holds), and only where the attachment still
+          // shows the same picture: another version picked meanwhile stays.
+          let merged = false;
+          await chats.updateMessageExtra(messageId, (existing) => {
+            const currentAttachments = existing.attachments;
+            if (!Array.isArray(currentAttachments)) return null;
+            const pictureOf = (attachment: PromptAttachment | undefined) =>
+              attachment?.galleryId ?? attachment?.url ?? attachment?.data ?? null;
+            const attachments = currentAttachments.map((attachment: unknown, index: number) => {
+              const captioned = updatedAttachments[index];
+              if (!attachment || typeof attachment !== "object" || !captioned) return attachment;
+              if (pictureOf(attachment as PromptAttachment) !== pictureOf(captioned)) return attachment;
+              const captionFields = Object.fromEntries(
+                Object.entries(captioned).filter(([key]) => key.startsWith("imageCaption")),
+              );
+              return { ...attachment, ...captionFields };
+            });
+            merged = true;
+            return { attachments };
+          });
+          return merged;
         } catch (error) {
           logger.warn(error, "[image-captioning] Failed to cache image captions for message %s", messageId);
           return false;
@@ -2817,7 +2717,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         if (!filePath) return null;
         const mimeType = SENT_SELFIE_MIME_TYPES[extname(filePath).slice(1).toLowerCase()];
         if (!mimeType) return null;
-        return `data:${mimeType};base64,${(await readFile(filePath)).toString("base64")}`;
+        return `data:${mimeType};base64,${bytesToBase64(await readFile(filePath))}`;
       };
       // ponytail: only the newest selfie messages are captioned, so a long chat (or a changed caption
       // model) never queues a caption call per old selfie before the reply; older selfies keep a saved
@@ -2826,7 +2726,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         chatMessages
           .filter(
             (message: any) =>
-              message.role === "assistant" && normalizePromptAttachments(message.extra)?.some(isSentSelfieAttachment),
+              // A selfie of the user's persona is the user's message (#10507).
+              (message.role === "assistant" || message.role === "user") &&
+              normalizePromptAttachments(message.extra)?.some(isSentSelfieAttachment),
           )
           .slice(-2)
           .map((message: any) => message.id),
@@ -2853,16 +2755,15 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           signal: generationSignal,
           debugMode: requestDebug,
         });
-        const selfieCaptionedAttachments =
-          m.role === "assistant" && selfieCaptionMessageIds.has(m.id)
-            ? await captionSentSelfies({
-                attachments: attachmentInputs.updatedAttachments ?? attachments,
-                imageCaptioning: imageCaptioningRuntime,
-                readImageDataUrl: readSentSelfieDataUrl,
-                signal: generationSignal,
-                debugMode: requestDebug,
-              })
-            : null;
+        const selfieCaptionedAttachments = selfieCaptionMessageIds.has(m.id)
+          ? await captionSentSelfies({
+              attachments: attachmentInputs.updatedAttachments ?? attachments,
+              imageCaptioning: imageCaptioningRuntime,
+              readImageDataUrl: readSentSelfieDataUrl,
+              signal: generationSignal,
+              debugMode: requestDebug,
+            })
+          : null;
         const updatedAttachments = selfieCaptionedAttachments ?? attachmentInputs.updatedAttachments;
         const captionsPersisted = await persistPromptAttachmentCaptions(
           typeof m.id === "string" ? m.id : null,
@@ -2885,6 +2786,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             updatedAttachments ?? attachments,
             chatMode === "conversation" && attachments?.some(isSentVideoAttachment) ? await getChatSpeakerNames() : [],
           );
+        else if (m.role === "user")
+          content = appendUserMediaNotes(content, updatedAttachments ?? attachments, personaSnapshotName);
         const hiddenFromAICharacterIds = getMessageHiddenFromAICharacterIds(m);
         const conversationStartForCharacterIds = getMessageConversationStartCharacterIds(m);
 
@@ -2961,7 +2864,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         wardrobeTriggers?: string;
       } = {};
       let persona: Awaited<ReturnType<typeof resolveChatUserIdentity>> = null;
-      // ── Game mode: apply segment edit overlays to message content ──
+      // Game mode: apply segment edit overlays to message content
       // Users can edit individual narration/dialogue segments in the VN UI.
       // Edits are stored as chat-metadata overlays; apply them so the model
       // sees the corrected text in its conversation history.
@@ -3022,7 +2925,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         postToDiscordWebhook(discordWebhookUrl, { content: pendingUserDiscordMsg, username: personaName });
       }
 
-      // ── Assembler path: use the highest-priority prompt preset for this generation ──
+      // Assembler path: use the highest-priority prompt preset for this generation
       const chatPromptPresetId = (chat.promptPresetId as string | null) ?? null;
       const presetCandidates = buildGenerationPromptPresetCandidates({
         chatMode,
@@ -3223,7 +3126,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               name: characterInfoById.get(id)?.name ?? id,
               active: activeCharacterSet.has(id),
             })),
-            // A resolved player, not its name: a persona named "User" is still the player (#10015, D5).
+            // A resolved player, not its name: a persona named "User" is still the player (#10015).
             persona: persona
               ? {
                   name: personaName,
@@ -3333,7 +3236,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               }),
               { touchUpdatedAt: false },
             );
-            if (updatedChat) chatMeta = roomGenerationMetadata(parseExtra(updatedChat.metadata));
+            if (updatedChat) chatMeta = await withChatSummaryEntries(updatedChat.metadata);
             sendSseEvent(reply, {
               type: "metadata_patch",
               data: { inactiveCharacterIds: selectedActivity.inactiveCharacterIds },
@@ -3348,7 +3251,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         }
       }
 
-      // ── Automated active characters (Merged Roleplay groups) ──
+      // Automated active characters (Merged Roleplay groups)
       // Keeps the active list equal to who is in the scene. A custom "Choose active chat
       // characters" agent owns the choice when the chat has one. Every failure keeps the list.
       const autoActiveMode = chatMeta.autoActiveCharacters;
@@ -3428,7 +3331,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               (current) => ({ ...current, inactiveCharacterIds: nextInactiveIds }),
               { touchUpdatedAt: false },
             );
-            if (updatedChat) chatMeta = roomGenerationMetadata(parseExtra(updatedChat.metadata));
+            if (updatedChat) chatMeta = await withChatSummaryEntries(updatedChat.metadata);
             characterIds = resolveActiveCharacterIds(allCharacterIds, chatMeta, { mode: chatMode, allowEmpty: true });
             sendSseEvent(reply, { type: "metadata_patch", data: { inactiveCharacterIds: nextInactiveIds } });
             logger.info(
@@ -3462,7 +3365,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         !input.impersonate;
       const effectiveGroupResponseOrder = smartResponseRequested ? "smart" : savedGroupResponseOrder;
 
-      // ── Professor Mari fetch follow-up loop ──
+      // Professor Mari fetch follow-up loop
       // After Mari executes a [fetch:], the fetched data is persisted to
       // chatMeta.mariContext but only injected into the prompt at the START
       // of a generation pass. Without a follow-up turn she goes silent
@@ -4126,7 +4029,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           return promptRegexScripts;
         };
 
-        // ── Apply regex scripts to prompt message content ──
+        // Apply regex scripts to prompt message content
         // Macro context is available now, so regex find/replace/trim fields can use prompt macros.
         // Gated to iteration 0 because applyRegexScriptsToPromptMessages mutates
         // message.content in place — running it again on a Mari follow-up pass
@@ -4313,7 +4216,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           lorebookScopeExclusions.unclaimedExcludedLorebookIds,
         );
 
-        // ── Compute chat embedding for semantic lorebook matching (if any entries are vectorized) ──
+        // Compute chat embedding for semantic lorebook matching (if any entries are vectorized)
         sendProgress("embedding");
         const _tEmbed = Date.now();
         let chatContextEmbedding: number[] | null = null;
@@ -4433,6 +4336,8 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             personaDescription,
             personaFields,
             sendPersonaPublicFace,
+            personaPoolsLive,
+            liveCharacterPoolKeys,
             personaStats: (() => {
               if (!persona?.personaStats) return undefined;
               if (typeof persona.personaStats !== "string") return persona.personaStats;
@@ -4573,7 +4478,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           );
         }
 
-        // ── Conversation mode: inject built-in DM-style system prompt ──
+        // Conversation mode: inject built-in DM-style system prompt
         let convoAwarenessBlock: string | null = null;
         if (chatMode === "conversation") {
           const deferPresenceDelayToResponders = characterIds.length > 1 && groupGenerationMode === "individual";
@@ -4673,7 +4578,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           finalMessages = preparedHistory.finalMessages;
           conversationRecallHistory = preparedHistory.recallHistoryMessages;
 
-          // ── Conversation-mode profiles (Convo ONLY): display name, about-me, behavior ──
+          // Conversation-mode profiles (Convo ONLY): display name, about-me, behavior
           // Built entirely inside this branch, so none of these fields can reach
           // RP/VN/Game prompts. `convoFields` is set on the shared macro context here
           // (never elsewhere), so {{char_about}}/{{convo_behavior}}/etc. resolve to ""
@@ -4833,7 +4738,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               (chatMode !== "conversation" || (await hasChatVideoConnection(app.db, chatMeta))),
           });
 
-          // ── Home Professor Mari: inject assistant knowledge & commands ──
+          // Home Professor Mari: inject assistant knowledge & commands
           // The instruction half (stablePrompt) rides the system message so it
           // stays a static, cacheable prefix; the volatile half (name lists +
           // fetched data) is injected as a tail user message below so a library
@@ -4846,7 +4751,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               lorebooksStore,
               chats,
               presets,
-              // Rank the name lists by relevance to the current message (#4768 ph3);
+              // Rank the name lists by relevance to the current message (#4768);
               // degrades to the alphabetical list when the embedder is unavailable.
               // Use the effective current input so a regeneration (no input.userMessage)
               // still ranks against the preserved original text.
@@ -4897,7 +4802,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             );
           }
 
-          // ── Cross-chat awareness: show messages from other chats this character is in ──
+          // Cross-chat awareness: show messages from other chats this character is in
           // (awarenessBlock is injected later, after persona info)
           const crossChatEnabled = chatMeta.crossChatAwareness !== false; // on by default
           conversationCrossChatAwarenessEnabled = crossChatEnabled;
@@ -5003,7 +4908,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             );
           }
 
-          // ── Lorebook injection for conversation mode ──
+          // Lorebook injection for conversation mode
           {
             if (deferConversationLorebookScanToResponder) {
               // Smart and Sequential Individual generations do not know the responder yet.
@@ -5041,7 +4946,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
         }
 
-        // ── Lorebook injection for preset-less Roleplay ──
+        // Lorebook injection for preset-less Roleplay
         // Conversation mode handles this above; game mode handles it below;
         // preset-driven chats get lorebook content via the preset assembler.
         if (!presetId && chatMode === "roleplay") {
@@ -5107,8 +5012,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           await injectCharacterAdvancedPrompts();
         }
 
-        // ── Author's Notes injection ──
-        // Chat-local note plus active presets, each at its own depth.
+        // Author's Notes injection: chat-local note plus active presets, each at its own depth.
         const authorNoteEntries = collectAuthorNoteEntries(chatMeta, await authorNotePresetsStore.list(), (raw) =>
           resolveMacros(raw, promptMacroContext, deferCharacterMacros ? { deferCharacterMacros: "all" } : undefined),
         );
@@ -5582,6 +5486,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             personaFields,
             sendPersonaPublicFace,
             persona,
+            personaPoolsLive,
             promptTemplateSources: identityFallbackPromptTemplateSources,
             resolvePromptMacros,
             isConversation: chatMode === "conversation",
@@ -5627,7 +5532,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
         let canonicalGamePartyNames: string[] = [];
 
-        // ── Roleplay played by a ruleset ──
+        // Roleplay played by a ruleset
         // A Roleplay chat pinned to a ruleset from its Chat Settings runs the sheet, check and clock
         // passes a game runs (they key off the pin and the cards, not the mode), and its narrator is
         // taught them in the prompt tail. Rooms keep their own command allowlist, so they are left out.
@@ -5689,12 +5594,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
         }
 
-        // ── One-request dice: the roll_dice split (#6215) ──
+        // One-request dice: the roll_dice split (#6215)
         // Resolved here, above the GM format reminder, because the reminder has to describe the
         // tool exactly when the turn offers it. Both facts below are read twice: once by the
         // reminder, once by the tool resolution far below, and they must be the same answer.
         const oneRequestDiceTurn = chatMode === "game" && !input.impersonate && isOneRequestDiceEnabled(chatMeta);
-        // ── One-request dice: the sighted pool sub-option (#6215) ──
+        // One-request dice: the sighted pool sub-option (#6215)
         // Off by default, and only ever read while the switch above is on. The session is
         // loaded once for the whole turn and shared by the prompt block and both readers,
         // because the queue the model was SHOWN and the queue the engine spends from have to
@@ -5752,7 +5657,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
         let addressMode: "party" | "gm" | undefined;
         // The d20 faces the player's own message threw for this turn: the only die the Game Master
-        // may write into a check for them (laptop 2026-10-26).
+        // may write into a check for them.
         let playerD20s: number[] = [];
         if (chatMode === "game") {
           // The lore written after the GM's prompt: the game's standing instructions go in front of
@@ -5804,7 +5709,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             });
           canonicalGamePartyNames = gmCtx.partyNames;
 
-          // ── Lorebook injection for game mode ──
+          // Lorebook injection for game mode
           if (!presetHandledLorebooks) {
             sendProgress("lorebooks");
             const lorebookResult = await processLorebooks(
@@ -6013,7 +5918,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   },
                 ).start
               : normalizeGameInventoryStacks(chatMeta.gameInventory);
-          // A game with no ruleset buys, pays and earns in its setting kit's money (worldgen W6b).
+          // A game with no ruleset buys, pays and earns in its setting kit's money.
           const promptKitItems =
             chatMeta.gameRuleset == null ? worldKitItems(marinaraGameWorldKit(chatMeta)) : undefined;
           // What each ruleset item the party holds is, for the Game Master: read when one is held, or
@@ -6038,15 +5943,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           const promptRepliesAll = () =>
             (promptRepliesRead ??= gameRepliesBefore(app.db, input.chatId, input.regenerateMessageId ?? null));
           const promptReplies = async () => (await promptRepliesAll()).scoped;
-          // The place in force: the map's location when the game's atlas puts the party at a world place
-          // (worldgen W7), else the place the replies last named.
+          // The place in force: the map's location when the game's atlas puts the party at a world place, else the place the replies last named.
           const promptPlace = async () => {
             const ladder = (
               pinnedGameRuleset?.status === "ok"
                 ? pinnedGameRuleset.definition.items?.market
                 : promptKitItems?.definition.items?.market
             )?.places;
-            // A walk this turn tells has taken the party where it walked (worldgen W8).
+            // A walk this turn tells has taken the party where it walked.
             const walk = promptWorld ? await turnWalkPromise : null;
             // A visit in town to a named place there, or else a walk, has taken the party where it went; a
             // visit in a town the party has since walked away from does not.
@@ -6071,16 +5975,16 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               ladder,
             );
           };
-          // Where the party is in the game's world (worldgen W1): the place last said, when the world
+          // Where the party is in the game's world: the place last said, when the world
           // lists it, else where the world starts the party until the Game Master says.
           const promptWorld = await loadGameWorld(app.db, input.chatId, chatMeta);
-          // The people the party has already met (worldgen W2), so the block offers only new ones.
+          // The people the party has already met, so the block offers only new ones.
           const promptMet = new Set(
             (Array.isArray(chatMeta.gameNpcs) ? (chatMeta.gameNpcs as GameNpc[]) : []).flatMap((npc) =>
               typeof npc.worldId === "string" ? [npc.worldId] : [],
             ),
           );
-          // What the story says to the Game Master this turn (worldgen W10): its values, the directions in
+          // What the story says to the Game Master this turn: its values, the directions in
           // force, the scene just shown, and what it asks now.
           const promptTurnStory = await turnStory();
           // The Experience's companions (1.347), told with the story.
@@ -6121,7 +6025,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           })();
           const promptWhereYouAre = promptWorld
             ? await (async () => {
-                // The world as the story has left it (worldgen W4): the ledger in all the replies.
+                // The world as the story has left it: the ledger in all the replies.
                 const present = worldPresent(promptWorld, (await promptRepliesAll()).ledger);
                 const before = await promptPlace();
                 const walk = await turnWalkPromise;
@@ -6151,7 +6055,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 );
               })()
             : undefined;
-          // The past the Game Master asked for in its last reply (worldgen W3).
+          // The past the Game Master asked for in its last reply.
           const promptHistoryAsked = promptWorld
             ? worldHistoryAnswerText(promptWorld, (await promptReplies()).at(-1) ?? "")
             : undefined;
@@ -6372,8 +6276,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               promptCharges,
             ),
             ...(gameStandIn ? { playerBagName: gameStandIn } : {}),
-            // Who has not taken the ruleset's starting gear yet, the player's own bag keyed "" (laptop v3
-            // 2026-10-26: the opening handed out class gear, then the kit doubled it).
+            // Who has not taken the ruleset's starting gear yet, the player's own bag keyed "" (the opening handed out class gear, then the kit doubled it).
             ...(() => {
               if (pinnedGameRuleset?.status !== "ok" || !pinnedGameRuleset.definition.items?.startingGear) return {};
               const taken = readGameStartingGearTaken(chatMeta[GAME_STARTING_GEAR_TAKEN_KEY]);
@@ -6486,14 +6389,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           });
         }
 
-        // ── Inject cross-chat awareness (after persona info so it appears right before chat history) ──
+        // Inject cross-chat awareness (after persona info so it appears right before chat history)
         if (convoAwarenessBlock) {
           const firstUserIdx = finalMessages.findIndex((m) => m.role === "user" || m.role === "assistant");
           const insertAt = firstUserIdx >= 0 ? firstUserIdx : finalMessages.length;
           finalMessages.splice(insertAt, 0, { role: "system", content: convoAwarenessBlock });
         }
 
-        // ── Memory recall: semantic retrieval of relevant past conversation fragments ──
+        // Memory recall: semantic retrieval of relevant past conversation fragments
         // Default: on for conversation mode and scene chats, off for roleplay (opt-in via chat settings)
         const memoryRecallDefault = chatMode === "conversation" || isSceneChat;
         const enableMemoryRecall =
@@ -6627,7 +6530,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         // A preset's Memory Recall marker that recall did not fill (off, nothing recalled) leaves the prompt.
         finalMessages = stripMemoryRecallSlot(finalMessages);
 
-        // ── Deferred relocation {{#if}} decode (#3448) ──
+        // Deferred relocation {{#if}} decode (#3448)
         // Every relocation value is now known: evaluate {{#if memories != ""}} /
         // {{#if lorebook contains "x"}} etc. and fill in their inner macros.
         if (chatMode === "conversation") {
@@ -6678,7 +6581,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         }
         const characterMacroProfilesById = buildCharacterMacroProfilesById(charInfo);
 
-        // ── Group chat processing ──
+        // Group chat processing
         // Preserve group-chat behavior when the user temporarily disables all but
         // one participant. The active list still controls who may respond.
         const isGroupChat = chatMode === "roleplay" ? allCharacterIds.length > 1 : characterIds.length > 1;
@@ -6731,10 +6634,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
 
           if (groupChatMode === "merged" && groupSpeakerColors && chatMode !== "conversation") {
-            const charNames = charInfo.map((c) => c.name);
-            groupInstructions.push(
-              `- Since this is a group chat, wrap each character's dialogue in ${formatSpeakerTag("name")}...${SPEAKER_CLOSE_TAG} tags. Tags can appear inline with narration, they don't need to be on separate lines. Example: ${formatSpeakerTag(charNames[0] ?? "John")}"Hello there,"${SPEAKER_CLOSE_TAG} [action beat/dialogue tag].`,
-            );
+            groupInstructions.push(groupSpeakerInstruction(charInfo.map((c) => c.name)));
           }
 
           if (groupInstructions.length > 0) {
@@ -6761,6 +6661,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         // user's Tracker Panel edits, also those made while the reply was written. The swipe before lends only
         // its locks and hidden fields, with the values they hold; the rest belongs to the telling it replaces,
         // such as the NPCs that telling brought in (#9697).
+        const personaFieldAgents = resolvedAgents
+          .filter((agent) => resolveAgentResultType(agent) === "persona_stats_update")
+          .map((agent) => resolvePersonaStatsFieldSettings(agent.settings));
         const regeneratedSwipeBase = async (messageId: string, swipeIndex: number) => {
           const replaced =
             input.regenerateMessageId && messageId && swipeIndex > 0
@@ -6775,6 +6678,12 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           return regeneratedSwipeTrackerBase(
             projectGameSnapshotLocation(start, ownerSpatialProjection),
             projectGameSnapshotLocation(replacedWithEdits, ownerSpatialProjection),
+            agentContext.persona?.personaStats?.enabled ? agentContext.persona.personaStats.bars : null,
+            // Pools seed only while a Persona Stats agent tracks them, or an untracked chat would own stale card values.
+            personaFieldAgents.some((settings) => settings.fieldsOn.includes("pools"))
+              ? configuredPersonaPools(agentContext.persona?.rpgStats)
+              : null,
+            personaFieldAgents.find((settings) => settings.fieldsOn.includes("customFields"))?.customFields ?? null,
           ) as typeof baseGameStateSnapshot;
         };
 
@@ -6966,6 +6875,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 appearance: resolvePersonaPromptText(personaFields.appearance) || undefined,
                 outfit: resolvePersonaPromptText(personaFields.outfit) || undefined,
                 wardrobeOutfitTags: persona?.wardrobeOutfitTags ?? null,
+                // A persona that is one of the chat's characters, active or not, is the Character Tracker's (#10465).
+                ...(persona?.wardrobeChoices && !allCharacterIds.includes(persona.wardrobeChoices.id)
+                  ? { wardrobe: persona.wardrobeChoices }
+                  : {}),
                 scenario: resolvePersonaPromptText(personaFields.scenario) || undefined,
                 publicFace: resolvePersonaPromptText(personaFields.publicFace) || undefined,
                 ...(persona?.personaStats
@@ -7051,6 +6964,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           signal: agentSignal,
         };
         omitCharacterTrackerFieldsFromAgentContext(agentContext, characterFieldsOff);
+        agentContext.personaPoolsLive = personaPoolsLive;
+        agentContext.liveCharacterPoolKeys = liveCharacterPoolKeys;
+        omitPersonaStatsFieldsFromAgentContext(agentContext, personaFieldSettings);
 
         const latestBeholderState = await loadPriorBeholderState({
           agentsStore,
@@ -7070,6 +6986,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           beholderState: latestBeholderState,
           wrapFormat,
           characterFieldsOff,
+          personaFieldSettings,
         });
 
         // Free keyword and cadence checks have already removed ineligible agents.
@@ -7346,7 +7263,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             agentContext.memory._lorebookKeeperTargetLorebookName = targetLorebookName;
           }
 
-          // ── Interval gating: only run every N user/assistant messages ──
+          // Interval gating: only run every N user/assistant messages
           const lkAgent = resolvedAgents.find((a) => a.type === "lorebook-keeper")!;
           const runInterval = (lkAgent.settings.runInterval as number) ?? 8;
           const historicalLorebookTarget = getLorebookKeeperAutomaticTarget(
@@ -7371,7 +7288,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             resolvedAgents.splice(resolvedAgents.indexOf(lkAgent), 1);
           }
 
-          // ── Feed existing target-lorebook entries to the agent for deduplication ──
+          // Feed existing target-lorebook entries to the agent for deduplication
           if (resolvedAgents.some((a) => a.type === "lorebook-keeper")) {
             try {
               const existingEntries = await loadLorebookKeeperExistingEntries(
@@ -7485,23 +7402,15 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           agentContext.memory._currentBackground = currentBackground;
           let library: Array<{ filename: string; tags: string[] }> = [];
           try {
-            const { readdirSync, readFileSync, existsSync } = await import("fs");
-            const { join, extname } = await import("path");
-            const bgDir = join(DATA_DIR, "backgrounds");
+            const { readdirSync, existsSync } = await import("node:fs");
+            const { extname } = await import("node:path");
+            const bgDir = dataPath(DATA_DIR, "backgrounds");
             if (existsSync(bgDir)) {
               const exts = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"]);
               const files = readdirSync(bgDir).filter((f: string) => exts.has(extname(f).toLowerCase()));
 
               // Load metadata (tags)
-              let meta: Record<string, { tags: string[] }> = {};
-              const metaPath = join(bgDir, "meta.json");
-              if (existsSync(metaPath)) {
-                try {
-                  meta = JSON.parse(readFileSync(metaPath, "utf-8"));
-                } catch {
-                  /* */
-                }
-              }
+              const meta = readBackgroundMeta(bgDir);
 
               library = files.map((f: string) => ({ filename: f, tags: meta[f]?.tags ?? [] }));
               if (currentBackground && isChatBackgroundWeatherVersion(currentBackground)) {
@@ -7650,8 +7559,72 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // Load uploaded file sources
           try {
             const sourceFileIds = (knowledgeRetrievalAgent.settings.sourceFileIds as string[]) ?? [];
-            if (sourceFileIds.length > 0) {
-              for (const fileId of sourceFileIds) {
+            // "Search files by page": only the pages closest to the latest messages, not every file whole. A file
+            // still getting ready goes whole this once.
+            let wholeFileIds = sourceFileIds;
+            // A regeneration reuses the cached Knowledge Retrieval result (shouldRunKR), so no pages are searched.
+            if (
+              sourceFileIds.length > 0 &&
+              knowledgeRetrievalAgent.settings.searchFilesByPage === true &&
+              !input.regenerateMessageId
+            ) {
+              // A search that fails (embedding model gone, say) leaves every file to go whole, as with the switch off.
+              try {
+                const files = sourceFileIds.flatMap((fileId) => {
+                  const file = getFilePageSource(fileId);
+                  return file ? [file] : [];
+                });
+                const query = agentContext.recentMessages
+                  .slice(-4)
+                  .map((message) => message.content)
+                  .join("\n")
+                  .slice(-4000);
+                // A model on record as refusing pictures gets none, and so no page that is only a picture: those
+                // are left out of the search, so they take no place from a page with words.
+                const refusesPictures = writerRejectsPictures(
+                  writerVisionKey(knowledgeRetrievalAgent.connectionId, knowledgeRetrievalAgent.model),
+                );
+                // Twice as many as are sent, so a page without text whose picture is not sent leaves room for the next.
+                const found = await searchFilePages({
+                  files,
+                  query,
+                  embedder: await resolveFilePageEmbedder(app.db),
+                  topK: FILE_PAGES_TO_SEND * 2,
+                  textOnly: refusesPictures,
+                  signal: agentSignal,
+                });
+                const { pages: sentPages, pictures } = await choosePagesToSend(
+                  found.pages,
+                  refusesPictures ? { pictureLimit: 0 } : {},
+                );
+                for (const page of sentPages) {
+                  const where = page.kind === "page" ? `page ${page.page}` : `section ${page.page}`;
+                  materialParts.push(
+                    `## File: ${page.name}, ${where}\n${page.text || "(This page has no text; see its picture.)"}`,
+                  );
+                }
+                if (pictures.length > 0) {
+                  agentContext.memory[KNOWLEDGE_PAGE_PICTURES_MEMORY_KEY] = {
+                    instruction:
+                      "These are pages from the source files whose text is missing or incomplete. Read them as source material.",
+                    pictures,
+                  };
+                }
+                wholeFileIds = found.notReady.map((file) => file.id);
+                logger.debug(
+                  "[knowledge-pages] Sent %d page(s) (%d as pictures); %d file(s) not searchable yet",
+                  sentPages.length,
+                  pictures.length,
+                  wholeFileIds.length,
+                );
+              } catch (error) {
+                if (agentSignal?.aborted) throw error;
+                logger.warn(error, "[knowledge-pages] Page search failed; sending the files whole");
+                wholeFileIds = sourceFileIds;
+              }
+            }
+            if (wholeFileIds.length > 0) {
+              for (const fileId of wholeFileIds) {
                 try {
                   const sourceInfo = await getSourceFilePath(fileId);
                   if (!sourceInfo) continue;
@@ -7756,9 +7729,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
         }
 
-        // ────────────────────────────────────────
         // Tracker Data Injection
-        // ────────────────────────────────────────
         // The Card Evolution Auditor proposes user-facing character-card edits,
         // so gate it by message cadence instead of auditing every turn.
         if (resolvedAgents.some((a) => a.type === "card-evolution-auditor")) {
@@ -7805,6 +7776,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           chatMetadata: chatMeta,
           wrapFormat,
           characterFieldsOff,
+          personaFieldSettings,
           placeSection: (agentType, content) => {
             const tokens = runtimeAgentSectionTokens.get(agentType);
             return !!tokens && replaceRuntimeAgentSection(finalMessages, tokens, content);
@@ -8305,9 +8277,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         let directorSecretPlotResults: AgentResult[] = [];
         let directorSecretPlotArcForPrompt: unknown = directorSecretPlotMemory.overarchingArc;
 
-        // ────────────────────────────────────────
         // Phase 1: Pre-generation agents
-        // ────────────────────────────────────────
         logger.debug(`[timing] Prompt assembly + context: ${Date.now() - _tAssemble}ms`);
         // Only run pre-gen agents on fresh generations (user sent a new message),
         // NOT on regenerations/swipes — EXCEPT for context-injection agents (like
@@ -8337,7 +8307,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           (a) => a.phase === "pre_generation" && !EXCLUDED_FROM_PIPELINE.has(a.type) && !reviewedAgentTypes.has(a.type),
         );
 
-        // ── Run pre-gen agents, knowledge retrieval, and knowledge router in parallel when possible ──
+        // Run pre-gen agents, knowledge retrieval, and knowledge router in parallel when possible
         const shouldRunKR = !!(
           knowledgeRetrievalAgent &&
           agentContext.memory._knowledgeRetrievalMaterial &&
@@ -8558,7 +8528,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           const [preGenResult, krResult, routerResult] = await Promise.all([preGenPromise, krPromise, krRouterPromise]);
           contextInjections = [...reviewedAgentInjections, ...preGenResult];
 
-          // ── Failure gate: only block generation if a critical pre-gen agent failed ──
+          // Failure gate: only block generation if a critical pre-gen agent failed
           // Secret plot maintenance shapes the hidden arc — generating without
           // it would produce incoherent output. Other agents are enhancement-only.
           const preGenResults = [
@@ -8865,14 +8835,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
         }
 
-        // ── Early exit if client disconnected during knowledge retrieval / injection ──
+        // Early exit if client disconnected during knowledge retrieval / injection
         if (generationSignal.aborted) return;
 
-        // ── Main Generation Tool Configuration ──
+        // Main Generation Tool Configuration
         // Tool definitions (toolDefs) and custom tool metadata (customToolDefs)
         // were already resolved earlier for the agent pipeline and are reused here.
 
-        // ── Impersonate: inject instruction to respond as the user's character ──
+        // Impersonate: inject instruction to respond as the user's character
         // Only on the user's actual turn (iteration 0). A Mari follow-up pass
         // is a continuation of the assistant's prior message, not a new user
         // turn, so re-injecting impersonate/prefill would scramble the prompt.
@@ -8908,7 +8878,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         // final reply's, so only this may stand in for an empty Game Mode reply.
         let replyThinking = "";
         let allResponses: string[] = [];
-        // The scenes a game reply shows as written (worldgen W10): a rewrite of the reply must keep them.
+        // The scenes a game reply shows as written: a rewrite of the reply must keep them.
         let turnShownScenes: readonly string[] = [];
         // The earlier parts of the last reply, when it was split at scene breaks; its last part is the last response.
         let lastReplyEarlierParts: Array<{ message: any; content: string }> = [];
@@ -8949,7 +8919,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
         const streamOutput = new GenerationStreamOutput(
           reply,
           holdForTextRewrite,
-          // ── One-request dice: the stream filter (#6215) ──
+          // One-request dice: the stream filter (#6215)
           // A placeholder and a branch block both stream before the chance pass runs, so
           // without this the player watches `[[roll: 2d6+3]]` appear and silently become a
           // number. Held here, the finished text arrives through content_replace instead.
@@ -9312,7 +9282,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           return fallback ? [fallback] : [];
         };
 
-        // ── Determine characters to generate for ──
+        // Determine characters to generate for
         // Individual group mode: each character responds separately
         // Merged/single: one generation for the first (or mentioned) character
         const usesIndividualGroupGeneration = groupChatMode === "individual";
@@ -9871,6 +9841,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               content: message.content,
               ...(message.contextKind ? { contextKind: message.contextKind } : {}),
               ...(message.scopedToUserRole ? { scopedToUserRole: true } : {}),
+              ...(message.historyCacheBreakpoint ? { historyCacheBreakpoint: true } : {}),
               ...(message.images?.length ? { images: message.images } : {}),
               ...(message.files?.length ? { files: message.files } : {}),
               ...(message.providerMetadata ? { providerMetadata: message.providerMetadata } : {}),
@@ -10042,7 +10013,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             ...providerRuntime.chatOverrideParams,
           };
           const prepareProviderMessages = (messages: ChatMessage[]): ChatMessage[] =>
-            postProcessMessages(messages, providerMessageParameters, prefillTurn.endsOnPrefill);
+            postProcessMessages(messages, providerMessageParameters, prefillTurn.endsOnPrefill, {
+              keepHistoryCacheBoundary: keepsHistoryCacheBoundary(conn, mainFallbackConnection),
+            });
 
           let advancedMemoryReceipt: AdvancedMemoryReceipt | undefined;
           let advancedMemorySnapshot: AdvancedMemorySnapshot | undefined;
@@ -10194,7 +10167,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 : requestCount === 1
                   ? tokensLastRequestInput
                   : addedToLostPrompt
-                    ? tokensLastRequestInput - Buffer.byteLength(JSON.stringify(addedToLostPrompt))
+                    ? tokensLastRequestInput - utf8ByteLength(JSON.stringify(addedToLostPrompt))
                     : null;
             if (outgoingInput !== null)
               maxMainRequestInputTokens = Math.max(maxMainRequestInputTokens ?? 0, outgoingInput);
@@ -10604,7 +10577,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               contentReplaced = true;
             }
           }
-          // A markdown rule between an OOC note and the scene is no story (cheap-GM playtest 2026-10-26: a lone
+          // A markdown rule between an OOC note and the scene is no story (a lone
           // `---` stood where an OOC answer was).
           if (chatMode === "game" && !input.impersonate) {
             const unruled = stripStrayRuleLines(fullResponse);
@@ -10652,7 +10625,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── Parse and strip hidden character commands ──
+          // Parse and strip hidden character commands
           let roleplayHadCommands = false;
           let replyHtmlArtifacts = 0;
           const currentRoleplayMedia: RoleplayCommand[] = [];
@@ -10969,7 +10942,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // The outcome rewrite must see the commands it is asked to retain or reject.
           const gameDraftWithCommands = fullResponse;
 
-          // ── One-request dice: the chance pass, branch arm (#6215) ──
+          // One-request dice: the chance pass, branch arm (#6215)
           // One session per turn, two insertion points. This is the first: before spatial
           // extraction and before the package-verb strip, so a discarded half's commands are
           // gone before anything collects them. The placeholder arm cannot run here — the verb
@@ -11025,7 +10998,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // a verb's argument never rolls. If real dice require new narration,
           // its commands are parsed afresh before any package verb executes.
 
-          // ── Parse and strip package-declared GM verbs (#5798) ──
+          // Parse and strip package-declared GM verbs (#5798)
           // Game mode only, and a narrow path of its own: `conversationCommandsEnabled` gates the
           // ENTIRE Conversation command surface, so flipping it here would arm every registered
           // conversation command on every game turn. An impersonated turn is the player writing, not
@@ -11044,7 +11017,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── One-request dice: the chance pass, placeholder arm (#6215) ──
+          // One-request dice: the chance pass, placeholder arm (#6215)
           // The second insertion point, deliberately right here: a claimed verb and its
           // argument are already gone, so a placeholder written inside a verb's argument is
           // never rolled and the scanner needs no verb-table awareness of its own.
@@ -11317,7 +11290,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── Ruleset sheet commands (Game mode) ──
+          // Ruleset sheet commands (Game mode)
           // After every rewrite above, so only the commands of the reply that is actually saved
           // apply. They are measured against the live state this turn STARTED with: the row of
           // the message before it, or, for a continuation, the row the continued message already
@@ -11391,7 +11364,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── Inventory tags (Game mode) ──
+          // Inventory tags (Game mode)
           // After every rewrite above, like the sheet commands: each `[inventory:]` tag is answered
           // with what really happened, so a refusal is read back next turn and the client only
           // announces. A regenerated telling starts from where its turn began when the stacks are
@@ -11437,17 +11410,17 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               contentReplaced = true;
             }
           }
-          // ── Place tags (#6917) ──
+          // Place tags (#6917)
           // Where the scene is, for a ruleset with a market or a game with a world: the last place the
           // player's visible messages said (not the telling a regeneration replaces), then the reply's
           // own, each answered in place. The reply's buys are priced at the place it leaves the party
-          // in. A name the world lists takes its size from the world (worldgen W1).
+          // in. A name the world lists takes its size from the world.
           let turnPlace: GamePlace | null = null;
           let turnPlaceBefore: GamePlace | null = null;
           let turnToldWalk: WorldWalk | null = null;
           let turnToldVisit: WorldTownVisit | null = null;
           let turnClockDays = 0;
-          // A game with no ruleset has its setting kit's market (worldgen W6b).
+          // A game with no ruleset has its setting kit's market.
           const turnKitItems =
             chatMode === "game" && !input.impersonate && chatMeta.gameRuleset == null
               ? worldKitItems(marinaraGameWorldKit(chatMeta))
@@ -11471,12 +11444,11 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               turnMarket?.places,
             );
             turnPlaceBefore = turnPlace;
-            // What the reply does to the world (worldgen W4): each world tag answered in place against
+            // What the reply does to the world: each world tag answered in place against
             // the world as the replies before it left it, before its place tags, so a place it adds is
             // a place it can go.
             if (turnWorld) {
-              // The walk this turn tells (worldgen W8), its days and where it ended, then the visit in town
-              // (W8b), answered with the reply, so the world, the place and the map follow: a named place
+              // The walk this turn tells, its days and where it ended, then the visit in town, answered with the reply, so the world, the place and the map follow: a named place
               // visited is where the reply leaves the party unless the Game Master's own place tags say
               // otherwise. Never on a reply with nothing to tell.
               const walk = await turnWalkPromise;
@@ -11497,7 +11469,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               // In the order they happened, so the place the reply leaves the party in is the last one.
               const told =
                 walk && visit && visit.settlementId !== walk.to ? visitTags + walkTags : walkTags + visitTags;
-              // The story (worldgen W10): the Game Master's own story tags answered first, against the story
+              // The story: the Game Master's own story tags answered first, against the story
               // as this turn's trips left it; then what the turn tripped goes before the reply, after the
               // walk and the visit it may have tripped on.
               const storyTurnTold = await turnStory();
@@ -11559,7 +11531,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                 contentReplaced = true;
               }
               if (placed.place) turnPlace = placed.place;
-              // The map follows the story (worldgen W7): a world place the reply names, when the game's
+              // The map follows the story: a world place the reply names, when the game's
               // atlas has it, is the reply's move on the map unless the reply made one of its own.
               // A market game without a world answers place tags too, and has no world places to map.
               const mapped =
@@ -11576,7 +11548,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               }
             }
           }
-          // The past the reply asks for (worldgen W3): answered in place, carried on the next turn.
+          // The past the reply asks for: answered in place, carried on the next turn.
           if (turnWorld && /\[history:/i.test(fullResponse)) {
             const asked = applyWorldHistoryTags(fullResponse, turnWorld);
             if (asked !== fullResponse) {
@@ -11584,7 +11556,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               contentReplaced = true;
             }
           }
-          // People the reply brings in (worldgen W2): one of the people of the place the scene was in,
+          // People the reply brings in: one of the people of the place the scene was in,
           // or moved to, named in full, becomes a tracked NPC with the world's id and sheet, once.
           if (turnWorld) {
             const startPlace = turnWorld.world.places.find((place) => place.id === turnWorld.world.startId);
@@ -11746,7 +11718,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── One-request dice: the turn notice (#6215) ──
+          // One-request dice: the turn notice (#6215)
           // Sibling of the narration-failure notice above: a clean turn records nothing, and a
           // turn where something could not be rolled says so in plain words instead of leaving
           // the player to guess. The saved flag rides on the message extra; the frame is for the
@@ -11761,7 +11733,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── Package-declared GM verb execution (Game mode) (#5798) ──
+          // Package-declared GM verb execution (Game mode) (#5798)
           // Its own execution site, deliberately not the Conversation command block below: that one
           // brackets its work in assistant_commands_start/_end frames the game client does not
           // consume, and it never runs in game mode at all.
@@ -12033,14 +12005,14 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             recoveredAlreadyAppliedOwnerTurn = true;
             encryptedReasoningItems = undefined;
           }
-          // The scenes the reply shows as written (worldgen W10) stay with it, so a rewrite later (a retry, or
+          // The scenes the reply shows as written stay with it, so a rewrite later (a retry, or
           // after a continuation) keeps them too.
           if (savedMsg?.id && turnShownScenes.length && !input.continueMessageId) {
             await chats
               .updateMessageExtra(savedMsg.id, { worldShownScenes: [...turnShownScenes] })
               .catch((err: unknown) => logger.warn(err, "[generate/game] Could not keep the story's scenes"));
           }
-          // The walk the reply told (worldgen W8) stays with it, so a regeneration tells it again, and is
+          // The walk the reply told stays with it, so a regeneration tells it again, and is
           // no longer pending; the days the Game Master's telling passed go on the game's clock.
           if (savedMsg?.id && (turnToldWalk || turnToldVisit || turnClockDays > 0)) {
             try {
@@ -12085,7 +12057,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               logger.error(err, "[generate] Overworld walk and clock update failed for chat %s", input.chatId);
             }
           }
-          // The world's people the saved reply named become tracked NPCs (worldgen W2).
+          // The world's people the saved reply named become tracked NPCs.
           if (worldNpcsNamed && savedMsg?.id && !generationSignal.aborted) {
             const { world: namedWorld, people: named } = worldNpcsNamed;
             // An Experience's own people (1.346) come dressed: their portrait and who they are.
@@ -12100,7 +12072,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               return added.length > 0 ? { gameNpcs: [...npcs, ...added] } : {};
             });
           }
-          // ── Dungeon, cave and station maps ──
+          // Dungeon, cave and station maps
           // The walk and the leaving this reply told stay with it and are no longer pending; its `[map:]`
           // tags open a map (the last one wins) or leave the one the party is on.
           if (
@@ -12146,7 +12118,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                     const set = dungeonSetFor(last.kind, family, last.set);
                     const map = generateDungeonMap(set.id, gameDungeonSeed(input.chatId, last.name), "medium");
                     Object.assign(patch, {
-                      gameDungeonMap: gameDungeonMapFromDungeon(map, last.name, randomUUID()),
+                      gameDungeonMap: gameDungeonMapFromDungeon(map, last.name, crypto.randomUUID()),
                       gameDungeonWalk: null,
                       gameDungeonView: "map",
                     });
@@ -12243,7 +12215,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
 
           // Empty messageId on the paths that save no message; that costs the claim, never the effect.
-          // ── Inventory tags: the stacks, the turn's record, and the detailed inventory on its row ──
+          // Inventory tags: the stacks, the turn's record, and the detailed inventory on its row
           // Now that the reply is saved, its tags are carried out on the stacks as they are, in one
           // save with the journal. What this telling left is remembered beside where its turn began,
           // and what its tags did is laid onto the row the reply was saved with.
@@ -12429,7 +12401,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           await executeCollectedGmVerbCalls({ messageId: savedMsg?.id ?? "", swipeIndex: savedSwipeIndex ?? 0 });
           await persistGameStateToolCalls(savedMsg?.id ?? "", savedSwipeIndex ?? 0);
 
-          // ── Ruleset live sheet state: this turn's row ──
+          // Ruleset live sheet state: this turn's row
           // Written for every saved turn of a ruleset game, changed or not, so each message and
           // swipe carries the state it ended with and the next turn, a swipe or a new session
           // always has a row to start from. A tracker that later rebuilds this row keeps it (see
@@ -12479,7 +12451,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── One-request dice: the pool row (#6215) ──
+          // One-request dice: the pool row (#6215)
           // Written in the same block as the message rather than through the game-state
           // snapshot, because that snapshot is gated on a tracker agent result and with
           // agents off no row is created at all. The REFILL is deliberately not applied
@@ -13178,9 +13150,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           };
         };
 
-        // ────────────────────────────────────────
         // Phase 2: Fire parallel agents alongside the main generation
-        // ────────────────────────────────────────
         const hasParallelAgents = pipelineAgents.some((a) => a.phase === "parallel");
         let parallelPromise: Promise<AgentResult[]> | null = null;
         // Multiswipe defers post-processing, which is the only consumer of parallel results.
@@ -13190,7 +13160,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           if (!agentContext.sequentialExecution) parallelPromise = pipeline.runParallel();
         }
 
-        // ── Run generation ──
+        // Run generation
         // (firstSavedMsg/lastSavedMsg/collectedCommands/collectedOocMessages
         // are declared above the follow-up loop so they survive iterations.)
 
@@ -14127,9 +14097,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           await sendAssistantMessageReady(currentIterationSavedMsg);
         }
 
-        // ────────────────────────────────────────
         // Collect parallel results + Phase 3: Post-processing agents
-        // ────────────────────────────────────────
         // Await parallel agents that were started alongside the generation
         let parallelResults: AgentResult[] = [];
         if (hasParallelAgents && agentContext.sequentialExecution && !generationSignal.aborted) {
@@ -14398,7 +14366,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   summaryEntries = appended.entries;
                   return { ...basePatch, summary: appended.summary, summaryEntries: appended.entries };
                 },
-                { touchUpdatedAt: false, metadataQueueHeld: true },
+                { touchUpdatedAt: false, metadataQueueHeld: true, withSummaryEntries: true },
               );
               if (!updated && hiddenMessageIds.length > 0) {
                 await chats.bulkSetHiddenFromAI(input.chatId, hiddenMessageIds, false);
@@ -14413,7 +14381,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           });
 
           if (updatedChat) {
-            chatMeta = roomGenerationMetadata(parseExtra(updatedChat.metadata));
+            chatMeta = await withChatSummaryEntries(updatedChat.metadata);
           }
           if (newText) {
             if (shouldReviewSummary) {
@@ -14703,7 +14671,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
             }
           }
 
-          // ── Auto-retry failed agents once ──
+          // Auto-retry failed agents once
           const failedResults = postResults.filter((r) => !r.success);
           if (failedResults.length > 0 && !generationSignal.aborted) {
             const retryableFailures = failedResults.filter(shouldAutomaticallyRetryAgentResult);
@@ -15255,6 +15223,9 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               );
             return {
               db: app.db,
+              personaStats: agentContext.persona?.personaStats,
+              personaPools: configuredPersonaPools(agentContext.persona?.rpgStats),
+              personaWardrobe: personaWardrobeOwner(agentContext.persona),
               canEditTrackers: (trackerResult) =>
                 customAgentCanApplyResult(trackerResult, resolvedAgents, builtInAgentTypes, "edit_trackers"),
               // A world-state run may not have made this swipe's snapshot; clone the generation baseline into one
@@ -15374,6 +15345,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                       recentEvents: (recentEvents as string[] | undefined) ?? [],
                       playerStats: parseJsonField<PlayerStats | null>(previous?.playerStats, null),
                       personaStats,
+                      personaPools: parseJsonField<any[] | null>(previous?.personaPools, null),
                       fieldLocks: normalizeTrackerFieldLocksForState(lockState?.fieldLocks, lockState),
                       hiddenTrackerFields: lockState?.hiddenTrackerFields,
                     },
@@ -15554,7 +15526,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               }
             }
 
-            // ── About Me Keeper: apply chat-specific overrides, re-emit public edits for approval ──
+            // About Me Keeper: apply chat-specific overrides, re-emit public edits for approval
             if (result.success && result.type === "about_me_update" && result.data && typeof result.data === "object") {
               try {
                 const rawUpdates = (result.data as Record<string, unknown>).updates;
@@ -15617,7 +15589,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               }
             }
 
-            // ── Haptic agent: execute device commands from agent output ──
+            // Haptic agent: execute device commands from agent output
             if (result.success && result.type === "haptic_command" && result.data && typeof result.data === "object") {
               try {
                 const hData = result.data as Record<string, unknown>;
@@ -15680,7 +15652,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
               }
             }
 
-            // ── ILLUSTRATOR HANDLER: generate image from agent prompt ──
+            // ILLUSTRATOR HANDLER: generate image from agent prompt
             if (
               result.success &&
               result.type === "image_prompt" &&
@@ -16504,7 +16476,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
 
           // ── Text rewrite/editing agents: run after ALL other agents ──
-          // A game reply keeps what the Engine wrote (worldgen W10): every world, place and story tag, and
+          // A game reply keeps what the Engine wrote: every world, place and story tag, and
           // every scene shown as written (a continuation's, kept with the reply it continues).
           const engineScenes =
             requestChatMode === "game"
@@ -16787,9 +16759,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
         }
 
-        // ────────────────────────────────────────
         // Character Command Execution (Conversation mode)
-        // ────────────────────────────────────────
         if (collectedCommands.length > 0 && !generationSignal.aborted) {
           const professorMariCommandCount = countProfessorMariCommands(collectedCommands);
           sendSseEvent(reply, {
@@ -16870,6 +16840,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
                   characterId,
                   chatId: input.chatId,
                   messageId,
+                  characterWritten: true,
                   swipeIndex,
                   chatMeta,
                   charInfo,
@@ -17100,7 +17071,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           }
         }
 
-        // ── Trigger follow-up generation if Professor Mari's fetch landed ──
+        // Trigger follow-up generation if Professor Mari's fetch landed
         // Mari's fetched payload was persisted to chatMeta.mariContext by the
         // fetch handler above, but mariContext is only read into the prompt at
         // the start of a generation pass — without a follow-up turn Mari would
@@ -17146,7 +17117,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           // visible to the next pass.
           const freshChat = await chats.getById(input.chatId);
           if (freshChat) {
-            chatMeta = roomGenerationMetadata(parseExtra(freshChat.metadata));
+            chatMeta = await withChatSummaryEntries(freshChat.metadata);
           }
 
           // Reset hoisted per-iteration accumulators before continuing.
@@ -17158,7 +17129,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
           continue;
         }
 
-        // ── Background: chunk & embed new messages for memory recall ──
+        // Background: chunk & embed new messages for memory recall
         // Runs once on the final iteration. Lives inside the
         // loop because charInfo is scoped here; only executes when we break.
         if (!recoveredAlreadyAppliedOwnerTurn) {
@@ -17218,7 +17189,7 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
 
       await persistChatMacroVariables();
 
-      // ── Post OOC messages to connected conversation (Roleplay → Conversation) ──
+      // Post OOC messages to connected conversation (Roleplay → Conversation)
       if (!roomPolicy && collectedOocMessages.length > 0 && chat.connectedChatId && !generationSignal.aborted) {
         try {
           for (const oocText of collectedOocMessages) {
@@ -17296,7 +17267,10 @@ export async function generateRoutes(app: FastifyInstance, options: GenerateRout
       if (!generationSignal.aborted) {
         abortController.abort();
       }
-      sendSseEvent(reply, { type: "error", data: errorMessageWithCause(err) || "Generation failed" });
+      sendSseEvent(reply, {
+        type: "error",
+        data: errorMessageWithCause(err, chatGenerationTimeoutMs) || "Generation failed",
+      });
     } finally {
       dispatchAutomaticTranslations(translationAfterFailure);
       if (restoredRoleplayInterruption && input.regenerateMessageId) {

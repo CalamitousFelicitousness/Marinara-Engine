@@ -1,7 +1,3 @@
-// ──────────────────────────────────────────────
-// @marinara-engine/shared — Public API
-// ──────────────────────────────────────────────
-
 // Types
 export * from "./types/multiplayer.js";
 export * from "./types/tts.js";
@@ -32,6 +28,8 @@ export * from "./types/connection-picker.js";
 export * from "./utils/openai-image.js";
 export * from "./utils/readable-json.js";
 export * from "./utils/shuffle-weights.js";
+export * from "./utils/bytes.js";
+export * from "./utils/json-record.js";
 export * from "./types/agent.js";
 export * from "./types/game-state.js";
 export * from "./types/combat-encounter.js";
@@ -39,6 +37,7 @@ export * from "./types/scene.js";
 export * from "./types/persona.js";
 export * from "./types/avatar-crop.js";
 export * from "./types/avatars.js";
+export * from "./types/app-errors.js";
 export * from "./types/regex.js";
 export * from "./types/author-note-preset.js";
 export * from "./types/tracker-preset.js";
@@ -194,6 +193,7 @@ export * from "./features/agents/agent-manifest.types.js";
 export * from "./features/agents/storyboard-agent-settings.js";
 export * from "./features/agents/tracker-portrait-rewrite-settings.js";
 export * from "./features/agents/tracker-character-fields.js";
+export * from "./features/agents/tracker-persona-fields.js";
 export * from "./features/agents/tracker-wardrobe-settings.js";
 export * from "./features/agents/writer-reference-settings.js";
 export {
@@ -304,6 +304,7 @@ export * from "./utils/expression-keywords.js";
 export * from "./utils/managed-generation-parameters.js";
 export * from "./utils/chat-parameter-overrides.js";
 export * from "./utils/conversation-presence.js";
+export * from "./utils/conversation-schedule-links.js";
 export * from "./utils/merged-avatar-roster.js";
 export * from "./utils/avatar-crop.js";
 export * from "./utils/avatar-humanoid-bones.js";

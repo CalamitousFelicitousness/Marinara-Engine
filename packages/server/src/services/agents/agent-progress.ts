@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type {
   AgentContext,
   AgentParameterTrace,
@@ -237,7 +236,7 @@ async function observeAgentCall(
   if (!context.agentProgress && !sceneCheck) return complete(options);
   const startedAt = Date.now();
   const progress: AgentTaskProgress = {
-    callId: randomUUID(),
+    callId: crypto.randomUUID(),
     agents: [
       ...agents.map(({ id, type, name, phase }) => ({ id, type, name, phase })),
       ...(sceneCheck

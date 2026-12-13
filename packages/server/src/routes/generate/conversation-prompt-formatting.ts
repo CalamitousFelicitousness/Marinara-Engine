@@ -5,7 +5,11 @@ import {
   type WrapFormat,
 } from "@marinara-engine/shared";
 
-import { isSentSelfieAttachment, type PromptAttachment } from "../../services/generation/prompt-attachments.js";
+import {
+  isSentSelfieAttachment,
+  joinNamesNaturally,
+  type PromptAttachment,
+} from "../../services/generation/prompt-attachments.js";
 import { parseRoleplayUserCommands } from "../../services/generation/roleplay-commands.js";
 import type { GenerationPromptMessage } from "../../services/generation/prompt-message-scope.js";
 import { wrapContent } from "../../services/prompt/format-engine.js";
@@ -280,16 +284,29 @@ export function formatSentVideoNotes(
  * otherwise the image prompt's first paragraph (later ones are appearance and reference notes).
  */
 export function formatSentSelfieNotes(attachments: PromptAttachment[] | undefined): string {
-  return (attachments ?? [])
-    .filter(isSentSelfieAttachment)
+  // Stored extra is not schema-checked: read each field only when it is a string.
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  return (Array.isArray(attachments) ? attachments : [])
+    .filter((attachment) => !!attachment && typeof attachment === "object" && isSentSelfieAttachment(attachment))
     .map((attachment) => {
-      const description = (attachment.imageCaption?.trim() || (attachment.prompt ?? "").split(/\n\s*\n/)[0]!)
+      // What it shows: a vision caption (it saw the picture), else the writer's caption, else the prompt.
+      const description = (
+        text(attachment.imageCaption) ||
+        text(attachment.selfieCaption) ||
+        (typeof attachment.prompt === "string" ? attachment.prompt : "").split(/\n\s*\n/)[0]!
+      )
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, SENT_SELFIE_DESCRIPTION_MAX_CHARS);
       // Selfies saved before the sender was recorded have no name; their note stays unattributed.
-      const sender = attachment.characterName?.trim();
-      return `\n[${sender ? `${sender} sent` : "Sent"} a selfie${description ? `: ${description}` : ""}]`;
+      const sender = text(attachment.characterName);
+      // A group selfie names the others in it; stored extra is unchecked, so keep only the strings.
+      const others = (Array.isArray(attachment.withNames) ? attachment.withNames : [])
+        .map(text)
+        .filter(Boolean)
+        .slice(0, 12);
+      const withOthers = others.length > 0 ? ` with ${joinNamesNaturally(others)}` : "";
+      return `\n[${sender ? `${sender} sent` : "Sent"} a selfie${withOthers}${description ? `: ${description}` : ""}]`;
     })
     .join("");
 }
@@ -310,8 +327,69 @@ export function appendSentMediaNotes(
     const photoName = userUploadedImages[0]!.filename ?? userUploadedImages[0]!.name;
     content += `\n[Sent a photo${photoName ? `: ${photoName}` : ""}]`;
   }
-  content += formatSentSelfieNotes(selfieAttachments);
-  const videoNotes = formatSentVideoNotes(attachments, speakerNames);
-  // A video-only message has no text of its own; its note then starts the turn without a blank line.
-  return videoNotes ? (content.trim() ? content + videoNotes : videoNotes.trimStart()) : content;
+  return joinMediaNotes(
+    content,
+    formatSentSelfieNotes(selfieAttachments) + formatSentVideoNotes(attachments, speakerNames),
+  );
+}
+
+/**
+ * A user message's history text with notes for the selfies the user's persona sent (#10507). Uploaded photos have
+ * their own path (vision or captions), so only `selfie_*` pictures get a note here.
+ */
+export function appendSentSelfieNotes(content: string, attachments: PromptAttachment[] | undefined): string {
+  return joinMediaNotes(content, formatSentSelfieNotes(attachments));
+}
+
+/**
+ * History notes for pictures the user made with Generate a picture. The sender is the persona the message was sent
+ * as (`senderName`); without one, `{{user}}` stays literal and the history macro pass turns it into the current
+ * persona's name. Pictures without `pictureUse` (older ones, plain uploads) get no note.
+ */
+export function formatSentPictureNotes(
+  attachments: PromptAttachment[] | undefined,
+  senderName?: string | null,
+): string {
+  const sender = senderName?.trim() || "{{user}}";
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  return (Array.isArray(attachments) ? attachments : [])
+    .filter(
+      (attachment) =>
+        !!attachment &&
+        typeof attachment === "object" &&
+        typeof attachment.type === "string" &&
+        attachment.type.startsWith("image/") &&
+        !!text(attachment.galleryId) &&
+        (attachment.pictureUse === "sent" || attachment.pictureUse === "reference"),
+    )
+    .map((attachment) => {
+      // A typed description tells the version it was typed for; another version shown since reads its own prompt.
+      const typed =
+        !text(attachment.descriptionGalleryId) || text(attachment.descriptionGalleryId) === text(attachment.galleryId)
+          ? text(attachment.description)
+          : "";
+      const description = (typed || (text(attachment.prompt).split(/\n\s*\n/)[0] ?? ""))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, SENT_SELFIE_DESCRIPTION_MAX_CHARS);
+      const suffix = description ? `: ${description}` : "";
+      return attachment.pictureUse === "sent"
+        ? `\n[${sender} sent a picture${suffix}]`
+        : `\n[Reference picture from ${sender}, not part of the story${suffix}]`;
+    })
+    .join("");
+}
+
+/** A user message's history text with notes for the selfies and Generate a picture pictures it carries. */
+export function appendUserMediaNotes(
+  content: string,
+  attachments: PromptAttachment[] | undefined,
+  senderName?: string | null,
+): string {
+  return joinMediaNotes(content, formatSentSelfieNotes(attachments) + formatSentPictureNotes(attachments, senderName));
+}
+
+/** A media-only message has no text of its own; its notes then start the turn without a blank line. */
+function joinMediaNotes(content: string, notes: string): string {
+  return notes ? (content.trim() ? content + notes : notes.trimStart()) : content;
 }

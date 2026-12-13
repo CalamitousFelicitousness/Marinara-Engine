@@ -7,10 +7,11 @@
  *   - Refusals and the install gate.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 import {
   applyRulesetCombatChoice,
   createRulesetEncounter,
@@ -18,7 +19,6 @@ import {
   rulesetCombatant,
   rulesetCombatOptions,
   rulesetSheetBuildSchema,
-  supportedCapabilityApi,
   type RulesetCombatEvent,
   type RulesetDefinition,
   type RulesetStatBlock,
@@ -31,11 +31,6 @@ const { getCapabilityPackageInstallIssue } =
   await import("../../../../packages/server/src/services/capability-packages/package-manager.service.js");
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 673);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   const glare = {
     id: "glare",
     name: "Dreadful Glare",

@@ -24,7 +24,7 @@ test("Golden (once unlocked) and Safari Prof. Mari are selectable and survive re
       hasCompletedOnboarding: true,
       rightPanelOpen: false,
       sidebarOpen: false,
-      // R12: Golden needs 100 h of play time; this test is about selection, so it starts unlocked.
+      // Golden needs 100 h of play time; this test is about selection, so it starts unlocked.
       mariUnlockedPackIds: ["golden"],
     },
     "if-missing",
@@ -149,13 +149,14 @@ test("a dated pack follows its seasonal theme and toggle, and another pick wins 
   const homePortrait = await openSeasonalHome(page, { seasonalGreetingYears: { halloween: 2026 } });
   await expect(homePortrait("raccoon")).toHaveJSProperty("naturalWidth", 512);
 
-  // Settings → Disable seasonal ME themes takes the costume off with the theme; switching back puts it on again.
+  // The seasonal theme switch controls the costume as well as the theme.
   await page.evaluate(async () => {
     const { useUIStore } = await import("/src/stores/ui.store.ts" as string);
-    useUIStore.getState().setSettingsTab("general");
+    useUIStore.getState().setSettingsTab("appearance");
     useUIStore.getState().openRightPanel("settings");
   });
-  const seasonalToggle = page.getByText("Disable seasonal ME themes", { exact: true });
+  await page.locator("#settings-topic-app-style").click();
+  const seasonalToggle = page.locator("#settings-control-disable-seasonal-themes").getByRole("switch");
   await seasonalToggle.click();
   await expect(page.locator("html")).not.toHaveAttribute("data-seasonal-theme");
   await expect(homePortrait("basic")).toHaveCount(1);

@@ -19,6 +19,7 @@ import {
   countTrackerExtraLeaves,
   isBlankTrackerNode,
   isEmptyTrackerExtraContainer,
+  isJsonRecord,
   isTrackerExtraLeaf,
   isTrackerFieldLocked,
   readTrackerExtraAt,
@@ -67,10 +68,6 @@ function coerceLeaf(previous: unknown, next: string): unknown {
   return next;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 /** Path segments as a readable label: `heel_height_cm` renders as "heel height cm". */
 function segmentLabel(segment: string | number): string {
   return typeof segment === "number" ? `${segment + 1}` : segment.replace(/_/gu, " ");
@@ -81,7 +78,7 @@ function segmentLabel(segment: string | number): string {
  * field when it has one, so `clothing.outerwear.0` reads as "red cape".
  */
 function arrayItemLabel(node: unknown, index: number): string {
-  if (isRecord(node)) {
+  if (isJsonRecord(node)) {
     for (const key of ["item", "name", "title", "label", "type"]) {
       const value = node[key];
       if (typeof value === "string" && value.trim()) return value.trim();
@@ -168,7 +165,7 @@ function ExtrasNode({
 
   const entries: Array<[string | number, unknown]> = Array.isArray(node)
     ? node.map((value, index) => [index, value])
-    : isRecord(node)
+    : isJsonRecord(node)
       ? Object.entries(node)
       : [];
   // An empty container is noise: a chevron over nothing. The agent re-emits the

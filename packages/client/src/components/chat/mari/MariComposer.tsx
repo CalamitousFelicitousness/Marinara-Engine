@@ -76,7 +76,7 @@ import { CompactMarkdown, ProfessorMariAttachmentPreviews } from "./MariReplyCon
 import { useDismiss } from "../../../hooks/use-dismiss";
 import { useInDialogFocusScope } from "../../../hooks/use-in-dialog-focus-scope";
 
-/** R11 (composer v5): her composer dock: the question strip, context chips, the field, attach, connection and mode menus, and Send/Stop. */
+/** Composer v5: her composer dock: the question strip, context chips, the field, attach, connection and mode menus, and Send/Stop. */
 type MariComposerProps = {
   workspaceStatus: MariWorkspaceStatus | null;
   refreshWorkspaceStatus: () => Promise<MariWorkspaceStatus>;
@@ -155,7 +155,7 @@ type MariComposerProps = {
   pickerOpen?: boolean;
   onPickerAction?: (action: ComposerPickerAction) => void;
   onActiveTokenChange?: (token: ReturnType<typeof activeToken>) => void;
-  /** The commands the `/` picker and the paperclip menu offer, how to run one, and the counts shown beside some. */
+  /** The commands the `/` picker and the plus menu offer, how to run one, and the counts shown beside some. */
   availableCommands?: readonly MariCommandId[];
   onCommand?: (id: MariCommandId) => void;
   commandCounts?: Partial<Record<MariCommandId, number>>;
@@ -290,7 +290,7 @@ export function MariComposer({
     textarea.setSelectionRange(caretRequest.pos, caretRequest.pos);
     setCaret(caretRequest.pos);
   }, [caretRequest, floatingTextareaRef]);
-  // The paperclip's "Link with @" types the trigger at the caret, which opens the picker.
+  // The plus menu's "Link with @" types the trigger at the caret, which opens the picker.
   const [atRequest, setAtRequest] = useState<{ pos: number; n: number } | null>(null);
   const linkWithAt = () => {
     const at = Math.min(caret, draft.length);
@@ -333,7 +333,7 @@ export function MariComposer({
     handleConnectionChange(connectionId);
     setFeatureModels.mutate({ mariConnectionId: connectionId });
   };
-  // R11 (composer v5): one-line facts; the full description stays in the row's tooltip and in Settings.
+  // Composer v5: one-line facts; the full description stays in the row's tooltip and in Settings.
   const renderPermissionsModeRow = ({
     key,
     Icon,
@@ -427,6 +427,7 @@ export function MariComposer({
   };
   const connectionBody = (
     <ConnectionSwitcherBody
+      rememberAs="mari"
       current={effectiveConnectionId ? { connectionId: effectiveConnectionId } : null}
       onApply={applyMariPick}
       onDone={() => {
@@ -501,7 +502,7 @@ export function MariComposer({
           <div className="mari-workspace-answer-strip">
             <MariSuggestionChips
               chips={chipRowChips}
-              // N4 covers the next-step cards; the starter and plan/approval chips still draft.
+              // This covers the next-step cards; the starter and plan/approval chips still draft.
               onSelect={(chip) => handleSuggestionSelect(chip, true)}
               disabled={isBusy}
             />
@@ -526,7 +527,7 @@ export function MariComposer({
         onSend={onSendHeldMessage}
         onSendNow={onSendPendingNow}
       />
-      {/* R11 (composer v5): Mari's own shell, not the regular chat input's: neutral at rest, a primary
+      {/* Composer v5: Mari's own shell, not the regular chat input's: neutral at rest, a primary
                               ring only on focus, quiet controls and one neutral filled Send. */}
       <div ref={composerBoxRef} className="mari-workspace-composer outline-none" tabIndex={-1}>
         {pickerOpen && referenceUi?.picker ? <MariReferencePicker {...referenceUi.picker} /> : null}

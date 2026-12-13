@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
 // ConnectionDefaults — the jobs' Models. The Jobs card at the top of the Connections panel shows Main, one
 // sentence on what the other jobs follow, and their problems; the Jobs page lists every job: the ones with a
 // Model of their own as rows (with "If it fails"), the ones that follow Main or Agents or are off as chips. A row
 // or chip opens the job's one picker; a job with settings of its own keeps them behind a gear.
-// ──────────────────────────────────────────────
 import {
   Suspense,
   useCallback,
@@ -15,9 +13,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { AlertTriangle, ChevronRight, Shuffle, SlidersHorizontal, type LucideIcon } from "lucide-react";
+import { ChevronRight, Shuffle, SlidersHorizontal, type LucideIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import {
   BUILTIN_EMBEDDING_CONNECTION_ID,
   LOCAL_SIDECAR_CONNECTION_ID,
@@ -558,38 +557,55 @@ export function useJobModels(connectionsList: ConnectionRowData[]) {
   const setFeatureModels = useSetFeatureModels();
   const lite = import.meta.env.VITE_MARINARA_LITE === "true";
 
+  // Resolves true once saved; a failed save says so and resolves false, so the picker doesn't say "now uses" (#10474).
   const setRole = (field: RoleField, current: { id: string } | null, nextId: string | null) => {
     if (nextId === (current?.id ?? null)) return;
-    if (!nextId) {
-      if (current) updateConnection.mutate({ id: current.id, [field]: false });
-      return;
-    }
-    updateConnection.mutate({ id: nextId, [field]: true });
+    if (!nextId && !current) return;
+    const save = nextId
+      ? updateConnection.mutateAsync({ id: nextId, [field]: true })
+      : updateConnection.mutateAsync({ id: current!.id, [field]: false });
+    return save.then(
+      () => true,
+      () => {
+        toast.error(t("connections.defaults.saveFailed"));
+        return false;
+      },
+    );
   };
+  // The sidecar store reverts a failed save quietly; say so here, so no "now uses" follows (#10474).
+  const saveSidecar = (partial: Parameters<typeof updateSidecarConfig>[0]) =>
+    updateSidecarConfig(partial).then((saved) => {
+      if (!saved) toast.error(t("connections.defaults.saveFailed"));
+      return saved;
+    });
+  // A job change that takes two saves makes the second only once the first worked, so a failure leaves the old
+  // model in place instead of none.
+  const thenSave = (first: Promise<boolean> | undefined, next: () => Promise<boolean> | undefined) =>
+    Promise.resolve(first).then((ok) => (ok === false ? false : (next() ?? true)));
   // Read the sidecar flags fresh: an Undo can run after the window that set the job closed.
   const setMainDefault = (current: { id: string } | null, nextId: string | null) => {
     const mainIsBuiltIn = useSidecarStore.getState().config.useAsMainDefault;
     if (nextId === LOCAL_SIDECAR_CONNECTION_ID) {
       if (mainIsBuiltIn) return;
-      void updateSidecarConfig({ useAsMainDefault: true });
       // The built-in model replaces any row-level Main; keep one source.
-      if (current) updateConnection.mutate({ id: current.id, isDefault: false });
-      return;
+      return thenSave(saveSidecar({ useAsMainDefault: true }), () =>
+        current ? setRole("isDefault", current, null) : undefined,
+      );
     }
-    if (mainIsBuiltIn) void updateSidecarConfig({ useAsMainDefault: false });
-    setRole("isDefault", current, nextId);
+    const row = setRole("isDefault", current, nextId);
+    return mainIsBuiltIn ? thenSave(row, () => saveSidecar({ useAsMainDefault: false })) : row;
   };
   const setAgentsDefault = (current: { id: string } | null, nextId: string | null) => {
     const sidecarAsAgentsDefault = useSidecarStore.getState().config.useAsAgentsDefault;
     if (nextId === LOCAL_SIDECAR_CONNECTION_ID) {
       if (sidecarAsAgentsDefault) return;
-      void updateSidecarConfig({ useAsAgentsDefault: true });
       // The sidecar default replaces any row-flag default; keep one source.
-      if (current) updateConnection.mutate({ id: current.id, defaultForAgents: false });
-      return;
+      return thenSave(saveSidecar({ useAsAgentsDefault: true }), () =>
+        current ? setRole("defaultForAgents", current, null) : undefined,
+      );
     }
-    if (sidecarAsAgentsDefault) void updateSidecarConfig({ useAsAgentsDefault: false });
-    setRole("defaultForAgents", current, nextId);
+    const row = setRole("defaultForAgents", current, nextId);
+    return sidecarAsAgentsDefault ? thenSave(row, () => saveSidecar({ useAsAgentsDefault: false })) : row;
   };
 
   /** What a job's picker needs: its two slots' values and setters. */
@@ -600,11 +616,19 @@ export function useJobModels(connectionsList: ConnectionRowData[]) {
       return {
         kind: job.kind ?? "chat",
         value: featureModels.data?.[feature] ?? null,
-        onChange: (id: string | null) => setFeatureModels.mutate({ [feature]: id }),
+        onChange: (id: string | null) =>
+          setFeatureModels.mutateAsync({ [feature]: id }).then(
+            () => true,
+            () => false,
+          ),
         fallback: fallbackKey
           ? {
               value: featureModels.data?.[fallbackKey] ?? null,
-              onChange: (id: string | null) => setFeatureModels.mutate({ [fallbackKey]: id }),
+              onChange: (id: string | null) =>
+                setFeatureModels.mutateAsync({ [fallbackKey]: id }).then(
+                  () => true,
+                  () => false,
+                ),
             }
           : undefined,
         defaultLabel: t(`connections.defaults.featureDefault.${feature}`),
@@ -628,7 +652,7 @@ export function useJobModels(connectionsList: ConnectionRowData[]) {
       const current = currentId ? { id: currentId } : null;
       if (isAgents) return setAgentsDefault(current, id);
       if (isMain) return setMainDefault(current, id);
-      setRole(role.flag, current, id);
+      return setRole(role.flag, current, id);
     };
     return {
       kind: role.kind,
@@ -657,6 +681,23 @@ export function useJobModels(connectionsList: ConnectionRowData[]) {
     };
   };
   return modelFor;
+}
+
+/** The rest of the Main job: whether a chat's own model pick says so (#10474). */
+function MainSettings() {
+  const { t } = useTranslation();
+  const show = useUIStore((s) => s.showChatModelPickNotice);
+  const setShow = useUIStore((s) => s.setShowChatModelPickNotice);
+  return (
+    <div className="flex flex-col gap-3 p-4">
+      <ToggleSetting
+        label={t("connections.defaults.pickNotice")}
+        help={t("connections.defaults.pickNoticeHelp")}
+        checked={show}
+        onChange={setShow}
+      />
+    </div>
+  );
 }
 
 /** The rest of the Agents job: the paid-model warning and a reset of every agent's own Model. */
@@ -693,7 +734,7 @@ function AgentsSettings() {
       if (rejected) throw rejected.reason;
       toast.success(t("connections.defaults.resetAgentsDone", { count: toReset.length }));
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("connections.defaults.resetAgentsFailed"));
+      toastError(error, t("connections.defaults.resetAgentsFailed"));
     } finally {
       setResetting(false);
     }
@@ -741,7 +782,7 @@ function overridesOf(key: JobKey, rows: readonly ConnectionRowData[]) {
 }
 
 /** Jobs with behaviour of their own: a gear opens the job's settings window. */
-const JOB_SETTINGS = new Set<JobKey>(["voice", "stt", "decision", "agents", "vision", "webSearch"]);
+const JOB_SETTINGS = new Set<JobKey>(["main", "voice", "stt", "decision", "agents", "vision", "webSearch"]);
 
 /** A titled box in the job settings window. */
 function JobSettingsSection({ title, children }: { title: string; children: ReactNode }) {
@@ -766,7 +807,7 @@ export function DictationSettings() {
         checked={speechToTextEnabled}
         onChange={setSpeechToTextEnabled}
       />
-      {/* ponytail: the speech-to-text server keeps its own address and key here; an account for it comes in S4. */}
+      {/* ponytail: the speech-to-text server keeps its own address and key here; an account for it comes later. */}
       {callsInstalled && <SpeechToTextCard inDictation />}
       {/* The same Local Whisper card as the This device page, so Dictation can download its model here. */}
       {callsInstalled && import.meta.env.VITE_MARINARA_LITE !== "true" && <LocalWhisper />}
@@ -937,7 +978,14 @@ function DefaultsJobRow({
                 <JobRow tile={tile} onClick={() => setOpen(true)} aria-haspopup="dialog" trailing={chevron} />
               </JobSettingsSection>
             )}
-            {job.key === "voice" && <VoiceJobSettings />}
+            {job.key === "voice" && (
+              <VoiceJobSettings
+                onChooseModel={() => {
+                  setSettingsOpen(false);
+                  setOpen(true);
+                }}
+              />
+            )}
             {job.key === "stt" && <DictationSettings />}
             {job.key === "webSearch" && <WebSearchSettings />}
             {decision && <DecisionDefaultControl settings />}
@@ -966,6 +1014,7 @@ function DefaultsJobRow({
                 ))}
               </JobSettingsSection>
             )}
+            {job.key === "main" && <MainSettings />}
             {job.key === "agents" && <AgentsSettings />}
           </div>
         </Modal>
@@ -990,12 +1039,24 @@ export async function closeIfClean(close: () => void) {
 }
 
 /** Voice settings in both "Voice settings" windows: the card, then the Voice job's own row. */
-export function VoiceJobSettings() {
+export function VoiceJobSettings({ onChooseModel }: { onChooseModel: () => void }) {
+  const { t } = useTranslation();
+  const connectionSaving = useUIStore((s) => s.connectionSaving);
   const connectionsList = (useConnections().data ?? []) as ConnectionRowData[];
   const { data: speech } = useEffectiveTTSConfig();
   const row = voiceRowOf(connectionsList, speech?.resolvedConnectionId).row;
   return (
     <>
+      {speech && !speech.speechEnabled && (
+        <button
+          type="button"
+          className="mari-chrome-control mari-chrome-control--primary self-start !text-xs"
+          disabled={connectionSaving}
+          onClick={() => void closeIfClean(onChooseModel)}
+        >
+          {t("connections.defaults.chooseModel")}
+        </button>
+      )}
       <TTSConfigCard defaultExpanded />
       {row?.provider === "audio" && (
         <Suspense fallback={<ConnectionEditorLoading />}>
@@ -1019,14 +1080,12 @@ export function JobPickerWindow({ job, onClose }: { job: Job; onClose: () => voi
       open
       onOpenChange={(open) => !open && onClose()}
       job={t(jobLabelKey(job))}
+      jobKey={job.key as JobKey}
       showJobSettings={job.key === "vision"}
       {...model}
     />
   );
 }
-
-/** The card shows this many problems; "+N more" opens the Jobs page for the rest. */
-const PROBLEMS_SHOWN = 3;
 
 /** The tiles, sorted for the card and the page (lib/connection-jobs-summary.ts). */
 function useJobsSummary(connectionsList: ConnectionRowData[]) {
@@ -1044,123 +1103,6 @@ export function useJobsHasAttention(connectionsList: ConnectionRowData[]): boole
     summary.main && (hasProblem(summary.main) || (summary.main.warning && !summary.main.warning.quiet)),
   );
   return mainHasAttention || summary.problems.length > 0;
-}
-
-/** One job's problem on the card: "Job: short warning", and its fix when it has one, in the row fix's look. */
-function JobProblemLine({ tile }: { tile: DefaultsTile }) {
-  const { t } = useTranslation();
-  const textId = useId();
-  const warning = tile.warning;
-  if (!warning) return null;
-  return (
-    <li className="flex min-h-9 min-w-0 items-center gap-2 px-1.5 text-xs max-md:min-h-11">
-      <AlertTriangle size="0.75rem" aria-hidden className="shrink-0 text-[var(--warning)]" />
-      <span id={textId} title={warning.text} className="min-w-0 flex-1 truncate text-[var(--foreground)]">
-        {t("connections.defaults.jobLabel", { role: tile.title, value: warning.short ?? warning.text })}
-      </span>
-      {warning.fix && (
-        <button
-          type="button"
-          onClick={warning.fix.run}
-          title={warning.text}
-          aria-describedby={textId}
-          className="group flex min-h-9 shrink-0 items-center rounded-md outline-none focus-visible:[&>span]:ring-1 focus-visible:[&>span]:ring-[var(--ring)] max-md:min-h-11"
-        >
-          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-1.5 py-0.5 text-[0.625rem] text-[var(--warning)] transition-colors group-hover:bg-[color-mix(in_srgb,var(--warning)_20%,transparent)]">
-            <AlertTriangle size="0.625rem" aria-hidden className="shrink-0" />
-            {warning.fix.label}
-          </span>
-        </button>
-      )}
-    </li>
-  );
-}
-
-/** A quiet text button on the card, such as "All jobs". */
-const CARD_LINK = cn(
-  "inline-flex min-h-9 w-fit items-center gap-1 rounded-md px-1.5 text-xs font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] max-md:min-h-11",
-  FOCUS,
-);
-
-/**
- * The Jobs card at the top of the Connections panel: Main (one tap to change), one sentence on what the other jobs
- * follow, their problems, and the way to the Jobs page.
- */
-export function ConnectionJobsSummary({
-  connectionsList,
-  onOpenJobs,
-  onOpenDevice,
-  current = false,
-}: {
-  connectionsList: ConnectionRowData[];
-  onOpenJobs: () => void;
-  onOpenDevice: (item: DeviceItem) => void;
-  /** The Jobs page shows beside the list (a wide panel), so its row reads as the current one. */
-  current?: boolean;
-}) {
-  const { t } = useTranslation();
-  const summary = useJobsSummary(connectionsList);
-  const modelFor = useJobModels(connectionsList);
-  const titleId = useId();
-  // Off jobs are not named: the sentence says what runs, and the Jobs page lists them.
-  const sentence = summary.exceptions.length
-    ? t("connections.jobs.followMainExcept", {
-        jobs: new Intl.ListFormat(i18n.resolvedLanguage ?? i18n.language, { type: "conjunction" }).format(
-          summary.exceptions.map((tile) => tile.title),
-        ),
-      })
-    : t("connections.jobs.allFollowMain");
-  const shown = summary.problems.slice(0, PROBLEMS_SHOWN);
-  const more = summary.problems.length - shown.length;
-  return (
-    <section aria-labelledby={titleId} className="mari-connection-group mari-connection-defaults-box">
-      <button
-        type="button"
-        data-connections-row="defaults"
-        onClick={onOpenJobs}
-        aria-current={current || undefined}
-        aria-label={t("connections.jobs.openWithSummary", { summary: sentence })}
-        className={cn(
-          "relative flex min-h-11 w-full min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-start",
-          current && "bg-foreground/[0.06]",
-          FOCUS,
-        )}
-      >
-        <span id={titleId} className="min-w-0 flex-1 text-base font-semibold leading-6 text-[var(--foreground)]">
-          {t("connections.defaults.title")}
-        </span>
-        <ChevronRight size="1rem" aria-hidden className="shrink-0 text-[var(--muted-foreground)]" />
-      </button>
-      <div className="flex flex-col gap-1 pt-0.5">
-        {summary.main && (
-          <div className="mari-connection-model-well">
-            <div className="mari-connection-model-slot min-w-0">
-              <DefaultsJobRow tile={summary.main} job={JOB.main} modelFor={modelFor} onOpenDevice={onOpenDevice} />
-            </div>
-          </div>
-        )}
-        <p className="px-1.5 pt-1 text-xs text-[var(--muted-foreground)]">{sentence}</p>
-        {shown.length > 0 && (
-          <ul aria-label={t("connections.jobs.problems", { count: summary.problems.length })} className="flex flex-col">
-            {shown.map((tile) => (
-              <JobProblemLine key={tile.key} tile={tile} />
-            ))}
-            {more > 0 && (
-              <li>
-                <button type="button" onClick={onOpenJobs} className={CARD_LINK}>
-                  {t("connections.jobs.moreProblems", { count: more })}
-                </button>
-              </li>
-            )}
-          </ul>
-        )}
-        <button type="button" data-connections-jobs-open onClick={onOpenJobs} className={CARD_LINK}>
-          {t("connections.jobs.all")}
-          <ChevronRight size="0.875rem" aria-hidden className="shrink-0" />
-        </button>
-      </div>
-    </section>
-  );
 }
 
 /** One part of the Jobs page under its own small heading. */

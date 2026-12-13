@@ -1,6 +1,6 @@
-import { setTimeout as delay } from "node:timers/promises";
 import { isTtsLocalUrlsEnabled } from "../../config/runtime-config.js";
 import { safeFetch, validateOutboundUrl } from "../../utils/security.js";
+import { sleep } from "../../utils/sleep.js";
 import { generateCompatibleGameAudio } from "../game/compatible-audio.js";
 import { detectTTSAudioMimeType } from "./audio-content-type.js";
 import { sanitizeApiError } from "../llm/base-provider.js";
@@ -303,7 +303,7 @@ export async function generateAudioBytes(
     }
     if (!["PENDING", "TEXT_SUCCESS", "FIRST_SUCCESS"].includes(status ?? ""))
       throw new Error("SunoAPI audio task failed or returned an unsupported status");
-    await delay(1500, undefined, { signal });
+    await sleep(1500, signal);
   }
 }
 
@@ -390,6 +390,6 @@ async function generateNanoGptAudio(
     const state = nanoGptString(status, "status");
     if ((state && NANOGPT_FAILED_STATUS.test(state)) || nanoGptString(status, "error"))
       throw new Error("NanoGPT audio task failed");
-    await delay(NANOGPT_POLL_INTERVAL_MS, undefined, { signal });
+    await sleep(NANOGPT_POLL_INTERVAL_MS, signal);
   }
 }

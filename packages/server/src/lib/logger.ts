@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Shared Logger — Pino singleton
-// ──────────────────────────────────────────────
 // Every module in the server package should import `logger` from here
 // instead of using `console.log/warn/error` directly. This ensures
 // LOG_LEVEL actually controls what gets printed.
@@ -16,7 +14,6 @@
 // log-context.ts). An Error logged under
 // either `err` or `error` keeps its `cause` chain. See
 // docs/development/logging.md.
-// ──────────────────────────────────────────────
 import pino from "pino";
 import { readableJson } from "@marinara-engine/shared";
 import { randomBytes } from "node:crypto";
@@ -233,4 +230,14 @@ export function logDebugOverride(overrideEnabled: boolean, message: string, ...a
   }
 
   logger.debug(message, ...args);
+}
+
+/** logDebugOverride for a failure: the error goes first, as Pino reads it, keeping its stack and attached fields. */
+export function logDebugOverrideError(overrideEnabled: boolean, err: unknown, message: string, ...args: any[]) {
+  if (overrideEnabled && !logger.isLevelEnabled("debug")) {
+    logger.warn(err, message, ...args);
+    return;
+  }
+
+  logger.debug(err, message, ...args);
 }

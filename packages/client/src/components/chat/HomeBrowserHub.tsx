@@ -1120,7 +1120,7 @@ export function HomeBrowserHub({ pageActive, onOpenCredits }: HomeBrowserHubProp
   useLayoutEffect(() => {
     setFullscreenPackageId((current) => (current === activeBrowserPackageId ? current : null));
   }, [activeBrowserPackageId]);
-  // A package's fullscreen takes the whole screen (the maintainer's, 2026-11-16): the top bar hides
+  // A package's fullscreen takes the whole screen: the top bar hides
   // (homeBrowserFullscreen) and the page goes into the browser's own fullscreen where it has one. iPhone Safari offers
   // that only for video, so there the top bar alone hides. Leaving the browser's fullscreen (Escape, Back) leaves the
   // package's too; the browser's is left only when this entered it.
@@ -1441,11 +1441,21 @@ export function HomeBrowserHub({ pageActive, onOpenCredits }: HomeBrowserHubProp
   useLayoutEffect(() => {
     const strip = tabStripRef.current;
     if (!strip) return;
-    setTabStripWidth(strip.clientWidth);
+    let width = strip.clientWidth;
+    setTabStripWidth(width);
     if (typeof ResizeObserver === "undefined") return;
     // Observers run after layout and before paint. Rendering here, not later, keeps a rotation or a header
-    // that reappears (fullscreen exit, keyboard closing) from painting the unfolded row for a frame.
-    const observer = new ResizeObserver(() => flushSync(() => setTabStripWidth(strip.clientWidth)));
+    // that reappears (fullscreen exit, keyboard closing) from painting the unfolded row for a frame. flushSync
+    // also commits every other render the app has waiting; when one of them starts another observer, WebKit
+    // reports a "ResizeObserver loop" (as in Tabs, #10105). Opening the Card browser from Home did that: Home's
+    // grid observer restarted inside this callback. So only a drawn strip whose width changed commits here: the
+    // first callback after observe() changes nothing, and a hidden strip (width 0) has no frame to keep.
+    const observer = new ResizeObserver(() => {
+      if (strip.clientWidth === width) return;
+      width = strip.clientWidth;
+      if (width) flushSync(() => setTabStripWidth(width));
+      else setTabStripWidth(0);
+    });
     observer.observe(strip);
     return () => observer.disconnect();
   }, [compactHeaderHost, compactAppHeader, pageActive, browserFullscreen]);
@@ -2762,7 +2772,7 @@ export function HomeBrowserHub({ pageActive, onOpenCredits }: HomeBrowserHubProp
                             </p>
                           ) : null}
                         </div>
-                        {/* Slice 85: the navigator's idle portrait with its blink on top, scaled to 192 px tall
+                        {/* The navigator's idle portrait with its blink on top, scaled to 192 px tall
                             and standing on the card's bottom border. */}
                         <MariHold heldSrc={mariPortraits.drag} onTap={openProfessor}>
                           <div
@@ -2789,7 +2799,7 @@ export function HomeBrowserHub({ pageActive, onOpenCredits }: HomeBrowserHubProp
                               draggable={false}
                               className="mari-home-professor-blink absolute inset-0 block h-[192px] w-[128px] max-w-none select-none"
                             />
-                            {/* Slice 85 hover: mouse only, over the idle and blink layers; the same box, so nothing moves. */}
+                            {/* Hover: mouse only, over the idle and blink layers; the same box, so nothing moves. */}
                             <img
                               src={mariPortraits.hover}
                               {...mariImgLoading(MARI_ASSET_TIER.portraits.hover)}

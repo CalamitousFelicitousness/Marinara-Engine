@@ -114,6 +114,16 @@ new upstream call). Only the regression run caught the last two: an upstream
 lane seeding `chatParameters`, and a new upstream surface mapping a list the
 fork extended (see **Upstream maps a list the fork extended**).
 
+On 2026-12-13: 568 commits, storage format 12 to 13, 181 overlapping files, 58
+conflicts, merge through `de8c0d4ca7`. Upstream moved logic out of route files
+into `platform/` and new services, so most fork patches had to follow code no
+conflict pointed at: `author_note_presets` and `tracker_presets` were missing
+from upstream's new `db/file-table-rows.ts`, which would have failed every
+generation, and only reading the moved code found it. Two new `pnpm check`
+gates (`node-imports:check`, `helper-copies:check`) flagged fork helper copies.
+The e2e specs caught a catalog value an earlier sync had lost (see **A value an
+earlier sync lost reads as a fork edit**).
+
 ## Merge, never rebase
 
 The remote layout assumes a merge. `staging` tracks `upstream/staging` for
@@ -439,6 +449,18 @@ as "a compatible server", so the tile would have said "Own music server". It
 compiled, and only upstream's `connection-add-adaptive` lane, comparing its
 hardcoded tile list to the list, failed. Grep new upstream code for `.map(`
 over each list the fork extended and check every per-value branch inside it.
+
+### A value an earlier sync lost reads as a fork edit
+
+A three-way merge of `en.json` against the merge base calls every key whose
+fork value differs from base a fork edit, and keeps it. A value an earlier sync
+failed to take from upstream fits that test too. On 2026-12-13 three keys
+qualified: one real fork edit, and upstream's 631659a34d shortening of "Voice
+(Text to Speech)" and "Dictation (Speech to Text)", dropped a month before. Only
+upstream e2e specs looking for a dialog named "Voice settings" exposed it. For
+each fork-edited key, run `git log -m --first-parent -G'"<key>"'` on the fork
+branch: when only `merge: sync` commits ever wrote the value, it is a loss, so
+take upstream's.
 
 ### Upstream reuses a key or helper the fork deleted
 

@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
 // Lorebook: Prompt Injector
 // Takes activated lorebook entries and injects
 // them into the prompt at the correct positions
 // (WORLD_INFO_BEFORE / WORLD_INFO_AFTER / depth).
-// ──────────────────────────────────────────────
 import { estimateTextTokens, nameToXmlTag, type LorebookRole, type WrapFormat } from "@marinara-engine/shared";
 import { wrapContent } from "../prompt/format-engine.js";
 import type { LorebookImageEntry } from "../generation/lorebook-image-prompt.js";
@@ -59,6 +57,11 @@ export interface InjectAtDepthOptions {
   minIndex?: number;
   /** Index considered "after the last message" for depth 0. Defaults to the full prompt length. */
   anchorIndex?: number;
+  /**
+   * Indexes of the chat messages, oldest first, when other blocks sit between them (a history split by Recent
+   * History). Depth then counts these messages only: depth N goes right before the Nth newest one.
+   */
+  historyIndexes?: readonly number[];
 }
 
 /**
@@ -96,7 +99,6 @@ export function buildWorldInfoBlocks(
   before: string;
   after: string;
 } {
-  // Sort by order
   const sorted = [...activatedEntries].sort((a, b) => a.entry.order - b.entry.order);
 
   return {
@@ -182,10 +184,16 @@ export function injectAtDepth(
   const byIndex = new Map<number, Array<{ content: string; role: LorebookRole; depth: number; order: number }>>();
   for (const [order, entry] of depthEntries.entries()) {
     const depth = Number.isFinite(entry.depth) ? Math.max(0, Math.floor(entry.depth)) : 0;
+    // A split history (Recent History) passes its chat message indexes: depth 0 stays at the anchor.
+    const splitHistory = options.historyIndexes;
     const insertionIndex =
-      historyIndexes.length > 0 && depth > 0
-        ? historyIndexes[Math.max(0, historyIndexes.length - depth)]!
-        : Math.max(minIndex, anchorIndex - depth);
+      splitHistory && splitHistory.length > 0
+        ? depth === 0
+          ? anchorIndex
+          : splitHistory[Math.max(0, splitHistory.length - depth)]!
+        : historyIndexes.length > 0 && depth > 0
+          ? historyIndexes[Math.max(0, historyIndexes.length - depth)]!
+          : Math.max(minIndex, anchorIndex - depth);
     const list = byIndex.get(insertionIndex) ?? [];
     list.push({ content: entry.content, role: entry.role, depth, order });
     byIndex.set(insertionIndex, list);
@@ -283,10 +291,8 @@ export function processActivatedEntries(
     tokenBudget,
   );
 
-  // Build blocks
   const { before, after } = buildWorldInfoBlocks(budgeted, wrapFormat);
 
-  // Get depth entries
   const depthEntries = getDepthInjectedEntries(budgeted, wrapFormat);
 
   // Outlet names are deliberately exact and case-sensitive. Activated entries

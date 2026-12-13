@@ -28,7 +28,10 @@ test.afterEach(async ({ request }) => {
   if (removed) expect(removed.ok(), `deleting the Audio connection returned ${removed.status()}`).toBeTruthy();
 });
 
-test("PCM speech format persists through the audio connection editor and reload", async ({ page, request }) => {
+test("PCM speech format persists through the audio connection editor and reload @desktop-only", async ({
+  page,
+  request,
+}) => {
   const created = await request.post("/api/connections", {
     data: {
       name: "PCM fixture",
@@ -138,10 +141,15 @@ test("An Audio connection chosen as the Source is saved by ID and reported when 
   const view = await (await request.get("/api/tts/config")).text();
   expect(view).not.toContain("e2e-connection-secret");
   expect(JSON.parse(view)).toMatchObject({ connectionId: id, model: "studio-model" });
+  await page.route("**/api/tts/voices*", (route) =>
+    route.fulfill({ json: { voices: ["studio-fixture-voice"], fromProvider: true } }),
+  );
+  const voiceCatalog = page.waitForRequest((incoming) => new URL(incoming.url()).pathname === "/api/tts/voices");
   await page.goto("/");
   await openJobSettings(page, "voice");
   await expect(ttsConfigCard(page)).toBeVisible();
   await expect(cardTimeout()).toBeHidden();
+  expect(new URL((await voiceCatalog).url()).searchParams.get("connectionId")).toBe(id);
 
   picker = await openPicker();
   // The Model tab names the chosen model on every screen size.

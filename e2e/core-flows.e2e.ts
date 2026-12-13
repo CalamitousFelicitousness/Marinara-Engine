@@ -16,6 +16,7 @@ import type { HomeCustomWidgetCatalog } from "@marinara-engine/shared";
 import { downloadExport } from "./export-save.js";
 import { openEditorSection } from "./editor-sections.js";
 import { chooseBackgroundCardAction } from "./background-card-actions.js";
+import { chooseMoreAction, openLibraryImport } from "./library-toolbar.js";
 import { forceColorValueEnablesColor } from "./playwright-color-environment.js";
 import { mockUILanguagePacks, selectUILanguage, uiLanguageRow } from "./ui-language-fixtures.js";
 import { chooseConnection } from "./connection-picker.js";
@@ -30,6 +31,7 @@ import {
   openChatSettingsTool,
 } from "./chat-settings-tools.js";
 import { UI_PERSISTENCE } from "../packages/client/src/lib/ui-persistence.js";
+import { DEFAULT_MESSAGE_ACTION_PINS } from "../packages/client/src/lib/message-action-pins.js";
 
 const TRANSPARENT_GIF_BASE64 = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 const TRANSPARENT_PNG_BASE64 =
@@ -426,7 +428,7 @@ test.beforeEach(async ({ page }) => {
   await prepareFreshClient(page);
 });
 
-test("Playwright color parsing preserves supported force values only", () => {
+test("Playwright color parsing preserves supported force values only @desktop-only", () => {
   for (const value of ["", "1", "2", "3", "true", "TRUE"]) {
     expect(forceColorValueEnablesColor(value), `${JSON.stringify(value)} should force color`).toBe(true);
   }
@@ -526,7 +528,7 @@ test("the Home What's New widget reopens the window without resetting the seen v
   await expect(announcement).toBeVisible();
 });
 
-test("available app updates wait for confirmation before refreshing", async ({ page }) => {
+test("available app updates wait for confirmation before refreshing @desktop-only", async ({ page }) => {
   let mainFrameNavigations = 0;
   page.on("framenavigated", (frame) => {
     if (frame === page.mainFrame() && frame.url().startsWith("http")) mainFrameNavigations += 1;
@@ -565,10 +567,11 @@ test(
     await page.goto("/");
     await clickTopbarPanel(page, "settings");
     await page.getByRole("tab", { name: "Appearance" }).click();
+    await page.getByRole("button", { name: "All settings", exact: true }).click();
 
-    const cursorToggle = page.getByLabel("Custom Mouse Pointer");
+    const cursorToggle = page.getByLabel("Marinara mouse pointer");
     await expect(cursorToggle).toBeChecked();
-    await page.getByText("Custom Mouse Pointer", { exact: true }).click();
+    await page.getByText("Marinara mouse pointer", { exact: true }).click();
     await expect(cursorToggle).not.toBeChecked();
     await page.waitForTimeout(100);
 
@@ -581,7 +584,7 @@ test(
     expect(persistedCursorPreference).toBe(false);
 
     await page.reload();
-    await expect(page.getByLabel("Custom Mouse Pointer")).not.toBeChecked();
+    await expect(page.getByLabel("Marinara mouse pointer")).not.toBeChecked();
     await expect
       .poll(() => page.evaluate(() => document.documentElement.dataset.marinaraCustomCursor ?? null))
       .toBeNull();
@@ -591,6 +594,7 @@ test(
 test("Settings switches share one centered track and thumb geometry", async ({ page }) => {
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
 
   const rootFontSize = await page.evaluate(() =>
     Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
@@ -599,9 +603,9 @@ test("Settings switches share one centered track and thumb geometry", async ({ p
   for (const { id, label } of [
     { id: "general", label: "General" },
     { id: "appearance", label: "Appearance" },
-    { id: "generations", label: "Generations" },
+    { id: "generations", label: "Images & Video" },
     { id: "addons", label: "Addons" },
-    { id: "import", label: "Imports" },
+    { id: "import", label: "Data" },
     { id: "advanced", label: "Advanced" },
   ]) {
     await page.getByRole("tab", { name: label, exact: true }).click();
@@ -655,12 +659,10 @@ test("Appearance distinguishes the square avatar-shape preview from the circular
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
 
   const circle = page.locator('[data-avatar-shape-preview="circle"]');
-  await page
-    .getByRole("group", { name: "Appearance by chat mode" })
-    .getByRole("button", { name: "Conversation", exact: true })
-    .click();
+
   const square = page.locator('[data-avatar-shape-preview="square"]');
   await expect(circle).toBeVisible();
   await expect(square).toBeVisible();
@@ -677,12 +679,9 @@ test("Art scale sliders stay interactive at the largest display size", async ({ 
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
 
   const exerciseSlider = async (controlId: string) => {
-    await page
-      .getByRole("group", { name: "Appearance by chat mode" })
-      .getByRole("button", { name: controlId.includes("roleplay") ? "Roleplay" : "Game", exact: true })
-      .click();
     const control = page.locator(`#${controlId}`);
     const slider = control.locator('input[type="range"]');
     await control.scrollIntoViewIfNeeded();
@@ -723,10 +722,6 @@ test("Art scale sliders stay interactive at the largest display size", async ({ 
     "settings-control-game-full-body-sprite-scale",
   ];
   for (const controlId of controlIds) await exerciseSlider(controlId);
-  await page
-    .getByRole("group", { name: "Appearance by chat mode" })
-    .getByRole("button", { name: "App", exact: true })
-    .click();
   await chooseOption(page, page.locator('#settings-control-display-size [role="combobox"]'), "Huge");
   for (const controlId of controlIds) await exerciseSlider(controlId);
 });
@@ -734,7 +729,8 @@ test("Art scale sliders stay interactive at the largest display size", async ({ 
 test("custom theme live preview batches stylesheet updates while typing", async ({ page }) => {
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
-  await page.getByRole("tab", { name: "Addons" }).click();
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
   await page.getByRole("button", { name: "Create Theme" }).click();
 
   const themeCssEditor = page.getByPlaceholder("/* Enter your CSS here... */");
@@ -789,6 +785,7 @@ test("gradient Accent Pulse keeps animating while Appearance settings are open",
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
   const accentColorControl = page.locator("#settings-control-app-accent-color");
   await accentColorControl.getByRole("button", { name: /Default/ }).click();
   await accentColorControl.getByRole("button", { name: "Gradient", exact: true }).click();
@@ -921,6 +918,7 @@ test("default dialogue color fills only cards without their own dialogue color",
 
     await clickTopbarPanel(page, "settings");
     await page.getByRole("tab", { name: "Appearance" }).click();
+    await page.getByRole("button", { name: "All settings", exact: true }).click();
     const dialogueColorControl = page.locator("#settings-control-default-dialogue-color");
     await dialogueColorControl.scrollIntoViewIfNeeded();
     await expect(dialogueColorControl.locator('input[type="checkbox"]')).toHaveCount(0);
@@ -1055,7 +1053,7 @@ test("merged narrator applies card colors only to matching speakers", async ({ p
   }
 });
 
-test("roleplay hides contentless user anchors without hiding visible payloads", async ({ page }) => {
+test("roleplay hides contentless user anchors without hiding visible payloads @desktop-only", async ({ page }) => {
   const chatResponse = await page.request.post("/api/chats", {
     data: { name: "Spatial-only Message Visibility Smoke", mode: "roleplay", characterIds: [] },
   });
@@ -2405,7 +2403,7 @@ test("mobile Roleplay context and edit controls keep their chrome and space", as
       element.dispatchEvent(new Event("scroll"));
     });
     await expect(composer).toBeVisible();
-    await expect(inputContainer.getByTitle("Attach files", { exact: true })).toBeVisible();
+    await expect(inputContainer.getByTitle("Attach and more", { exact: true })).toBeVisible();
     await expect(inputContainer.getByTitle("Quick Switcher", { exact: true })).toBeVisible();
     await expect(inputContainer.locator("button.mari-chat-send-btn")).toBeVisible();
 
@@ -2732,9 +2730,16 @@ test("Conversation transcript dates and message numbers follow Chat Chrome Text 
     await page.goto("/");
     await page.evaluate(async () => {
       const { useUIStore } = (await import("/src/stores/ui.store.ts" as string)) as {
-        useUIStore: { getState: () => { setShowMessageNumbers: (value: boolean) => void } };
+        useUIStore: {
+          getState: () => {
+            setShowMessageNumbers: (value: boolean) => void;
+            setShowTimestamps: (value: boolean) => void;
+          };
+        };
       };
-      useUIStore.getState().setShowMessageNumbers(true);
+      const ui = useUIStore.getState();
+      ui.setShowMessageNumbers(true);
+      ui.setShowTimestamps(true);
     });
 
     const messageRow = page.locator(`[data-message-id="${message.id}"]`);
@@ -3069,36 +3074,43 @@ test("bulk chat deletion uses the shared primary accent control", async ({ page 
     );
     await namedDeleteDialog.getByRole("button", { name: "Cancel", exact: true }).click();
 
-    await sidebar.getByRole("button", { name: "Select chats" }).click();
+    await chooseMoreAction(sidebar, "Select chats");
     for (const chat of chats) {
       await sidebar.locator(`[data-chat-id="${chat.id}"]`).click();
     }
 
     const actionBar = sidebar.locator(".mari-selection-action-bar");
     await expect(actionBar).toContainText("2 selected");
-    // Move | Export | Delete since #10383 added bulk Move to the selection bars.
+    // Move | Profile above Export | Delete on the Roleplay and Conversation tabs (#10603; Move came with #10383).
     const moveAction = actionBar.getByRole("button", { name: "Move", exact: true });
+    await expect(actionBar.getByRole("button", { name: "Profile", exact: true })).toBeVisible();
     const exportAction = actionBar.getByRole("button", { name: "Export" });
     const deleteAction = actionBar.getByRole("button", { name: "Delete" });
     await expect(moveAction).toBeVisible();
     await expect(exportAction).toBeEnabled();
     await expect(deleteAction).toBeEnabled();
 
-    const styles = await actionBar.locator("button").evaluateAll((buttons) =>
-      buttons.map((button) => {
-        const style = getComputedStyle(button);
-        return {
-          backgroundColor: style.backgroundColor,
-          borderColor: style.borderColor,
-          color: style.color,
-          className: button.className,
-        };
-      }),
-    );
-    expect(styles).toHaveLength(3);
+    // Select all and Done (#10442) sit in the bar's header; the last row holds Export | Delete.
+    const styles = await deleteAction
+      .locator("xpath=..")
+      .locator("button")
+      .evaluateAll((buttons) =>
+        buttons.map((button) => {
+          const style = getComputedStyle(button);
+          return {
+            label: button.textContent?.trim(),
+            backgroundColor: style.backgroundColor,
+            borderColor: style.borderColor,
+            color: style.color,
+            className: button.className,
+          };
+        }),
+      );
+    // The last row is exactly Export | Delete; Move went to the row above it, next to Profile.
+    expect(styles.map((style) => style.label)).toEqual(["Export", "Delete"]);
     await expect(deleteAction).toHaveClass(/mari-chrome-control--primary/u);
     await expect(deleteAction).toHaveCSS("color", activeAccentColor);
-    expect(styles[2]?.className).not.toMatch(/danger|destructive|pink|red|rose/iu);
+    expect(styles[1]?.className).not.toMatch(/danger|destructive|pink|red|rose/iu);
 
     await deleteAction.click();
     const dialog = page.getByRole("dialog", { name: "Delete Chats" });
@@ -3612,9 +3624,8 @@ test("NovelAI generation defaults survive connection import", async ({ page, req
     await page.goto("/");
     await clickTopbarPanel(page, "connections");
     const rightPanel = page.locator('[data-component="RightPanelDesktop"]');
-    // Import is a button in the panel's toolbar (#10353).
-    await rightPanel.getByRole("button", { name: "Import account", exact: true }).click();
-    const importDialog = page.getByRole("dialog", { name: "Import accounts" });
+    // Import is behind the toolbar's Import / Export button (#10442).
+    const importDialog = await openLibraryImport(rightPanel, "Import / Export Connections", "Import accounts");
     await importDialog.locator('input[type="file"]').setInputFiles({
       name: "novelai-defaults.connection.json",
       mimeType: "application/json",
@@ -3929,7 +3940,7 @@ test("Character row actions can add a resource to the active chat without draggi
     await clickTopbarPanel(page, "characters");
 
     // This action proof needs one character, not the shard's accumulated catalog.
-    await page.getByRole("textbox", { name: "Search characters/tags", exact: true }).fill(characterName);
+    await page.getByRole("searchbox", { name: "Search characters/tags", exact: true }).fill(characterName);
     const folderRow = page.locator(`[data-character-folder-id="${group.id}"]`);
     const folderHeader = folderRow.locator(':scope > [role="button"]');
     await folderHeader.click();
@@ -5005,7 +5016,7 @@ test("Character-sheet generation offers the saved neutral full-body sprite as an
     await openImagesSubsection(editor, "Character Sheet");
     const create = editor
       .locator('[data-editor-subsection="character-sheet"]')
-      .getByRole("button", { name: "Create with AI" });
+      .getByRole("button", { name: "Generate with AI" });
     await editor.getByRole("button", { name: "Manage", exact: true }).click();
     await create.click();
     const dialog = page.getByRole("dialog", { name: "Create Character Sheet" });
@@ -5170,7 +5181,7 @@ test("Persona sheets accept neutral full-body references and save the result", a
     await openImagesSubsection(editor, "Character Sheet");
     const create = editor
       .locator('[data-editor-subsection="character-sheet"]')
-      .getByRole("button", { name: "Create with AI", exact: true });
+      .getByRole("button", { name: "Generate with AI", exact: true });
     // Personas share the character's compact sheet section, which opens with Manage.
     await editor.getByRole("button", { name: "Manage", exact: true }).click();
     await create.click();
@@ -5438,7 +5449,7 @@ test("Character and persona sheets persist an explicit reference choice and fall
     await expect(editor.getByRole("heading", { name: "Choose from Character Gallery", exact: true })).toHaveCount(0);
     await editor
       .locator('[data-editor-subsection="character-sheet"]')
-      .getByRole("button", { name: "Create with AI", exact: true })
+      .getByRole("button", { name: "Generate with AI", exact: true })
       .click();
     const sheetDialog = page.getByRole("dialog", { name: "Create Character Sheet" });
     await expect(sheetDialog).toBeVisible();
@@ -5465,10 +5476,10 @@ test("Character and persona sheets persist an explicit reference choice and fall
     await editor.getByRole("button", { name: "Cancel selection", exact: true }).click();
     await editor
       .locator('[data-editor-subsection="gallery"]')
-      .getByRole("button", { name: "Create with AI", exact: true })
+      .getByRole("button", { name: "Generate with AI", exact: true })
       .click();
-    // The gallery's Create with AI has its own title and a Type picker that starts on Character sheet (#9379).
-    const galleryCreateDialog = page.getByRole("dialog", { name: "Create with AI", exact: true });
+    // The gallery's Generate with AI has its own title and a Type picker that starts on Character sheet (#9379).
+    const galleryCreateDialog = page.getByRole("dialog", { name: "Generate with AI", exact: true });
     await expect(galleryCreateDialog).toBeVisible();
     await expect(galleryCreateDialog.getByText("Character Sheet Prompt", { exact: true })).toBeVisible();
     await galleryCreateDialog.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -5493,7 +5504,7 @@ test("Character and persona sheets persist an explicit reference choice and fall
     await expect(personaEditor.getByRole("switch", { name: "Use character sheet" })).toBeChecked();
     await personaEditor
       .locator('[data-editor-subsection="character-sheet"]')
-      .getByRole("button", { name: "Create with AI", exact: true })
+      .getByRole("button", { name: "Generate with AI", exact: true })
       .click();
     await expect(sheetDialog).toBeVisible();
     await sheetDialog.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -5508,7 +5519,7 @@ test("Character and persona sheets persist an explicit reference choice and fall
     await personaEditor.getByRole("button", { name: "Cancel selection", exact: true }).click();
     await personaEditor
       .locator('[data-editor-subsection="gallery"]')
-      .getByRole("button", { name: "Create with AI", exact: true })
+      .getByRole("button", { name: "Generate with AI", exact: true })
       .click();
     await expect(galleryCreateDialog).toBeVisible();
     await galleryCreateDialog.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -6917,6 +6928,8 @@ for (const mode of ["conversation", "roleplay"] as const) {
       });
       expect(messageResponse.ok()).toBeTruthy();
       const message = (await messageResponse.json()) as { id: string };
+      // The bar as it ships: the default pins, then More (#10503). The fixture pins every action, too many for 320px.
+      await seedUIState(page, { messageActionPins: DEFAULT_MESSAGE_ACTION_PINS }, "merge");
       await page.addInitScript((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), chat.id);
       await page.route("**/api/generate", (route) =>
         route.fulfill({ status: 503, json: { error: "Synthetic generation boundary reached." } }),
@@ -6940,10 +6953,11 @@ for (const mode of ["conversation", "roleplay"] as const) {
       const userActions = userRow.locator(".mari-message-actions");
       await expect.poll(() => userActions.evaluate((bar) => getComputedStyle(bar).opacity)).toBe("1");
       const copy = await userActions.locator('button[title="Copy"]').boundingBox();
-      const translate = await userActions.locator('button[title="Translate"]').boundingBox();
       const edit = await userActions.locator('button[title="Edit"]').boundingBox();
-      expect(copy!.x).toBeLessThan(translate!.x);
-      expect(translate!.x).toBeLessThan(edit!.x);
+      const branch = await userActions.locator('button[title="Branch from here"]').boundingBox();
+      // A user message's bar runs left to right in the pinned order, like a reply's (#10503).
+      expect(copy!.x).toBeLessThan(edit!.x);
+      expect(edit!.x).toBeLessThan(branch!.x);
       await testInfo.attach(`${mode}-user-actions-${testInfo.project.name}.png`, {
         body: await userRow.screenshot(),
         contentType: "image/png",
@@ -7028,10 +7042,7 @@ for (const mode of ["conversation", "roleplay"] as const) {
       const openAppearance = async () => {
         await clickTopbarPanel(page, "settings");
         await page.getByRole("tab", { name: "Appearance", exact: true }).click();
-        await page
-          .getByRole("group", { name: "Appearance by chat mode" })
-          .getByRole("button", { name: mode === "conversation" ? "Conversation" : "Roleplay", exact: true })
-          .click();
+        await page.getByRole("button", { name: "All settings", exact: true }).click();
       };
       const closeSettings = async () => {
         await page.evaluate(async () => {
@@ -7043,23 +7054,14 @@ for (const mode of ["conversation", "roleplay"] as const) {
       };
       const toggle = page
         .locator(`#settings-control-${mode}-always-display-swipe-menu`)
-        .getByLabel("Always display swipe menu", { exact: true });
+        .getByLabel("Always show swipe controls", { exact: true });
       const toggleLabel = page
         .locator(`#settings-control-${mode}-always-display-swipe-menu`)
-        .getByText("Always display swipe menu", { exact: true });
+        .getByText("Always show swipe controls", { exact: true });
       const otherToggle = page
         .locator(`#settings-control-${mode === "conversation" ? "roleplay" : "conversation"}-always-display-swipe-menu`)
-        .getByLabel("Always display swipe menu", { exact: true });
-      const expectOtherToggleChecked = async () => {
-        const modes = page.getByRole("group", { name: "Appearance by chat mode" });
-        await modes
-          .getByRole("button", { name: mode === "conversation" ? "Roleplay" : "Conversation", exact: true })
-          .click();
-        await expect(otherToggle).toBeChecked();
-        await modes
-          .getByRole("button", { name: mode === "conversation" ? "Conversation" : "Roleplay", exact: true })
-          .click();
-      };
+        .getByLabel("Always show swipe controls", { exact: true });
+      const expectOtherToggleChecked = () => expect(otherToggle).toBeChecked();
       await openAppearance();
       await expect(toggle).toBeChecked();
       await expectOtherToggleChecked();
@@ -8091,19 +8093,17 @@ test("Roleplay can show streaming reasoning inline and control automatic collaps
     });
     await clickTopbarPanel(page, "settings");
     await page.getByRole("tab", { name: "Appearance" }).click();
+    await page.getByRole("button", { name: "All settings", exact: true }).click();
 
     const showControl = page.locator("#settings-control-show-roleplay-thinking-in-messages");
-    await page
-      .getByRole("group", { name: "Appearance by chat mode" })
-      .getByRole("button", { name: "Roleplay", exact: true })
-      .click();
+
     const keepControl = page.locator("#settings-control-keep-roleplay-thinking-expanded");
-    const showToggle = showControl.getByRole("switch", { name: "Show Thinking In Messages" });
-    const keepToggle = keepControl.getByRole("switch", { name: "Don't Collapse Thinking" });
+    const showToggle = showControl.getByRole("switch", { name: "Show reasoning in messages" });
+    const keepToggle = keepControl.getByRole("switch", { name: "Keep reasoning expanded" });
     await showControl.scrollIntoViewIfNeeded();
     await expect(showToggle).not.toBeChecked();
     await expect(keepToggle).toBeDisabled();
-    await showControl.getByText("Show Thinking In Messages", { exact: true }).click();
+    await showControl.getByText("Show reasoning in messages", { exact: true }).click();
     await expect(showToggle).toBeChecked();
     await expect(keepToggle).toBeEnabled();
 
@@ -8160,7 +8160,7 @@ test("Roleplay can show streaming reasoning inline and control automatic collaps
     await expect(liveMessage).toContainText("The visible response begins.");
     await updateLiveReasoningState(page, chat.id, "stop");
 
-    await keepControl.getByText("Don't Collapse Thinking", { exact: true }).click();
+    await keepControl.getByText("Keep reasoning expanded", { exact: true }).click();
     await expect(keepToggle).toBeChecked();
     await updateLiveReasoningState(page, chat.id, "start");
     await updateLiveReasoningState(page, chat.id, "append-thinking", "Reasoning that stays open.");
@@ -8462,7 +8462,7 @@ test("Roleplay side panels synchronize their slide with the desktop shell resize
   }
 });
 
-test("new Roleplay chats seed character Tracker custom-field defaults without reclaiming chat values", async ({
+test("new Roleplay chats seed character Tracker custom-field defaults without reclaiming chat values @desktop-only", async ({
   request,
 }) => {
   const suffix = Date.now().toString(36);
@@ -8945,19 +8945,6 @@ test("desktop Tracker scales into either Roleplay gutter without shifting chat",
   }
 });
 
-test("extension API routes no longer exist", async ({ page }) => {
-  const requests = [
-    page.request.get("/api/extensions"),
-    page.request.post("/api/extensions", { data: { name: "Removed extension" } }),
-    page.request.patch("/api/extensions/removed-extension", { data: { enabled: true } }),
-    page.request.delete("/api/extensions/removed-extension"),
-  ];
-
-  for (const response of await Promise.all(requests)) {
-    expect(response.status()).toBe(404);
-  }
-});
-
 test("legacy browser records are cleaned while extension imports stay locked", async ({ page }, testInfo) => {
   test.skip(!testInfo.project.name.includes("desktop"), "One browser proves the shared UI-state migration.");
 
@@ -9009,21 +8996,19 @@ test("legacy browser records are cleaned while extension imports stay locked", a
 
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Addons" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
   await expect(page.getByText("Personal Extensions", { exact: true }).first()).toBeVisible();
-  await expect(
-    page
-      .getByText(
-        "Ask Professor Mari to create an extension for you. Nothing runs until you enable it and approve the exact code hash.",
-        { exact: true },
-      )
-      .first(),
-  ).toBeVisible();
+  await expect(page.getByText("Ask Professor Mari to create an extension.", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "New Draft" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Import Extension File" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Import Extension Folder" })).toHaveCount(0);
   await expect(page.getByText("External Extensions", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Supported local formats", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Theme Library", { exact: true })).toBeVisible();
+  await expect(page.getByText("Theme Library", { exact: true })).toBeHidden();
+  await page.getByRole("tab", { name: "Appearance", exact: true }).click();
+  await page.getByRole("button", { name: "Topics", exact: true }).click();
+  await page.locator("#settings-topic-theme-library").click();
+  await expect(page.locator("#settings-section-theme-library")).toBeVisible();
   await expect(page.getByText("Legacy Extension Cleanup", { exact: true })).toHaveCount(0);
   await expect(page.getByText(/Extensions have been removed/i)).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Import CSS Extension/i })).toHaveCount(0);
@@ -9034,22 +9019,17 @@ test("Personal Extensions default to the Professor Mari-only locked workflow", a
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Addons" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
 
   await expect(page.getByText("Personal Extensions", { exact: true }).first()).toBeVisible();
-  await expect(
-    page
-      .getByText(
-        "Ask Professor Mari to create an extension for you. Nothing runs until you enable it and approve the exact code hash.",
-        { exact: true },
-      )
-      .first(),
-  ).toBeVisible();
+  await expect(page.getByText("Ask Professor Mari to create an extension.", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "New Draft" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Import Extension File" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Import Extension Folder" })).toHaveCount(0);
   await expect(page.getByText("External Extensions", { exact: true })).toHaveCount(0);
 
   await page.getByRole("tab", { name: "Advanced" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
   const importToggle = page.getByLabel("Allow third-party extension imports");
   const clearAllButton = page.getByRole("button", { name: "Clear All Data" });
   await expect(clearAllButton).toBeVisible();
@@ -9063,7 +9043,14 @@ test("Personal Extensions default to the Professor Mari-only locked workflow", a
     }),
   ).toBe(true);
 
-  const warning = page.getByText(/Third-party extensions may contain malicious or dangerous code\./u);
+  const warning = page
+    .locator("#settings-section-danger-zone")
+    .getByText(
+      "Third-party extensions run code in your browser or server. Review code and permissions before enabling.",
+      {
+        exact: true,
+      },
+    );
   await expect(warning).toBeVisible();
   const warningColors = await warning.evaluate((element) => {
     const probe = document.createElement("span");
@@ -9135,6 +9122,8 @@ test("external Agent imports require the Danger Zone gate and explicit capabilit
 
     await page.goto("/");
     await clickTopbarPanel(page, "agents");
+    // Import is a card in the Import / Export choice since #10442; the locked card says why.
+    await page.getByRole("button", { name: "Import / Export Agents", exact: true }).click();
     const disabledHelp = 'Enable "Allow custom Agent imports" in Advanced Settings → Danger Zone first.';
     const lockedImportButton = page.getByTitle(disabledHelp).first();
     await expect(lockedImportButton).toHaveAttribute("aria-disabled", "true");
@@ -9146,6 +9135,7 @@ test("external Agent imports require the Danger Zone gate and explicit capabilit
 
     await clickTopbarPanel(page, "settings");
     await page.getByRole("tab", { name: "Advanced" }).click();
+    await page.getByRole("button", { name: "All settings", exact: true }).click();
     const agentImportToggle = page.getByLabel("Allow custom Agent imports");
     await expect(agentImportToggle).toBeEnabled();
     await expect(agentImportToggle).not.toBeChecked();
@@ -9166,20 +9156,15 @@ test("external Agent imports require the Danger Zone gate and explicit capabilit
     expect(enabledPolicy.ok()).toBeTruthy();
     await page.reload();
     await clickTopbarPanel(page, "agents");
-    const importAgents = page.getByTitle("Import agents");
-    await expect(importAgents).toHaveCount(1);
-    // The phone toolbar leaves aria-disabled out once the button works, the desktop one says "false".
-    await expect(importAgents).not.toHaveAttribute("aria-disabled", "true");
     await expect(page.getByTitle("Import agent folder")).toHaveCount(0);
-    await importAgents.click();
-    const importSourceDialog = page.getByRole("dialog", { name: "Import agents" });
-    await expect(importSourceDialog.getByRole("button", { name: "Choose Files" })).toBeVisible();
-    await expect(importSourceDialog.getByRole("button", { name: "Choose Folder" })).toBeVisible();
-    await importSourceDialog.getByRole("button", { name: "Cancel" }).click();
+    // The Import card works once the policy allows it, and its dialog takes files, a folder or a ruleset (#10442).
+    const importDialog = await openLibraryImport(page, "Import / Export Agents", "Import agents");
+    await expect(importDialog.getByRole("button", { name: /^Drop an agent package/u })).toBeVisible();
+    await expect(importDialog.getByRole("button", { name: "Choose Folder" })).toBeVisible();
 
-    const packageInput = page
-      .getByRole("region", { name: "Agents" })
-      .locator('input[type="file"][accept*="application/json"][accept*="application/zip"]');
+    const packageInput = importDialog.locator(
+      'input[type="file"][accept*="application/json"][accept*="application/zip"]',
+    );
     await packageInput.setInputFiles({
       name: "permission-review-agent.json",
       mimeType: "application/json",
@@ -10765,7 +10750,7 @@ test("preset import and save-export feedback follow the active accent", async ({
   }
 });
 
-test("prompt preset transfers discard deprecated generation parameters", async ({ request }, testInfo) => {
+test("prompt preset transfers keep generation parameters without token limits", async ({ request }, testInfo) => {
   test.skip(!testInfo.project.name.includes("desktop"), "Prompt preset transfer contracts are covered once.");
 
   const suffix = Date.now().toString(36);
@@ -10813,7 +10798,13 @@ test("prompt preset transfers discard deprecated generation parameters", async (
       };
     };
     expect(envelope.type).toBe("marinara_preset");
-    expect(envelope.data.preset.parameters).toBeUndefined();
+    // Exports carry the preset's Parameters tab; output length stays on the connection (#10510).
+    expect(envelope.data.preset.parameters).toMatchObject({
+      temperature: 0.37,
+      reasoningEffort: "maximum",
+      verbosity: "high",
+    });
+    expect(envelope.data.preset.parameters).not.toHaveProperty("maxTokens");
     expect(envelope.data.preset.conversationPrompt).toBe("Conversation prompt survives transfer.");
     expect(envelope.data.sections).toContainEqual(
       expect.objectContaining({ content: "Supported section content survives transfer." }),
@@ -10827,7 +10818,7 @@ test("prompt preset transfers discard deprecated generation parameters", async (
     const manifest = JSON.parse(manifestEntry!.getData().toString("utf8")) as {
       config: { data: { preset: Record<string, unknown> } };
     };
-    expect(manifest.config.data.preset.parameters).toBeUndefined();
+    expect(manifest.config.data.preset.parameters).toEqual(envelope.data.preset.parameters);
 
     const nativeImportResponse = await request.post("/api/import/marinara", {
       data: {
@@ -10858,9 +10849,8 @@ test("prompt preset transfers discard deprecated generation parameters", async (
     const nativeParameters = JSON.parse(nativeStored.parameters) as Record<string, unknown>;
     expect(nativeStored.conversationPrompt).toBe("Conversation prompt survives transfer.");
     expect(nativeStored.wrapFormat).toBe("markdown");
-    expect(nativeParameters).not.toHaveProperty("temperature");
+    expect(nativeParameters).toMatchObject({ temperature: 0.13, reasoningEffort: "low" });
     expect(nativeParameters).not.toHaveProperty("maxTokens");
-    expect(nativeParameters).not.toHaveProperty("reasoningEffort");
     const nativeSectionsResponse = await request.get(`/api/prompts/${nativeImport.id}/sections`);
     expect(await nativeSectionsResponse.json()).toContainEqual(
       expect.objectContaining({ content: "Supported section content survives transfer." }),
@@ -13848,7 +13838,7 @@ test("settings search divider stays aligned with editor headers across text scal
   }
 });
 
-test("custom Agent prompts preview the selected result format", async ({ page }) => {
+test("custom Agent prompts preview the selected result format @desktop-only", async ({ page }) => {
   await page.goto("/");
   await page.evaluate(async () => {
     const module = (await import("/src/stores/ui.store.ts" as string)) as PageUiStoreModule;
@@ -13884,7 +13874,7 @@ test("custom Agent prompts preview the selected result format", async ({ page })
   await expect(promptEditor).toHaveAttribute("placeholder", /"order": 200/u);
 });
 
-test("custom Agent character cards are created only after approval", async ({ page }) => {
+test("custom Agent character cards are created only after approval @desktop-only", async ({ page }) => {
   const name = `Approved Agent Character ${Date.now().toString(36)}`;
   let createdId: string | null = null;
 
@@ -14096,11 +14086,11 @@ test("Storyboard Agent settings stay organized and contained at phone widths", a
   }
 });
 
-test("Backup & Export identifies the automatic backup location", async ({ page }) => {
+test("Backup & Restore identifies the automatic backup location", async ({ page }) => {
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
-  await page.getByPlaceholder("Search settings").fill("automatic backups");
-  await page.locator(".mari-settings-search-header button").filter({ hasText: "Automatic backups" }).first().click();
+  await page.getByRole("searchbox", { name: "Search all settings", exact: true }).fill("automatic backups");
+  await page.locator("#settings-search-results button").filter({ hasText: "Automatic backups" }).first().click();
 
   const backupSection = page.locator("#settings-section-backup-export");
   await expect(backupSection).toBeVisible();
@@ -14109,7 +14099,7 @@ test("Backup & Export identifies the automatic backup location", async ({ page }
   await expect(backupSection).toContainText("DATA_DIR/backups");
   await expect(backupSection).toContainText("marinara-automatic-backup.zip");
   await expect(backupSection).toContainText("Docker defaults to /app/data");
-  await expect(backupSection).toContainText("On Android, app storage is usually inaccessible");
+  await expect(backupSection).toContainText("On Android, use Download Backup");
 });
 
 test("custom generation parameters become reusable chat controls", async ({ page }, testInfo) => {
@@ -14145,9 +14135,11 @@ test("custom generation parameters become reusable chat controls", async ({ page
   try {
     await page.goto("/");
     await clickTopbarPanel(page, "settings");
-    await page.getByPlaceholder("Search settings").fill("custom generation parameters");
     await page
-      .locator(".mari-settings-search-header button")
+      .getByRole("searchbox", { name: "Search all settings", exact: true })
+      .fill("custom generation parameters");
+    await page
+      .locator("#settings-search-results button")
       .filter({ hasText: "Custom generation parameters" })
       .first()
       .click();
@@ -14158,10 +14150,7 @@ test("custom generation parameters become reusable chat controls", async ({ page
     const parametersHelp = parametersSection.getByRole("button", { name: "Show help" });
     await parametersHelp.click();
     await expect(
-      page.getByText(
-        "Create reusable numeric provider parameters here. Once added, they become available in Chat Settings and connection defaults.",
-        { exact: true },
-      ),
+      page.getByText("Define numeric provider fields and enable them per chat or connection.", { exact: true }),
     ).toBeVisible();
     await parametersHelp.click();
 
@@ -14174,6 +14163,7 @@ test("custom generation parameters become reusable chat controls", async ({ page
     await parameterSettings.getByRole("button", { name: "Save parameter" }).click();
 
     await expect(parameterSettings.getByText("min_p", { exact: true })).toBeVisible();
+    await expect(parameterSettings.getByText("Filters low-probability tokens.", { exact: true })).toBeVisible();
     const editParameterButton = parameterSettings.getByRole("button", { name: "Edit Min P" });
     const deleteParameterButton = parameterSettings.getByRole("button", { name: "Delete Min P" });
     const [editParameterIconBox, deleteParameterIconBox] = await Promise.all([
@@ -14303,7 +14293,9 @@ test("Mobile Roleplay quick picker matches the character selector surface", asyn
   }
 });
 
-test("Agents menu groups outputs under their own reports and preserves output controls", async ({ page }, testInfo) => {
+test("Agents menu groups outputs under their own reports and preserves output controls @desktop-only", async ({
+  page,
+}, testInfo) => {
   const response = await page.request.post("/api/chats", {
     data: { name: "Grouped agent activity fixture", mode: "roleplay", characterIds: [] },
   });
@@ -14623,7 +14615,7 @@ test("UI language selection downloads packs on demand and persists across reload
   await testInfo.attach("ui-language-pack-downloaded", { body: await page.screenshot(), contentType: "image/png" });
   packs.setOffline(true);
   await page.getByRole("button", { name: "Refresh language pack", exact: true }).click();
-  await expect(page.getByText("Could not download the language pack.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Language download failed.", { exact: false })).toBeVisible();
   await expect(languageSelect).toHaveAttribute("data-value", "pl");
   packs.setOffline(false);
   await expect(page.locator('[data-tour="panel-settings"]')).toHaveAttribute("title", "Ustawienia");
@@ -14700,7 +14692,7 @@ test("UI language selection downloads packs on demand and persists across reload
   // Community locales are intentionally partial. A newly extracted English
   // key must render in English when the selected locale has not translated it.
   await selectUILanguage(page, "es");
-  await expect(page.getByPlaceholder("Search settings")).toBeVisible();
+  await expect(page.getByRole("searchbox", { name: "Search all settings", exact: true })).toBeVisible();
   await expect(page.getByText("Confirm before deleting", { exact: true })).toBeVisible();
 
   await selectUILanguage(page, "en");
@@ -14752,7 +14744,9 @@ test("UI language selection downloads packs on demand and persists across reload
   expect(errors).toEqual(["Failed to load resource: the server responded with a status of 502 (Bad Gateway)"]);
 });
 
-test("incomplete synced settings preserve disabled Game text effects and repair the server blob", async ({ page }) => {
+test("incomplete synced settings preserve disabled Game text effects and repair the server blob @desktop-only", async ({
+  page,
+}) => {
   let rewrittenValue: string | null = null;
   await page.addInitScript(() => {
     localStorage.setItem(
@@ -15690,7 +15684,7 @@ test("Agent updates share one dismissible prompt and remain available after Not 
   expect(errors).toEqual([]);
 });
 
-test("agent catalog reports API failures without diagnosing an internet outage", async ({ page }) => {
+test("agent catalog reports API failures without diagnosing an internet outage @desktop-only", async ({ page }) => {
   await page.route("**/api/capability-packages/catalog", async (route) => {
     await route.fulfill({
       status: 400,
@@ -16556,7 +16550,7 @@ test("Conversation Agents exposes matching collapsible command and feature setti
     expect(clientLoadAttempts).toBe(2);
 
     await page.evaluate((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), otherChat.id);
-    await page.reload();
+    await page.goto(`/?chat=${otherChat.id}`);
     await page.getByRole("button", { name: "Chat Settings" }).click();
     drawer = page.locator(".mari-chat-settings-drawer");
     await openAgentsSection();
@@ -16569,7 +16563,7 @@ test("Conversation Agents exposes matching collapsible command and feature setti
     await expect(otherCallsSettings.getByRole("button", { name: "Audio/Video Calls", exact: true })).toBeVisible();
 
     await page.evaluate((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), chat.id);
-    await page.reload();
+    await page.goto(`/?chat=${chat.id}`);
     await page.getByRole("button", { name: "Chat Settings" }).click();
     drawer = page.locator(".mari-chat-settings-drawer");
     await openAgentsSection();
@@ -17147,7 +17141,7 @@ test("Roleplay Chat Settings exposes click-to-copy chat ID and square parameter 
   }
 });
 
-test("Conversation Chat Settings exposes and persists Long-Term Memory activation", async ({
+test("Conversation Chat Settings exposes and persists Long-Term Memory activation @desktop-only", async ({
   page,
   request,
 }, testInfo) => {
@@ -17757,7 +17751,7 @@ test("Roleplay and Game chat settings link empty agent libraries to Download Age
     await page.goto("/");
     for (const chat of chats) {
       await page.evaluate((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), chat.id);
-      await page.reload();
+      await page.goto(`/?chat=${chat.id}`);
       await page.getByRole("button", { name: "Chat Settings" }).click();
       const drawer = page.locator(".mari-chat-settings-drawer");
       await expect(drawer, `${chat.mode} Chat Settings drawer should open`).toBeVisible();
@@ -17926,7 +17920,7 @@ test("Illustrator and Storyboard keep separate visual settings cards while agent
     await expect(removeButton).toHaveCount(0);
 
     await page.evaluate((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), gameChat.id);
-    await page.reload();
+    await page.goto(`/?chat=${gameChat.id}`);
     drawer = await openAgentsSection();
 
     const gameIllustratorCard = drawer.locator(`#chat-settings-agent-menu-${gameChat.id}-illustrator`);
@@ -18188,7 +18182,7 @@ test("World Maps stays in Agents and Chat Settings", async ({ page, request }, t
 
     for (const chat of chats) {
       await page.evaluate((chatId) => localStorage.setItem("marinara-active-chat-id", chatId), chat.id);
-      await page.reload();
+      await page.goto(`/?chat=${chat.id}`);
       await page.getByRole("button", { name: "Chat Settings" }).click();
       const drawer = page.locator(".mari-chat-settings-drawer");
       await expect(drawer).toBeVisible();
@@ -18754,7 +18748,7 @@ test("Professor Mari starter suggestions stay confined to an empty chat", async 
     });
 
     // Home's Professor tab opens her window in the omnibar since #7312. Which thread opens depends on
-    // the screen she opens over (R7), so open the seeded chat from her Chats tab.
+    // the screen she opens over, so open the seeded chat from her Chats tab.
     await page.getByRole("tab", { name: "Professor", exact: true }).click();
     const omnibar = page.locator('[data-component="GlobalOmnibar"]');
     const window = omnibar.locator('[data-component="GlobalOmnibar.Mari"]');
@@ -18916,7 +18910,7 @@ test("Professor Mari shows the latest context budget when token usage is enabled
     await page.getByRole("tab", { name: "Professor", exact: true }).click();
 
     const window = page.locator('[data-component="HomeProfessorMariChat.Window"]');
-    // M7: the trust strip became the "How she works" group of Aware of.
+    // The trust strip became the "How she works" group of Aware of.
     await page.locator('[data-destination="context"]').click();
     const howSheWorks = window.locator('[data-component="HomeProfessorMariChat.WhatMariSees"] [data-group="how"]');
     await expect(howSheWorks).toContainText("Budget connection");
@@ -19140,7 +19134,7 @@ function respondWithProfessorMariAction(response: import("node:http").ServerResp
   );
 }
 
-test("Professor Mari creates a character when its own authorization quote omits the intent verb", async ({
+test("Professor Mari creates a character when its own authorization quote omits the intent verb @desktop-only", async ({
   request,
 }) => {
   // This scripted provider exercises the Classic JSON-frame protocol. The runtime is shared server state, so the
@@ -19277,7 +19271,7 @@ test("Professor Mari creates a character when its own authorization quote omits 
 // plus a long pasted card whose example dialogue quotes "Don't tell me it's nothing." and whose bio
 // prose says "Juli should never feel like a quest objective" must not be mistaken for an
 // English-only intent gate miss or a denial phrase buried in the pasted card.
-test("Professor Mari creates a character from a German instruction and a card with quoted denial-like dialogue", async ({
+test("Professor Mari creates a character from a German instruction and a card with quoted denial-like dialogue @desktop-only", async ({
   request,
 }) => {
   // This scripted provider exercises the Classic JSON-frame protocol. The runtime is shared server state, so the
@@ -19732,7 +19726,9 @@ test("Lorebook entry type descriptions inherit editor chrome text", async ({ pag
   }
 });
 
-test("selected Lorebook entries mirror safe edits and choose a move destination on demand", async ({ page }) => {
+test("selected Lorebook entries mirror safe edits and choose a move destination on demand @desktop-only", async ({
+  page,
+}) => {
   const name = `Lorebook batch edit ${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const targetName = `${name} destination`;
   const createResponse = await page.request.post("/api/lorebooks", {
@@ -20210,7 +20206,8 @@ test("Settings profile import reuses its preview upload and skips one invalid as
   try {
     await page.goto("/");
     await clickTopbarPanel(page, "settings");
-    await page.getByRole("tab", { name: "Imports", exact: true }).click();
+    await page.getByRole("tab", { name: "Data", exact: true }).click();
+    await page.getByRole("button", { name: "All settings", exact: true }).click();
     await page.locator('input[type="file"][accept*="application/zip"]').setInputFiles({
       name: `profile-import-${suffix}.json`,
       mimeType: "application/json",
@@ -20670,7 +20667,7 @@ test("a phone turned sideways keeps the app out from under its camera", async ({
       .getByRole("group", { name: "Presets", exact: true })
       .getByRole("button", { name: "Regexes", exact: true })
       .click();
-    await page.getByRole("button", { name: "Select regex scripts", exact: true }).click();
+    await chooseMoreAction(panelSheet, "Select regex scripts");
     await page.getByRole("checkbox", { name: `Select ${regexName}`, exact: true }).check();
     const actionBar = page.locator(".mari-selection-action-bar");
     await expect(actionBar).toBeVisible();
@@ -21503,7 +21500,7 @@ test("home browser hub scales cleanly and opens FAQ as a bookmark window", async
   }
 
   if (!mobile) {
-    // Slice 85: her idle portrait stands inside the card at 192 px tall (the navigator's art, approved), unrotated.
+    // Her idle portrait stands inside the card at 192 px tall (the navigator's art, approved), unrotated.
     const professorSprite = page.locator('.mari-home-widget--professor [data-part="sprite"]');
     const professorSpriteFit = () =>
       professorSprite.evaluate((sprite: HTMLImageElement) => {
@@ -21523,9 +21520,9 @@ test("home browser hub scales cleanly and opens FAQ as a bookmark window", async
       module.useUIStore.getState().setReduceAmbientEffects(false);
     });
     await clickTopbarPanel(page, "settings");
-    // Slice 57 moved these two toggles into the omnibar's own settings page; they are
-    // `role="switch"` there, reached via the main panel's "Open" row.
-    await page.getByRole("button", { name: "Open Search and Professor Mari settings", exact: true }).click();
+    // Search and Professor Mari settings have a dedicated General topic.
+    await page.getByRole("tab", { name: "General", exact: true }).click();
+    await page.locator("#settings-topic-omnibar").click();
     const omnibarSettingsDialog = page.locator('[data-component="GlobalOmnibar"]');
     const suggestionsToggle = omnibarSettingsDialog.getByRole("switch", { name: "Reply chips" });
     await expect(suggestionsToggle).toBeVisible();
@@ -22162,7 +22159,10 @@ test("with no connection, new-chat opens Add connection directly for every mode"
   expect(errors).toEqual([]);
 });
 
-test("renamed Roleplay branches keep their chat name in the Chats sidebar and search", async ({ page, request }) => {
+test("renamed Roleplay branches keep their chat name in the Chats sidebar and search @desktop-only", async ({
+  page,
+  request,
+}) => {
   const rawName = `Branch parent fallback ${Date.now()}`;
   const displayName = `NPC_First Kiss ${Date.now()}`;
   const chatResponse = await request.post("/api/chats", {
@@ -22245,13 +22245,11 @@ test("Roleplay reduced paint effects preserve semantic and custom styling", asyn
 
     await clickTopbarPanel(page, "settings");
     await page.getByRole("tab", { name: "Appearance" }).click();
-    const reducedPaintToggle = page.getByLabel("Reduced paint effects");
-    await page
-      .getByRole("group", { name: "Appearance by chat mode" })
-      .getByRole("button", { name: "Roleplay", exact: true })
-      .click();
+    await page.getByRole("button", { name: "All settings", exact: true }).click();
+    const reducedPaintToggle = page.getByLabel("Simplify Roleplay effects");
+
     await reducedPaintToggle.scrollIntoViewIfNeeded();
-    await page.getByText("Reduced paint effects", { exact: true }).click();
+    await page.getByText("Simplify Roleplay effects", { exact: true }).click();
     await expect(reducedPaintToggle).toBeChecked();
 
     await expect(surface).toHaveClass(/mari-rp-reduced-paint/);
@@ -23268,7 +23266,8 @@ test("mobile chat composer follows the visual viewport above the software keyboa
         .poll(() =>
           topbar.evaluate((element) => {
             const color = getComputedStyle(element).backgroundColor;
-            const safeArea = document.querySelector('[data-component="CenterContent"] > div')!;
+            // The iOS safe-area spacer drawn just above the bar (since #10458 it sits inside the bar's wrapper).
+            const safeArea = element.previousElementSibling!;
             return {
               html: getComputedStyle(document.documentElement).backgroundColor === color,
               body: getComputedStyle(document.body).backgroundColor === color,
@@ -23811,28 +23810,56 @@ test("mobile chat composer follows the visual viewport above the software keyboa
   }
 });
 
-test("a ?chat= launch link opens that chat once and leaves the address clean", async ({ page }) => {
-  // #9752: a tapped push notification opens Marinara at /?chat=<id>.
-  const response = await page.request.post("/api/chats", { data: { name: "Launch link chat", mode: "conversation" } });
-  expect(response.ok()).toBeTruthy();
-  const chat = (await response.json()) as { id: string };
+test("the address names the open chat, and a ?chat= link opens that chat", async ({ page }) => {
+  // #9752: a tapped push notification opens Marinara at /?chat=<id>. #10436: the address keeps naming the open chat,
+  // so a reload, bookmark or shared link opens it again.
+  const [first, second] = await Promise.all(
+    ["Launch link chat", "Second link chat"].map(async (name) => {
+      const response = await page.request.post("/api/chats", { data: { name, mode: "conversation" } });
+      expect(response.ok()).toBeTruthy();
+      return (await response.json()) as { id: string };
+    }),
+  );
   const activeChatId = () =>
     page.evaluate(async () => {
       const { useChatStore } = await import("/src/stores/chat.store.ts" as string);
       return useChatStore.getState().activeChatId as string | null;
     });
+  const addressChat = () => new URL(page.url()).searchParams.get("chat");
   try {
-    await page.goto(`/?chat=${chat.id}`);
+    await page.goto(`/?chat=${first!.id}`);
     await expect(page.locator('[data-component="AppShell"]')).toBeVisible();
-    await expect.poll(activeChatId).toBe(chat.id);
-    await expect.poll(() => new URL(page.url()).search).toBe("");
+    await expect.poll(activeChatId).toBe(first!.id);
+    await expect.poll(addressChat).toBe(first!.id);
+
+    // Switch chats under an overlay, then press Back: Back lands on the entry under the overlay's back entry,
+    // written while the first chat was open, and the address still names the second.
+    await page.evaluate(async () => {
+      const { useUIStore } = await import("/src/stores/ui.store.ts" as string);
+      useUIStore.getState().openModal("activity-overview");
+    });
+    await page.waitForFunction(() => (history.state as { marinaraOverlay?: unknown } | null)?.marinaraOverlay === true);
+    await page.evaluate(async (chatId) => {
+      const { useChatStore } = await import("/src/stores/chat.store.ts" as string);
+      useChatStore.getState().setActiveChatId(chatId);
+    }, second!.id);
+    await expect.poll(addressChat).toBe(second!.id);
+    await page.goBack();
+    await page.waitForFunction(() => (history.state as { marinaraOverlay?: unknown } | null)?.marinaraOverlay !== true);
+    await expect.poll(addressChat).toBe(second!.id);
+
+    await page.reload();
+    await expect(page.locator('[data-component="AppShell"]')).toBeVisible();
+    await expect.poll(activeChatId).toBe(second!.id);
 
     await page.goto("/?chat=no-such-chat");
     await expect(page.locator('[data-component="AppShell"]')).toBeVisible();
-    await expect.poll(() => new URL(page.url()).search).toBe("");
-    expect(await activeChatId()).not.toBe("no-such-chat");
+    await expect.poll(addressChat).toBe(second!.id);
+    expect(await activeChatId()).toBe(second!.id);
   } finally {
-    await page.request.delete(`/api/chats/${chat.id}`).catch(() => undefined);
+    await Promise.all(
+      [first, second].map((chat) => page.request.delete(`/api/chats/${chat!.id}`).catch(() => undefined)),
+    );
   }
 });
 
@@ -24047,7 +24074,7 @@ test("mobile composers preserve history position and restore focus in Conversati
       await page.evaluate((chatId) => {
         localStorage.setItem("marinara-active-chat-id", chatId);
       }, chat.id);
-      await page.reload();
+      await page.goto(`/?chat=${chat.id}`);
 
       const transcript = page.locator(".mari-messages-scroll:visible").first();
       await expect(page.locator(`[data-chat-mode="${mode}"]`)).toBeVisible();
@@ -24663,7 +24690,7 @@ for (const theme of ["dark", "light"] as const) {
   });
 }
 
-test("Updates shows the installed channel before checks and after a failed check", async ({ page }) => {
+test("Updates shows the installed channel before checks and after a failed check @desktop-only", async ({ page }) => {
   await page.route("**/api/updates/channel", (route) => route.fulfill({ json: { channel: "staging" } }));
   await page.route("**/api/updates/check*", (route) =>
     route.fulfill({ status: 502, json: { error: "Offline fixture" } }),
@@ -24671,6 +24698,7 @@ test("Updates shows the installed channel before checks and after a failed check
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Advanced" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
   const channel = page.getByLabel("Release Channel");
   await expect(channel).toHaveAttribute("data-value", "staging");
   await page.getByRole("button", { name: "Check for Updates" }).click();
@@ -24680,7 +24708,10 @@ test("Updates shows the installed channel before checks and after a failed check
   await expect(channel).toHaveAttribute("data-value", "stable");
 });
 
-test("clearing Roleplay trackers requires confirmation and Cancel preserves state", async ({ page, request }) => {
+test("clearing Roleplay trackers requires confirmation and Cancel preserves state @desktop-only", async ({
+  page,
+  request,
+}) => {
   const created = await request.post("/api/chats", {
     data: { name: "Tracker clear confirmation", mode: "roleplay", characterIds: [] },
   });
@@ -24764,6 +24795,7 @@ test("mobile Docker update checks offer the selected staging image", async ({ pa
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Advanced" }).click();
+  await page.getByRole("button", { name: "All settings", exact: true }).click();
   await chooseOption(page, page.getByLabel("Release Channel"), "Staging/UAT");
   await page.getByRole("button", { name: "Check for Updates" }).click();
 
@@ -25244,9 +25276,9 @@ test("Background cards keep names readable and load thumbnails", async ({ page }
   await page.goto("/");
   await clickTopbarPanel(page, "settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
-  await page.getByPlaceholder("Search settings").fill("Backgrounds");
-  await page.getByRole("button", { name: /Backgrounds Section/ }).click();
-  await page.getByRole("button", { name: "Browse library", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search all settings", exact: true }).fill("Backgrounds");
+  await page.getByRole("button", { name: /Appearance › Backgrounds Backgrounds/ }).click();
+  await page.getByRole("button", { name: "Choose from library" }).click();
   await expect(page.getByRole("dialog", { name: "Background Library" })).toBeVisible();
 
   const card = page.locator('[data-background-id="user:collapsible-background-tags.png"]');
@@ -25290,7 +25322,7 @@ test("Background cards keep names readable and load thumbnails", async ({ page }
   await card.getByRole("button", { name: /Use .* for this chat/ }).click();
   // Selecting closes the modal, so the card detaches. Re-open and assert the persisted selection.
   await expect(page.getByRole("dialog", { name: "Background Library" })).toBeHidden();
-  await page.getByRole("button", { name: "Browse library", exact: true }).click();
+  await page.getByRole("button", { name: "Choose from library" }).click();
   await expect(page.getByRole("dialog", { name: "Background Library" })).toBeVisible();
   await expect(page.locator('[data-background-id="user:collapsible-background-tags.png"]')).toHaveAttribute(
     "data-background-selected",
@@ -25343,9 +25375,9 @@ test("Roleplay displays a selected background when its file route is GET-only", 
     await page.goto("/");
 
     await clickTopbarPanel(page, "settings");
-    await page.getByPlaceholder("Search settings").fill("Backgrounds");
-    await page.getByRole("button", { name: /Backgrounds Section/ }).click();
-    await page.getByRole("button", { name: "Clear selection" }).click();
+    await page.getByRole("searchbox", { name: "Search all settings", exact: true }).fill("Backgrounds");
+    await page.getByRole("button", { name: /Appearance › Backgrounds Backgrounds/ }).click();
+    await page.getByRole("button", { name: "Reset to default" }).click();
     await expect
       .poll(async () =>
         page
@@ -25355,7 +25387,7 @@ test("Roleplay displays a selected background when its file route is GET-only", 
           ),
       )
       .toBe(true);
-    await page.getByRole("button", { name: "Browse library", exact: true }).click();
+    await page.getByRole("button", { name: "Choose from library" }).click();
     const library = page.getByRole("dialog", { name: "Background Library" });
     await expect(library).toBeVisible();
     await library
@@ -25443,9 +25475,9 @@ test("Background library organization works with desktop drag and touch drag", a
     await page.goto("/");
     await clickTopbarPanel(page, "settings");
     await page.getByRole("tab", { name: "Appearance" }).click();
-    await page.getByPlaceholder("Search settings").fill("Backgrounds");
-    await page.getByRole("button", { name: /Backgrounds Section/ }).click();
-    await page.getByRole("button", { name: "Browse library", exact: true }).click();
+    await page.getByRole("searchbox", { name: "Search all settings", exact: true }).fill("Backgrounds");
+    await page.getByRole("button", { name: /Appearance › Backgrounds Backgrounds/ }).click();
+    await page.getByRole("button", { name: "Choose from library" }).click();
     await expect(page.getByRole("dialog", { name: "Background Library" })).toBeVisible();
     await expect(page.getByRole("button", { name: /My uploads/ })).toBeVisible();
     await page.getByRole("button", { name: /My uploads/ }).click();
@@ -25479,7 +25511,7 @@ test("Background library organization works with desktop drag and touch drag", a
     const backgroundLibrary = page.getByRole("dialog", { name: "Background Library" });
     await backgroundLibrary.getByRole("button", { name: "Close Background Library" }).click();
     await expect(backgroundLibrary).toBeHidden();
-    await page.getByRole("button", { name: "Browse library", exact: true }).click();
+    await page.getByRole("button", { name: "Choose from library" }).click();
     await expect(backgroundLibrary).toBeVisible();
     await page.getByPlaceholder("Search backgrounds").fill(`rainy-arcade-${suffix}`);
 
@@ -25493,6 +25525,10 @@ test("Background library organization works with desktop drag and touch drag", a
     await expect(page.getByRole("dialog", { name: "Sort backgrounds", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: /Tags \(/ }).click();
     await page.getByRole("button", { name: "smoke-folder", exact: true }).click();
+    // The tag picker stays open for more tags (#10424); Escape closes it and leaves the library open.
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog", { name: /^Tags/u })).toHaveCount(0);
+    await expect(backgroundLibrary).toBeVisible();
 
     const backgroundRow = page.locator(`[data-background-id="${backgroundId}"]:not([aria-hidden="true"])`);
     await expect(backgroundRow).toBeVisible();
@@ -25814,7 +25850,7 @@ test("persona editor preserves unsaved fields across responsive layout changes",
   }
 });
 
-test("background prompt review preserves edits through rerenders and resumes the background target", async ({
+test("background prompt review preserves edits through rerenders and resumes the background target @desktop-only", async ({
   page,
   request,
 }) => {

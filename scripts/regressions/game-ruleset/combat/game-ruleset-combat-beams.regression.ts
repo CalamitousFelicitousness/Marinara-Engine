@@ -8,10 +8,11 @@
  *   - Import refusals and the install gate.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 import {
   applyRulesetCombatChoice,
   createRulesetEncounter,
@@ -20,7 +21,6 @@ import {
   rulesetCombatant,
   rulesetCombatOptions,
   rulesetSheetBuildSchema,
-  supportedCapabilityApi,
   type RulesetCatalogEntry,
   type RulesetCombatStep,
   type RulesetDefinition,
@@ -32,16 +32,12 @@ process.env.DATA_DIR = dataDir;
 process.env.FILE_STORAGE_DIR = join(dataDir, "storage");
 const { getCapabilityPackageInstallIssue } =
   await import("../../../../packages/server/src/services/capability-packages/package-manager.service.js");
-const { createCombatDirector } = await import("../../../../packages/server/src/services/game/combat-director.service.js");
+const { createCombatDirector } =
+  await import("../../../../packages/server/src/services/game/combat-director.service.js");
 const { commandRulesetCombatDirector, createRulesetFight, rulesetDirectorStage, syncRulesetCombatants } =
   await import("../../../../packages/server/src/services/game/ruleset-combat-director.service.js");
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 300);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   const beams = {
     targetsScale: {
       from: { field: "level" },
@@ -196,8 +192,7 @@ try {
     assert.equal(hits(once).filter((one) => one.startsWith("a:")).length, 1, "the same one once");
   }
 
-  // ── A beam at one an earlier beam dropped goes at the next still up, or nowhere (laptop playtest
-  //    2026-10-25: Magic Missile darts landing on a downed foe) ──
+  // ── A beam at one an earlier beam dropped goes at the next still up, or nowhere (Magic Missile darts landing on a downed foe) ──
   {
     const frail = fight(11);
     rulesetCombatant(frail, "a")!.health.value = 1;

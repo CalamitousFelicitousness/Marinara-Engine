@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Connection Zod Schemas
-// ──────────────────────────────────────────────
 import { z } from "zod";
 import { audioConnectionSettingsSchema } from "../types/audio-connection-settings.js";
 import {

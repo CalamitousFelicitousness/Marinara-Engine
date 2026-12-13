@@ -15,6 +15,7 @@ const TRACKERS_WINDOW_TESTS = [
   "Saved nameless custom tracker rows do not crash Roleplay on open or reload",
   "Present Characters lock mode marks each field with a padlock",
   "the Trackers window and its button reach the bottom beside the message box, never over it",
+  "the Tracker window's persona drawer shows the switched-on fields in",
 ];
 
 // Upstream tests of the edge-docked desktop Tracker Panel. On a computer the panel is a floating window over the
@@ -35,6 +36,8 @@ const DOCKED_TRACKER_PANEL_TESTS = [
 const REPLACED_DESIGN_TESTS = [
   "An Audio connection chosen as the Source is saved by ID and reported when it is gone",
   "game chat inherits connection send switches after editing another value and preserves explicit overrides",
+  // Its path runs through the "On this device" PocketTTS row, which the fork's audio connections replace.
+  "a narrow Connections page keeps Connections pinned and phone Back returns to the list",
 ];
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");

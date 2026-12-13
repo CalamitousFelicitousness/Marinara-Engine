@@ -1,16 +1,12 @@
-// ──────────────────────────────────────────────
-// Routes: Import (SillyTavern data)
-// ──────────────────────────────────────────────
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { execFile } from "child_process";
-import { randomUUID } from "node:crypto";
-import { inflateSync } from "node:zlib";
-import { platform, homedir } from "os";
-import { realpathSync } from "fs";
-import { readdir, stat } from "fs/promises";
-import { resolve as pathResolve } from "path";
+import { execFile } from "node:child_process";
+import { platform, homedir } from "node:os";
+import { realpathSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import { resolve as pathResolve } from "node:path";
 import {
   IMPORT_CONFLICT_KINDS,
+  bytesToBase64,
   containsDecisionStatements,
   normalizeTextForMatch,
   type ChatMode,
@@ -47,6 +43,7 @@ import {
 import { characters as charactersTable } from "../db/schema/index.js";
 import { createChatsStorage } from "../services/storage/chats.storage.js";
 import { newId } from "../utils/id-generator.js";
+import { extractCharaFromPng } from "../utils/png-chunks.js";
 import { normalizeTimestampOverrides } from "../services/import/import-timestamps.js";
 import { getImportAllowedRoots } from "../config/runtime-config.js";
 import { requirePrivilegedAccess } from "../middleware/privileged-gate.js";
@@ -233,105 +230,6 @@ function pickFolder(): Promise<string | null> {
       );
     }
   });
-}
-
-/** Read PNG tEXt chunk with keyword "chara" → base64-encoded JSON character data */
-const CHARA_KEYWORDS = new Set(["ccv3", "chara"]);
-
-/** Parse chunk text that may be raw JSON or base64-encoded JSON. */
-function parseCharaChunkText(text: string): Record<string, unknown> | null {
-  try {
-    return JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    try {
-      return JSON.parse(Buffer.from(text, "base64").toString("utf-8")) as Record<string, unknown>;
-    } catch {
-      return null;
-    }
-  }
-}
-
-/** Extract character JSON from a PNG buffer, checking tEXt, zTXt, and iTXt chunks for "ccv3" (V3) or "chara" (V2) keywords. */
-export function extractCharaFromPng(buf: Buffer): Record<string, unknown> | null {
-  if (buf.length < 8) return null;
-  const found = new Map<string, Record<string, unknown>>();
-  let offset = 8; // skip PNG signature
-
-  while (offset < buf.length - 8) {
-    const length = buf.readUInt32BE(offset);
-    const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
-    const payload = buf.subarray(offset + 8, offset + 8 + length);
-
-    if (type === "tEXt") {
-      const nullIdx = payload.indexOf(0);
-      if (nullIdx >= 0) {
-        const keyword = payload.subarray(0, nullIdx).toString("ascii");
-        if (CHARA_KEYWORDS.has(keyword) && !found.has(keyword)) {
-          const b64 = payload.subarray(nullIdx + 1).toString("ascii");
-          try {
-            const json = Buffer.from(b64, "base64").toString("utf-8");
-            found.set(keyword, JSON.parse(json));
-          } catch {
-            /* skip malformed */
-          }
-        }
-      }
-    } else if (type === "zTXt") {
-      // zTXt: keyword\0 compressionMethod(1 byte, 0 = zlib deflate) compressedText.
-      // Character Tavern cards store their chara/ccv3 payloads this way.
-      const nullIdx = payload.indexOf(0);
-      if (nullIdx >= 0) {
-        const keyword = payload.subarray(0, nullIdx).toString("ascii");
-        if (CHARA_KEYWORDS.has(keyword) && !found.has(keyword) && payload[nullIdx + 1] === 0) {
-          try {
-            const text = inflateSync(payload.subarray(nullIdx + 2), { maxOutputLength: 4 * 1024 * 1024 }).toString(
-              "utf-8",
-            );
-            const parsed = parseCharaChunkText(text);
-            if (parsed) found.set(keyword, parsed);
-          } catch {
-            /* skip malformed */
-          }
-        }
-      }
-    } else if (type === "iTXt") {
-      const nullIdx = payload.indexOf(0);
-      if (nullIdx >= 0) {
-        const keyword = payload.subarray(0, nullIdx).toString("ascii");
-        if (CHARA_KEYWORDS.has(keyword) && !found.has(keyword)) {
-          const compressionFlag = payload[nullIdx + 1];
-          // Skip compressionMethod, then find languageTag\0 and translatedKeyword\0
-          const langEnd = payload.indexOf(0, nullIdx + 3);
-          if (langEnd >= 0) {
-            const transEnd = payload.indexOf(0, langEnd + 1);
-            if (transEnd >= 0) {
-              const textBuf = payload.subarray(transEnd + 1);
-              if (compressionFlag === 0) {
-                const text = textBuf.toString("utf-8");
-                try {
-                  // iTXt may be raw JSON or base64-encoded
-                  found.set(keyword, JSON.parse(text));
-                } catch {
-                  try {
-                    const decoded = Buffer.from(text, "base64").toString("utf-8");
-                    found.set(keyword, JSON.parse(decoded));
-                  } catch {
-                    /* skip */
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    offset += 12 + length;
-    if (type === "IEND") break;
-  }
-
-  // Prefer ccv3 (V3 full data) over chara (V2 / backward-compat)
-  return found.get("ccv3") ?? found.get("chara") ?? null;
 }
 
 function readTimestampOverridesValue(value: unknown) {
@@ -569,6 +467,7 @@ async function importCharacterBuffer(
   overwriteId?: string | null,
   splitDescription?: boolean,
   update?: CharacterUpdateTarget,
+  library?: "character" | "persona",
 ) {
   const updateOptions = update
     ? {
@@ -577,6 +476,7 @@ async function importCharacterBuffer(
         creatorNotes: update.creatorNotes ?? "merge",
       }
     : {};
+  const libraryOption = library ? { library } : {};
   if (fileName.toLowerCase().endsWith(".png")) {
     const charData = extractCharaFromPng(buffer);
     if (!charData) {
@@ -586,7 +486,7 @@ async function importCharacterBuffer(
       };
     }
 
-    const avatarB64 = buffer.toString("base64");
+    const avatarB64 = bytesToBase64(buffer);
     charData._avatarDataUrl = `data:image/png;base64,${avatarB64}`;
     try {
       return flagDecisionStatements(
@@ -599,6 +499,7 @@ async function importCharacterBuffer(
           overwriteId,
           splitDescription,
           ...updateOptions,
+          ...libraryOption,
         }),
         charData,
       );
@@ -618,6 +519,7 @@ async function importCharacterBuffer(
         overwriteId,
         splitDescription,
         ...updateOptions,
+        ...libraryOption,
       });
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -645,6 +547,7 @@ async function importCharacterBuffer(
         overwriteId,
         splitDescription,
         ...updateOptions,
+        ...libraryOption,
       }),
       json,
     );
@@ -999,7 +902,7 @@ export async function importRoutes(app: FastifyInstance) {
               : ext === "avif"
                 ? "image/avif"
                 : "image/png";
-      const dataUrl = `data:${mime};base64,${avatarEntry.read(NATIVE_PACKAGE_ENTRY_LIMIT_BYTES).toString("base64")}`;
+      const dataUrl = `data:${mime};base64,${bytesToBase64(avatarEntry.read(NATIVE_PACKAGE_ENTRY_LIMIT_BYTES))}`;
       (envelope.data as Record<string, unknown>).avatar = dataUrl;
     }
     return importEnvelope(envelope);
@@ -1122,84 +1025,41 @@ export async function importRoutes(app: FastifyInstance) {
     };
   });
 
+  const parseImportLibrary = (value: unknown): "character" | "persona" | undefined | "invalid" => {
+    if (value === undefined || value === null || value === "") return undefined;
+    const trimmed = String(value).trim();
+    if (!trimmed) return undefined;
+    if (trimmed === "character" || trimmed === "persona") return trimmed;
+    return "invalid";
+  };
+
   /** Inspect character cards before importing, so clients can ask about embedded lorebooks and cards you already have. */
-  app.post("/st-character/inspect", { bodyLimit: IMPORT_BODY_LIMIT_BYTES }, async (req, reply) => {
-    const parts = req.parts({
-      limits: { files: MAX_BATCH_IMPORT_FILES, parts: MAX_BATCH_IMPORT_FILES + 8, fileSize: IMPORT_BODY_LIMIT_BYTES },
-    });
-    let totalBytes = 0;
-    const results: Array<{ filename: string; matches?: CharacterImportMatch[] } & STCharacterImportPreview> = [];
-    // The library is read once for every file in the request.
-    let candidates: CharacterMatchCandidates | null = null;
-
-    for await (const part of parts) {
-      if (part.type !== "file") continue;
-      const buffer = await part.toBuffer();
-      totalBytes += buffer.length;
-      if (totalBytes > IMPORT_BODY_LIMIT_BYTES) {
-        return reply.status(413).send({
-          success: false,
-          error: "Import exceeds the total upload limit",
-          results: [],
-        });
+  app.post<{ Querystring: { library?: string } }>(
+    "/st-character/inspect",
+    { bodyLimit: IMPORT_BODY_LIMIT_BYTES },
+    async (req, reply) => {
+      const parsedQueryLibrary = parseImportLibrary(req.query.library);
+      if (parsedQueryLibrary === "invalid") {
+        return reply.status(400).send({ success: false, error: "Invalid library parameter", results: [] });
       }
-      try {
-        const result = await inspectCharacterBuffer(part.filename ?? "character", buffer);
-        let matches: CharacterImportMatch[] = [];
-        if (result.success) {
-          candidates ??= await loadCharacterMatchCandidates(app.db);
-          matches = await findMatchingCharacters(app.db, result, candidates);
+      const parts = req.parts({
+        limits: { files: MAX_BATCH_IMPORT_FILES, parts: MAX_BATCH_IMPORT_FILES + 8, fileSize: IMPORT_BODY_LIMIT_BYTES },
+      });
+      let totalBytes = 0;
+      let library: "character" | "persona" | undefined = parsedQueryLibrary;
+      const files: Array<{ filename: string; buffer: Buffer }> = [];
+
+      for await (const part of parts) {
+        if (part.type !== "file") {
+          if (part.fieldname === "library") {
+            const parsedFieldLibrary = parseImportLibrary(part.value);
+            if (parsedFieldLibrary === "invalid") {
+              return reply.status(400).send({ success: false, error: "Invalid library parameter", results: [] });
+            }
+            if (parsedFieldLibrary) library = parsedFieldLibrary;
+          }
+          continue;
         }
-        results.push({ filename: part.filename ?? "character", ...result, matches });
-      } catch (error) {
-        results.push({
-          filename: part.filename ?? "character",
-          success: false,
-          error: error instanceof Error ? error.message : "Inspection failed",
-          hasEmbeddedLorebook: false,
-          embeddedLorebookEntries: 0,
-        });
-      }
-    }
-
-    // The cards are already parsed here, so the collision comes back with the
-    // rest of the preview rather than costing the client a second round trip.
-    const conflicts = await findImportNameConflicts(
-      app.db,
-      results.flatMap((result) =>
-        result.success && result.name ? [{ kind: "character" as const, name: result.name, ref: result.filename }] : [],
-      ),
-    );
-    const conflictByRef = new Map(conflicts.map((conflict) => [conflict.ref, conflict]));
-
-    return {
-      success: results.length > 0,
-      results: results.map((result) => {
-        const conflict = conflictByRef.get(result.filename);
-        return conflict ? { ...result, conflict } : result;
-      }),
-    };
-  });
-
-  /** Import multiple character cards in one multipart request. */
-  app.post("/st-character/batch", { bodyLimit: IMPORT_BODY_LIMIT_BYTES }, async (req, reply) => {
-    const parts = req.parts({
-      limits: { files: MAX_BATCH_IMPORT_FILES, parts: MAX_BATCH_IMPORT_FILES + 8, fileSize: IMPORT_BODY_LIMIT_BYTES },
-    });
-    const files: Array<{ filename: string; buffer: Buffer }> = [];
-    let totalBytes = 0;
-    const timestampEntries: Array<{ name?: string; lastModified?: number | string }> = [];
-    let importEmbeddedLorebook: boolean | undefined;
-    let tagImportMode: STCharacterTagImportMode | undefined;
-    let invalidTagImportMode = false;
-    let regexScriptScope: "character" | "global" | undefined;
-    let overwriteTargets = new Map<string, string>();
-    let invalidRegexScriptScope = false;
-    let splitDescription: boolean | undefined;
-    let updateTargets: CharacterUpdateTargets = { byIndex: new Map(), byName: new Map() };
-
-    for await (const part of parts) {
-      if (part.type === "file") {
         const buffer = await part.toBuffer();
         totalBytes += buffer.length;
         if (totalBytes > IMPORT_BODY_LIMIT_BYTES) {
@@ -1209,107 +1069,204 @@ export async function importRoutes(app: FastifyInstance) {
             results: [],
           });
         }
-        files.push({
-          filename: part.filename ?? "character",
-          buffer,
-        });
-        continue;
+        files.push({ filename: part.filename ?? "character", buffer });
       }
 
-      if (part.fieldname === "fileTimestamps") {
+      const results: Array<{ filename: string; matches?: CharacterImportMatch[] } & STCharacterImportPreview> = [];
+      // The library is resolved after reading all multipart fields so field order never skews candidate matching.
+      let candidates: CharacterMatchCandidates | null = null;
+
+      for (const file of files) {
         try {
-          const parsed = JSON.parse(String(part.value ?? "[]"));
-          if (Array.isArray(parsed)) {
-            // Only well-formed entries; a null or a string in the list is dropped instead of failing the upload.
-            timestampEntries.push(
-              ...parsed.filter(
-                (entry): entry is { name?: string; lastModified?: number | string } =>
-                  !!entry && typeof entry === "object" && !Array.isArray(entry),
-              ),
-            );
+          const result = await inspectCharacterBuffer(file.filename, file.buffer);
+          let matches: CharacterImportMatch[] = [];
+          if (result.success) {
+            candidates ??= await loadCharacterMatchCandidates(app.db, library);
+            matches = await findMatchingCharacters(app.db, result, candidates);
           }
-        } catch {
-          // ignore malformed metadata and continue importing
+          results.push({ filename: file.filename, ...result, matches });
+        } catch (error) {
+          results.push({
+            filename: file.filename,
+            success: false,
+            error: error instanceof Error ? error.message : "Inspection failed",
+            hasEmbeddedLorebook: false,
+            embeddedLorebookEntries: 0,
+          });
         }
       }
 
-      if (part.fieldname === "importEmbeddedLorebook") {
-        importEmbeddedLorebook = readBooleanOption(part.value);
+      // The cards are already parsed here, so the collision comes back with the
+      // rest of the preview rather than costing the client a second round trip.
+      // A card matches names only in the library it is being imported into.
+      const conflictKind = library === "persona" ? ("persona" as const) : ("character" as const);
+      const conflicts = await findImportNameConflicts(
+        app.db,
+        results.flatMap((result) =>
+          result.success && result.name ? [{ kind: conflictKind, name: result.name, ref: result.filename }] : [],
+        ),
+      );
+      const conflictByRef = new Map(conflicts.map((conflict) => [conflict.ref, conflict]));
+
+      return {
+        success: results.length > 0,
+        results: results.map((result) => {
+          const conflict = conflictByRef.get(result.filename);
+          return conflict ? { ...result, conflict } : result;
+        }),
+      };
+    },
+  );
+
+  /** Import multiple character cards in one multipart request. */
+  app.post<{ Querystring: { library?: string } }>(
+    "/st-character/batch",
+    { bodyLimit: IMPORT_BODY_LIMIT_BYTES },
+    async (req, reply) => {
+      const parsedQueryLibrary = parseImportLibrary(req.query.library);
+      if (parsedQueryLibrary === "invalid") {
+        return reply.status(400).send({ success: false, error: "Invalid library parameter", results: [] });
       }
-
-      if (part.fieldname === "tagImportMode") {
-        tagImportMode = readTagImportMode(part.value);
-        invalidTagImportMode ||= part.value !== undefined && tagImportMode === undefined;
-      }
-
-      if (part.fieldname === "regexScriptScope") {
-        regexScriptScope = readRegexScriptScope(part.value);
-        invalidRegexScriptScope ||= part.value !== undefined && regexScriptScope === undefined;
-      }
-      if (part.fieldname === "overwriteTargets") overwriteTargets = readOverwriteTargets(part.value);
-
-      if (part.fieldname === "splitDescription") {
-        splitDescription = readBooleanOption(part.value);
-      }
-
-      if (part.fieldname === "updateTargets") {
-        updateTargets = readCharacterUpdateTargets(part.value);
-      }
-    }
-
-    if (invalidTagImportMode) return { ...invalidTagImportModeResponse(), results: [] };
-    if (invalidRegexScriptScope) return { ...invalidRegexScriptScopeResponse(), results: [] };
-
-    if (files.length === 0) {
-      return { success: false, error: "No files uploaded", results: [] };
-    }
-
-    const timestampsByName = new Map<string, Array<{ lastModified?: number | string }>>();
-    for (const entry of timestampEntries) {
-      if (typeof entry.name !== "string" || !entry.name) continue;
-      const queue = timestampsByName.get(entry.name) ?? [];
-      queue.push(entry);
-      timestampsByName.set(entry.name, queue);
-    }
-
-    const results = [];
-    const existingTagKeys =
-      tagImportMode === "existing" && files.length > 0 ? await getExistingCharacterTagKeys(app.db) : undefined;
-    for (const [fileIndex, file] of files.entries()) {
-      const timestampEntry = timestampsByName.get(file.filename)?.shift();
-      const timestampOverrides = normalizeTimestampOverrides({
-        createdAt: timestampEntry?.lastModified,
-        updatedAt: timestampEntry?.lastModified,
+      const parts = req.parts({
+        limits: { files: MAX_BATCH_IMPORT_FILES, parts: MAX_BATCH_IMPORT_FILES + 8, fileSize: IMPORT_BODY_LIMIT_BYTES },
       });
-      try {
-        const result = await importCharacterBuffer(
-          file.filename,
-          file.buffer,
-          app.db,
-          timestampOverrides,
-          importEmbeddedLorebook,
-          tagImportMode,
-          existingTagKeys,
-          regexScriptScope,
-          overwriteTargets.get(file.filename),
-          splitDescription,
-          takeCharacterUpdateTarget(updateTargets, fileIndex, file.filename),
-        );
-        results.push({ filename: file.filename, ...result });
-      } catch (error) {
-        results.push({
-          filename: file.filename,
-          success: false,
-          error: error instanceof Error ? error.message : "Import failed",
-        });
-      }
-    }
+      const files: Array<{ filename: string; buffer: Buffer }> = [];
+      let totalBytes = 0;
+      const timestampEntries: Array<{ name?: string; lastModified?: number | string }> = [];
+      let importEmbeddedLorebook: boolean | undefined;
+      let tagImportMode: STCharacterTagImportMode | undefined;
+      let invalidTagImportMode = false;
+      let regexScriptScope: "character" | "global" | undefined;
+      let overwriteTargets = new Map<string, string>();
+      let invalidRegexScriptScope = false;
+      let splitDescription: boolean | undefined;
+      let library: "character" | "persona" | undefined = parsedQueryLibrary;
+      let invalidLibrary = false;
+      let updateTargets: CharacterUpdateTargets = { byIndex: new Map(), byName: new Map() };
 
-    return {
-      success: results.some((result) => result.success),
-      results,
-    };
-  });
+      for await (const part of parts) {
+        if (part.type === "file") {
+          const buffer = await part.toBuffer();
+          totalBytes += buffer.length;
+          if (totalBytes > IMPORT_BODY_LIMIT_BYTES) {
+            return reply.status(413).send({
+              success: false,
+              error: "Import exceeds the total upload limit",
+              results: [],
+            });
+          }
+          files.push({
+            filename: part.filename ?? "character",
+            buffer,
+          });
+          continue;
+        }
+
+        if (part.fieldname === "library") {
+          const parsedFieldLibrary = parseImportLibrary(part.value);
+          if (parsedFieldLibrary === "invalid") invalidLibrary = true;
+          else if (parsedFieldLibrary) library = parsedFieldLibrary;
+        }
+
+        if (part.fieldname === "fileTimestamps") {
+          try {
+            const parsed = JSON.parse(String(part.value ?? "[]"));
+            if (Array.isArray(parsed)) {
+              // Only well-formed entries; a null or a string in the list is dropped instead of failing the upload.
+              timestampEntries.push(
+                ...parsed.filter(
+                  (entry): entry is { name?: string; lastModified?: number | string } =>
+                    !!entry && typeof entry === "object" && !Array.isArray(entry),
+                ),
+              );
+            }
+          } catch {
+            // ignore malformed metadata and continue importing
+          }
+        }
+
+        if (part.fieldname === "importEmbeddedLorebook") {
+          importEmbeddedLorebook = readBooleanOption(part.value);
+        }
+
+        if (part.fieldname === "tagImportMode") {
+          tagImportMode = readTagImportMode(part.value);
+          invalidTagImportMode ||= part.value !== undefined && tagImportMode === undefined;
+        }
+
+        if (part.fieldname === "regexScriptScope") {
+          regexScriptScope = readRegexScriptScope(part.value);
+          invalidRegexScriptScope ||= part.value !== undefined && regexScriptScope === undefined;
+        }
+        if (part.fieldname === "overwriteTargets") overwriteTargets = readOverwriteTargets(part.value);
+
+        if (part.fieldname === "splitDescription") {
+          splitDescription = readBooleanOption(part.value);
+        }
+
+        if (part.fieldname === "updateTargets") {
+          updateTargets = readCharacterUpdateTargets(part.value);
+        }
+      }
+
+      if (invalidLibrary) {
+        return reply.status(400).send({ success: false, error: "Invalid library parameter", results: [] });
+      }
+      if (invalidTagImportMode) return { ...invalidTagImportModeResponse(), results: [] };
+      if (invalidRegexScriptScope) return { ...invalidRegexScriptScopeResponse(), results: [] };
+
+      if (files.length === 0) {
+        return { success: false, error: "No files uploaded", results: [] };
+      }
+
+      const timestampsByName = new Map<string, Array<{ lastModified?: number | string }>>();
+      for (const entry of timestampEntries) {
+        if (typeof entry.name !== "string" || !entry.name) continue;
+        const queue = timestampsByName.get(entry.name) ?? [];
+        queue.push(entry);
+        timestampsByName.set(entry.name, queue);
+      }
+
+      const results = [];
+      const existingTagKeys =
+        tagImportMode === "existing" && files.length > 0 ? await getExistingCharacterTagKeys(app.db) : undefined;
+      for (const [fileIndex, file] of files.entries()) {
+        const timestampEntry = timestampsByName.get(file.filename)?.shift();
+        const timestampOverrides = normalizeTimestampOverrides({
+          createdAt: timestampEntry?.lastModified,
+          updatedAt: timestampEntry?.lastModified,
+        });
+        try {
+          const result = await importCharacterBuffer(
+            file.filename,
+            file.buffer,
+            app.db,
+            timestampOverrides,
+            importEmbeddedLorebook,
+            tagImportMode,
+            existingTagKeys,
+            regexScriptScope,
+            overwriteTargets.get(file.filename),
+            splitDescription,
+            takeCharacterUpdateTarget(updateTargets, fileIndex, file.filename),
+            library,
+          );
+          results.push({ filename: file.filename, ...result });
+        } catch (error) {
+          results.push({
+            filename: file.filename,
+            success: false,
+            error: error instanceof Error ? error.message : "Import failed",
+          });
+        }
+      }
+
+      return {
+        success: results.some((result) => result.success),
+        results,
+      };
+    },
+  );
 
   /** Import a SillyTavern prompt preset (JSON body). */
   app.post("/st-preset", async (req) => {
@@ -1329,9 +1286,7 @@ export async function importRoutes(app: FastifyInstance) {
     });
   });
 
-  // ═══════════════════════════════════════════════
   // Bulk Import: Scan + Run from a local ST folder
-  // ═══════════════════════════════════════════════
 
   /** Scan a SillyTavern installation folder, return counts of importable data. */
   app.post("/st-bulk/scan", async (req, reply) => {
@@ -1377,7 +1332,7 @@ export async function importRoutes(app: FastifyInstance) {
       });
     }
     const job: STBulkImportJob = {
-      id: randomUUID(),
+      id: crypto.randomUUID(),
       running: true,
       startedAt: new Date().toISOString(),
       progress: null,

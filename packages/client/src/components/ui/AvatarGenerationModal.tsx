@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Camera, IdCard, ImageIcon, ImagePlus, PencilLine, RotateCcw, Sticker, Wand2, X } from "lucide-react";
-import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import { useConnections } from "../../hooks/use-connections";
 import { useUIStore } from "../../stores/ui.store";
 import { api } from "../../lib/api-client";
+import { readBlobAsDataUrl } from "../../lib/read-file";
 import { cn } from "../../lib/utils";
 import { Modal } from "./Modal";
 import { SHEET_BUTTON_PRIMARY, SHEET_BUTTON_QUIET, SHEET_BUTTON_SECONDARY } from "./neutral-surface-styles";
@@ -15,7 +16,7 @@ import { gallerySheetGrid, parseGallerySheetNames } from "@marinara-engine/share
 import { GallerySheetCells, useGallerySheetCells, type GallerySheetCut } from "./GallerySheetCells";
 import type { GalleryImageUploadMetadata } from "../../lib/gallery-image-upload";
 
-/** What the gallery's "Create with AI" can make. Sticker and emoji sheets save one picture per cell. */
+/** What the gallery's "Generate with AI" can make. Sticker and emoji sheets save one picture per cell. */
 export type GalleryCreateKind = "character-sheet" | "background" | "sticker-sheet" | "emoji-sheet";
 
 export const GALLERY_CREATE_KINDS: readonly GalleryCreateKind[] = [
@@ -31,7 +32,7 @@ export type GalleryCreateResult = GalleryImageUploadMetadata &
     | { kind: "sticker-sheet" | "emoji-sheet"; items: GallerySheetCut[] }
   );
 
-/** Gallery "Create with AI": a type picker, each type with its own starting prompt, and one save for all. */
+/** Gallery "Generate with AI": a type picker, each type with its own starting prompt, and one save for all. */
 export type GalleryCreateOptions = {
   seeds: Record<GalleryCreateKind, string>;
   onSave: (result: GalleryCreateResult) => Promise<void>;
@@ -53,7 +54,8 @@ import { Checkbox } from "./Checkbox";
 type AvatarGenerationModalProps = {
   open: boolean;
   title: string;
-  mode?: "avatar" | "character-sheet" | "cover";
+  /** "outfit": a wardrobe item's picture (#10462), framed head to feet and added to the item's pictures. */
+  mode?: "avatar" | "outfit" | "character-sheet" | "cover";
   /** Offer the gallery's types (character sheet, background, stickers, emoji); `mode` is then ignored. */
   galleryCreate?: GalleryCreateOptions;
   entityName: string;
@@ -88,14 +90,8 @@ async function imageUrlToDataUrl(src: string, errorMessage: string): Promise<str
   const response = await fetch(src);
   if (!response.ok) throw new Error(errorMessage);
   const blob = await response.blob();
-  return await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      if (typeof reader.result === "string") resolve(reader.result);
-      else reject(new Error(errorMessage));
-    };
-    reader.onerror = () => reject(new Error(errorMessage));
-    reader.readAsDataURL(blob);
+  return await readBlobAsDataUrl(blob).catch(() => {
+    throw new Error(errorMessage);
   });
 }
 
@@ -156,6 +152,7 @@ export function AvatarGenerationModal({
   const effectiveConnectionId = connectionId ?? defaultImageConnectionId ?? imageConnections[0]?.id ?? null;
   const isCharacterSheet = mode === "character-sheet";
   const isCover = mode === "cover";
+  const isOutfit = mode === "outfit";
   const isBackground = mode === "background";
   const isStickerSheet = mode === "sticker-sheet" || mode === "emoji-sheet";
   const isWide = isCharacterSheet || isBackground;
@@ -254,6 +251,8 @@ export function AvatarGenerationModal({
     appearance: appearance.trim() || (options.forPreview ? "" : fullPrompt?.prompt.trim()) || payloadName,
     negativeTags: negativeTags?.trim() || undefined,
     referenceImages,
+    // An item's picture takes only the likeness from the avatar, not its clothes (NovelAI V5 reference outfit).
+    ...(isOutfit ? { preferReferenceOutfit: false } : {}),
     stickers: isStickerSheet ? sheetNames : undefined,
     width: canvasWidth,
     height: canvasHeight,
@@ -275,11 +274,7 @@ export function AvatarGenerationModal({
       if (!item) throw new Error();
       setFullPrompt(item);
     } catch (error) {
-      toast.error(
-        error instanceof Error && error.message
-          ? error.message
-          : localizeUi("ui.ui.avatargenerationmodal.fullPromptFailed"),
-      );
+      toastError(error, localizeUi("ui.ui.avatargenerationmodal.fullPromptFailed"));
     } finally {
       setFullPromptLoading(false);
     }
@@ -334,18 +329,17 @@ export function AvatarGenerationModal({
       setGeneratedMetadata(metadata);
       if (isStickerSheet) void sheetCells.cut(result.image, sheetGrid, sheetNames);
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : localizeUi(
-              isCover
-                ? "ui.ui.avatargenerationmodal.coverGenerationFailed"
-                : isCharacterSheet
-                  ? "ui.ui.avatargenerationmodal.characterSheetGenerationFailed"
-                  : galleryCreate
-                    ? "ui.ui.avatargenerationmodal.galleryGenerationFailed"
-                    : "ui.ui.avatargenerationmodal.avatarGenerationFailed",
-            ),
+      toastError(
+        error,
+        localizeUi(
+          isCover
+            ? "ui.ui.avatargenerationmodal.coverGenerationFailed"
+            : isCharacterSheet
+              ? "ui.ui.avatargenerationmodal.characterSheetGenerationFailed"
+              : galleryCreate
+                ? "ui.ui.avatargenerationmodal.galleryGenerationFailed"
+                : "ui.ui.avatargenerationmodal.avatarGenerationFailed",
+        ),
       );
     } finally {
       setReviewSubmitting(false);
@@ -372,18 +366,17 @@ export function AvatarGenerationModal({
       }
       onClose();
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : localizeUi(
-              isCover
-                ? "ui.ui.avatargenerationmodal.failedToSaveGeneratedCover"
-                : isCharacterSheet
-                  ? "ui.ui.avatargenerationmodal.failedToSaveGeneratedCharacterSheet"
-                  : galleryCreate
-                    ? "ui.ui.avatargenerationmodal.failedToSaveGalleryImages"
-                    : "ui.ui.avatargenerationmodal.failedToSaveGeneratedAvatar",
-            ),
+      toastError(
+        error,
+        localizeUi(
+          isCover
+            ? "ui.ui.avatargenerationmodal.failedToSaveGeneratedCover"
+            : isCharacterSheet
+              ? "ui.ui.avatargenerationmodal.failedToSaveGeneratedCharacterSheet"
+              : galleryCreate
+                ? "ui.ui.avatargenerationmodal.failedToSaveGalleryImages"
+                : "ui.ui.avatargenerationmodal.failedToSaveGeneratedAvatar",
+        ),
       );
     } finally {
       setSaving(false);
@@ -402,7 +395,9 @@ export function AvatarGenerationModal({
             ? "ui.ui.avatargenerationmodal.generatedBackground"
             : isStickerSheet
               ? "ui.ui.avatargenerationmodal.generatedStickerSheet"
-              : "ui.ui.avatargenerationmodal.generatedAvatar"
+              : isOutfit
+                ? "ui.ui.avatargenerationmodal.generatedOutfit"
+                : "ui.ui.avatargenerationmodal.generatedAvatar"
       : isCover
         ? "ui.ui.avatargenerationmodal.currentCover"
         : "ui.ui.avatargenerationmodal.currentAvatar",
@@ -420,7 +415,9 @@ export function AvatarGenerationModal({
           ? localizeUi("ui.ui.avatargenerationmodal.saveStickers", { count: selectedSheetCount })
           : mode === "emoji-sheet"
             ? localizeUi("ui.ui.avatargenerationmodal.saveEmoji", { count: selectedSheetCount })
-            : localizeUi("ui.ui.avatargenerationmodal.useAvatar");
+            : isOutfit
+              ? localizeUi("ui.ui.avatargenerationmodal.addToPictures")
+              : localizeUi("ui.ui.avatargenerationmodal.useAvatar");
 
   return (
     <>
@@ -526,7 +523,9 @@ export function AvatarGenerationModal({
                             ? "ui.ui.avatargenerationmodal.stickerSheetPrompt"
                             : mode === "emoji-sheet"
                               ? "ui.ui.avatargenerationmodal.emojiSheetPrompt"
-                              : "ui.ui.avatargenerationmodal.avatarPrompt",
+                              : isOutfit
+                                ? "ui.ui.avatargenerationmodal.outfitPrompt"
+                                : "ui.ui.avatargenerationmodal.avatarPrompt",
                   )}
                 </span>
                 <textarea
@@ -685,7 +684,8 @@ export function AvatarGenerationModal({
               <div
                 className={cn(
                   "relative overflow-hidden rounded-xl bg-[var(--secondary)] ring-1 ring-[var(--border)]",
-                  isWide ? "aspect-video" : "aspect-square",
+                  // A full-body picture is tall: a square crop would cut off the outfit it is for.
+                  isWide ? "aspect-video" : isOutfit ? "aspect-[2/3]" : "aspect-square",
                 )}
               >
                 {previewSrc ? (
@@ -694,7 +694,9 @@ export function AvatarGenerationModal({
                     alt={previewAlt}
                     className={cn(
                       "h-full w-full",
-                      generatedAvatar && (isCharacterSheet || isStickerSheet) ? "object-contain" : "object-cover",
+                      generatedAvatar && (isCharacterSheet || isStickerSheet || isOutfit)
+                        ? "object-contain"
+                        : "object-cover",
                       !generatedAvatar && "opacity-80",
                     )}
                   />

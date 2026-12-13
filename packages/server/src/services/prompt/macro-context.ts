@@ -1,9 +1,6 @@
-// ──────────────────────────────────────────────
 // Prompt Macro Context Helpers
-// ──────────────────────────────────────────────
 // Shared helpers for routes that assemble prompts outside the preset
 // assembler. Keeps card macros and depth prompts consistent everywhere.
-// ──────────────────────────────────────────────
 
 import {
   attachConditionalLineBreaks,
@@ -34,6 +31,7 @@ import {
 } from "@marinara-engine/shared";
 import type { DB } from "../../db/connection.js";
 import { loadLorebookIncludes, processLorebooks, type LorebookScanResult } from "../lorebook/index.js";
+import { characterHasLivePools } from "../agents/agent-tracker-context.js";
 import { createCharactersStorage } from "../storage/characters.storage.js";
 import { createLorebooksStorage } from "../storage/lorebooks.storage.js";
 import type { SwipeOverride } from "../storage/lorebook-provenance.js";
@@ -456,7 +454,10 @@ function resolveReferencedField(value: string, macroCtx: MacroContext, wrapForma
 }
 
 /** The fields only `{{<ID>.all}}` adds: the card's instructions, Conversation fields and metadata (#9906). */
-function allReferencedCharacterFields(data: CharacterData): Array<{ label: string; value: string | undefined }> {
+function allReferencedCharacterFields(
+  data: CharacterData,
+  poolsLive = false,
+): Array<{ label: string; value: string | undefined }> {
   const trackerDefaults = Array.isArray(data.extensions?.trackerCustomFieldDefaults)
     ? data.extensions.trackerCustomFieldDefaults
         .filter((field) => field?.name?.trim() && field?.value?.trim())
@@ -474,7 +475,8 @@ function allReferencedCharacterFields(data: CharacterData): Array<{ label: strin
     { label: "tags", value: data.tags?.join(", ") },
     {
       label: "rpg_attributes",
-      value: formatRpgStatsForPrompt(data.extensions?.rpgStats as RPGStatsConfig | undefined),
+      // The Character Tracker's live pool values replace the card's, so a stale HP never sits next to them (#10480).
+      value: formatRpgStatsForPrompt(data.extensions?.rpgStats as RPGStatsConfig | undefined, { pools: !poolsLive }),
     },
     { label: "tracker_defaults", value: trackerDefaults },
   ];
@@ -487,6 +489,7 @@ function buildReferencedCharacterFields(
   wrapFormat: WrapFormat,
   lorebookScan: LorebookScanResult | null,
   all: boolean,
+  liveCharacterPoolKeys?: ReadonlySet<string>,
 ): string {
   const scopedContext = referencedCharacterMacroContext(macroCtx, data);
   // A bare reference adds the profile fields the docs list; the rest are for running the card, not knowing it.
@@ -499,7 +502,7 @@ function buildReferencedCharacterFields(
     { label: "appearance", value: data.extensions?.appearance },
     { label: "scenario", value: data.scenario },
     { label: "example_dialogue", value: data.mes_example },
-    ...(all ? allReferencedCharacterFields(data) : []),
+    ...(all ? allReferencedCharacterFields(data, characterHasLivePools(liveCharacterPoolKeys, id, data.name)) : []),
   ].flatMap(({ label, value }) => {
     if (typeof value !== "string" || !value.trim()) return [];
     const content = resolveReferencedField(value, scopedContext, wrapFormat);
@@ -735,6 +738,8 @@ export async function buildReferencedCharacterContext(input: {
   maxReferences?: number;
   /** Only the names: no card text and no lorebook scan. */
   namesOnly?: boolean;
+  /** Characters the Character Tracker holds live pool values for (#10480). */
+  liveCharacterPoolKeys?: ReadonlySet<string>;
 }): Promise<{
   content: string;
   references: Record<string, string>;
@@ -846,7 +851,15 @@ export async function buildReferencedCharacterContext(input: {
         : null;
     blocks.push(
       ...referencedCardBlocks(id, referencedCharacterProfile(data), copiesOf(id), (all) =>
-        buildReferencedCharacterFields(id, data, macroCtx, input.wrapFormat, lorebookScan, all),
+        buildReferencedCharacterFields(
+          id,
+          data,
+          macroCtx,
+          input.wrapFormat,
+          lorebookScan,
+          all,
+          input.liveCharacterPoolKeys,
+        ),
       ),
     );
   }
@@ -1614,7 +1627,7 @@ export async function currentWardrobeText(
     if (line.trim()) lines.add(resolveMacros(line, personaCtx).trim());
   }
   await hintFor(macroCtx.user ?? "", parseTriggerCandidates(persona?.wardrobeTriggers), personaCtx);
-  // The replace rule once for everyone, not after each line (Ylli, #10170).
+  // The replace rule once for everyone, not after each line (#10170).
   const worn = lines.size > 0 ? [CURRENT_WARDROBE_HEADER, ...lines].join("\n") : "";
   const body = [worn, ...hints].filter(Boolean).join("\n\n");
   return body ? sanitizePromptLeaf(body, wrapFormat) : "";

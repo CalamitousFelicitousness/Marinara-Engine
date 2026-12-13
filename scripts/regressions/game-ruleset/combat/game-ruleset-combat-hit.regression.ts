@@ -1,5 +1,5 @@
 /**
- * Ruleset combat, slice C5g (#6728): the moment after an attack hits, and creatures that react.
+ * Ruleset combat (#6728): the moment after an attack hits, and creatures that react.
  *
  * What is pinned here:
  *   - `on: "hit"`: an attack roll that hits somebody holding an answer for it is HELD before its
@@ -33,7 +33,6 @@ import {
   rulesetSheetBuildSchema,
   rulesetWindowOptions,
   RULESET_PASS_OPTION,
-  supportedCapabilityApi,
   type RulesetCatalogEntry,
   type RulesetCombatChoice,
   type RulesetCombatEvent,
@@ -43,6 +42,7 @@ import {
   type RulesetEncounterState,
   type RulesetStatBlock,
 } from "../../../../packages/shared/src/index.js";
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 
 const dataDir = mkdtempSync(join(tmpdir(), "marinara-ruleset-hit-"));
 const previousDataDir = process.env.DATA_DIR;
@@ -57,8 +57,10 @@ try {
   ]);
 
   const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
-  const fiveEText = read("../../../../docs/development/ruleset-5e-2014.example.json");
-  const english = JSON.parse(read("../../../../packages/client/src/localization/locales/en.json")) as Record<string, string>;
+  const english = JSON.parse(read("../../../../packages/client/src/localization/locales/en.json")) as Record<
+    string,
+    string
+  >;
 
   const parsedOrThrow = (document: unknown, what: string): RulesetDefinition => {
     const parsed = parseRulesetDefinition(document);
@@ -646,7 +648,6 @@ try {
 
   // ── Every new key needs 1.46 to install ──
   {
-    assert.ok(supportedCapabilityApi.minor >= 46);
     const manifest = (minor: number) =>
       ({
         schemaVersion: 2,

@@ -21,7 +21,7 @@ import {
 import { wardrobePictureMarks } from "../../../packages/shared/src/utils/wardrobe.js";
 import { wardrobeItemSchema } from "../../../packages/shared/src/schemas/wardrobe.schema.js";
 
-// The caption table, as NovelAI's own client sends it (network tab, 2026-12-03).
+// The caption table, as NovelAI's own client sends it (network tab).
 const caption = resolveNovelAiReferenceCaption;
 assert.equal(caption("identity", "character&style"), "character&style_anyoutfit");
 assert.equal(caption("outfit", "character&style"), "character&style");
@@ -32,6 +32,9 @@ assert.equal(caption("outfit-only", "character&style"), "costume");
 // No role: today's Character & Style with the outfit kept, whatever the connection's type.
 assert.equal(caption(undefined, "character"), "character&style");
 assert.equal(caption(undefined, "character&style", false), "character&style_anyoutfit");
+// No role with the outfit off (the avatar route's likeness pictures, Otome Hearth's people): the connection's type
+// holds, so Character drops the art style (Agents #2719).
+assert.equal(caption(undefined, "character", false), "character");
 // A caller that turns the outfit off (avatar route) turns it off for an outfit picture too; Outfit has no box.
 assert.equal(caption("outfit", "character", false), "character");
 assert.equal(caption("outfit-only", "character", false), "costume");

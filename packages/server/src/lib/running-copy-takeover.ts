@@ -1,5 +1,5 @@
 import { getAdminSecret, getPort, getServerProtocol } from "../config/runtime-config.js";
-import { pidDefinitelyExited, StorageWriterLeaseError } from "../db/file-backed-store.js";
+import { pidDefinitelyExited, StorageWriterLeaseError } from "../platform/writer-lease.js";
 import { logger } from "./logger.js";
 
 const HOLDER_EXIT_TIMEOUT_MS = 20_000;

@@ -12,10 +12,9 @@
 // Merges recurse into plain objects instead of replacing them: a nested knob
 // (voice_settings.style, output_format.bit_rate) has to arrive without erasing
 // its siblings.
+import { isRecord } from "../utils/large-json.js";
 
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
+export { isRecord as isPlainRecord };
 
 export function isUnsafeRequestBodyKey(key: string): boolean {
   return key === "__proto__" || key === "constructor" || key === "prototype";
@@ -26,7 +25,7 @@ export function deepMergeRequestBody(target: Record<string, unknown>, source: Re
     if (isUnsafeRequestBodyKey(key)) continue;
     if (value === undefined) continue;
     const current = target[key];
-    if (isPlainRecord(current) && isPlainRecord(value)) {
+    if (isRecord(current) && isRecord(value)) {
       deepMergeRequestBody(current, value);
     } else {
       target[key] = value;

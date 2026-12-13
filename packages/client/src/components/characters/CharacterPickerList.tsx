@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
 // Character Picker List — the searchable list inside CharacterSelect. `kind="persona"`
 // lists personas (plus the opt-in "Play as a character" section); `kind="character"`
 // lists characters. With `multiple`, rows toggle and the picked ones show as pills on top.
 // The shell (popover, sheet, inline tab) belongs to the caller.
-// ──────────────────────────────────────────────
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Ban, Link2, Plus, UserPlus, Users, X } from "lucide-react";
 import { useEngineTranslation as useUiTranslation } from "../../localization/use-engine-translation";
@@ -12,6 +10,7 @@ import { useCharacterGroups, useCharacterListRows, usePersonaGroups, usePersonas
 import { useUIStore } from "../../stores/ui.store";
 import { PanelVirtualList } from "../panels/PanelVirtualList";
 import { cn, getAvatarCropStyle } from "../../lib/utils";
+import { Avatar } from "../ui/Avatar";
 import { characterMatchesSearch, getCharacterTitle, parseCharacterDisplayData } from "../../lib/character-display";
 import {
   FolderLabel,
@@ -21,6 +20,7 @@ import {
   pickerFolderContents,
   pickerFoldersToOpen,
   PickerSearch,
+  PickerSelectedPills,
   PickRow,
   UNGROUPED_FOLDER_MIN,
   usePickerKeyboard,
@@ -35,7 +35,14 @@ import { avatarPreviewSrc } from "../../lib/avatar-preview";
 
 export type CharacterSelectKind = "persona" | "character";
 
-export type PickerDefaultChoice = { label: string; subtitle?: string | null; picked: boolean; onPick: () => void };
+export type PickerDefaultChoice = {
+  label: string;
+  subtitle?: string | null;
+  picked: boolean;
+  onPick: () => void;
+  /** The mark in the row's dashed circle; a link by default. */
+  icon?: ReactNode;
+};
 
 export interface CharacterPickerListProps {
   kind: CharacterSelectKind;
@@ -56,6 +63,15 @@ export interface CharacterPickerListProps {
   busy?: boolean;
   /** Ids left out of the list, such as Professor Mari. */
   exclude?: readonly string[];
+  /** Character kind: the only ids the list shows, in this order and without folders, such as a chat's characters. */
+  only?: readonly string[];
+  /**
+   * Character kind: a fixed section on top, such as a chat's characters, in this order. Search and `exclude` apply;
+   * these ids are left out of the folders below, so no one shows twice.
+   */
+  pinned?: { label: string; ids: readonly string[] };
+  /** Set false for a short list, which needs no search box. */
+  searchable?: boolean;
   /** Ids shown greyed out, with the reason as the subtitle. */
   unavailable?: Readonly<Record<string, string>>;
   /** Small mark after a row's name, such as the onboarding badge. */
@@ -65,8 +81,13 @@ export interface CharacterPickerListProps {
   autoFocusSearch?: boolean;
   /** Set false when the caller has a pick the list cannot show, so None is not marked. */
   nonePicked?: boolean;
-  /** Single pick: a row above None for a choice the caller defines, such as scene setup's "Source persona". */
+  /**
+   * A row above the list for a choice the caller defines, such as scene setup's "Source persona" (above None) or the
+   * picture form's "Me" (a multi-pick row the caller toggles).
+   */
   defaultChoice?: PickerDefaultChoice;
+  /** Dynamic header rendered between the search bar and pills, receiving currently matching visible IDs. */
+  renderHeader?: (visibleIds: string[]) => ReactNode;
   className?: string;
 }
 
@@ -87,7 +108,7 @@ function parseIds(value: string): string[] {
   }
 }
 
-function Avatar({
+function PickerAvatar({
   src,
   name,
   crop,
@@ -96,23 +117,17 @@ function Avatar({
   name: string;
   crop?: Parameters<typeof getAvatarCropStyle>[0];
 }) {
-  if (src) {
-    return (
-      <div className="relative h-8 w-8 shrink-0 overflow-hidden rounded-full border border-foreground/10">
-        <img
-          src={avatarPreviewSrc(src)}
-          alt=""
-          loading="lazy"
-          className="h-full w-full object-cover"
-          style={getAvatarCropStyle(crop)}
-        />
-      </div>
-    );
-  }
   return (
-    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-foreground/10 bg-foreground/10 text-xs font-semibold text-foreground/45">
-      {(name || "?")[0]?.toUpperCase()}
-    </div>
+    <Avatar
+      src={src ? avatarPreviewSrc(src) : null}
+      crop={crop}
+      size="lg"
+      loading="lazy"
+      className="border border-foreground/10"
+      fallbackFrameClassName="bg-foreground/10"
+      fallbackClassName="text-xs font-semibold text-foreground/45"
+      fallback={(name || "?")[0]?.toUpperCase()}
+    />
   );
 }
 
@@ -152,12 +167,16 @@ export function CharacterPickerList({
   withCharacters,
   busy = false,
   exclude,
+  only,
+  pinned,
+  searchable = true,
   unavailable,
   badge,
   onCreate,
   autoFocusSearch = false,
   nonePicked,
   defaultChoice,
+  renderHeader,
   className,
 }: CharacterPickerListProps) {
   const { t } = useUiTranslation();
@@ -192,7 +211,7 @@ export function CharacterPickerList({
   // A search opens every folder, so a match is never hidden behind a tap.
   const isOpen = (id: string) => query !== "" || expanded.has(id);
 
-  // ── Personas ──
+  // Personas
   const personas = useMemo(
     () =>
       ((personasQuery.data ?? []) as Persona[])
@@ -220,10 +239,13 @@ export function CharacterPickerList({
     return { personaContents: contents, ungroupedPersonas: visiblePersonas.filter((p) => !grouped.has(p.id)) };
   }, [personaTree, visiblePersonas]);
 
-  // ── Characters ──
+  // Characters
   const allCharacters = useMemo(
-    () => ((charactersQuery.data ?? []) as CharacterIdentityChoice[]).filter((c) => !exclude?.includes(c.id)),
-    [charactersQuery.data, exclude],
+    () =>
+      ((charactersQuery.data ?? []) as CharacterIdentityChoice[]).filter(
+        (c) => !exclude?.includes(c.id) && (!only || only.includes(c.id)),
+      ),
+    [charactersQuery.data, exclude, only],
   );
   // Character folders nest like persona folders. Each folder's own members come from the shared grouping; a folder
   // with none of its own still shows while a subfolder holds a listed character.
@@ -231,13 +253,15 @@ export function CharacterPickerList({
     () => folderTree((rawCharacterGroups ?? []) as CharacterGroup[], sortByName),
     [rawCharacterGroups],
   );
-  const { characterContents, ungroupedGroup, characterCount } = useMemo(() => {
+  const { characterContents, ungroupedGroup, characterCount, visibleCharacterIds, pinnedCharacters } = useMemo(() => {
     const visible = allCharacters.filter((c) => {
       const data = parseCharacterDisplayData(c);
       return characterMatchesSearch(data, query) || includesTextForMatch(data.comment, query);
     });
+    const pinnedIds = new Set(pinned?.ids ?? NO_IDS);
+    const pinnedVisible = (pinned?.ids ?? NO_IDS).flatMap((id) => visible.filter((c) => c.id === id));
     const groups = buildCharacterIdentityGroups(
-      visible,
+      visible.filter((c) => !pinnedIds.has(c.id)),
       (rawCharacterGroups ?? []) as CharacterGroup[],
       t("ui.chat.personapicker.ungrouped"),
     );
@@ -248,9 +272,11 @@ export function CharacterPickerList({
     return {
       characterContents: contents,
       ungroupedGroup: ungrouped,
-      characterCount: groups.reduce((sum, g) => sum + g.members.length, 0),
+      characterCount: pinnedVisible.length + groups.reduce((sum, g) => sum + g.members.length, 0),
+      visibleCharacterIds: visible.map((c) => c.id),
+      pinnedCharacters: pinnedVisible,
     };
-  }, [allCharacters, rawCharacterGroups, characterTree, query, t]);
+  }, [allCharacters, rawCharacterGroups, characterTree, query, t, pinned?.ids]);
   // The folders that show, at every level, "Ungrouped" last.
   const characterFolders = [
     ...folderTreeRows(characterTree)
@@ -291,7 +317,7 @@ export function CharacterPickerList({
         picked={characterSet.has(character.id)}
         multiple={multiple}
         onClick={() => onPickCharacter?.(character.id)}
-        art={<Avatar src={character.avatarPath} name={data.name} crop={data.avatarCrop} />}
+        art={<PickerAvatar src={character.avatarPath} name={data.name} crop={data.avatarCrop} />}
         title={data.name}
         subtitle={getCharacterTitle(data) || (isPersona ? t("ui.chat.personapicker.characterSource") : null)}
         badge={badge?.(character.id)}
@@ -307,7 +333,7 @@ export function CharacterPickerList({
       picked={personaSet.has(persona.id)}
       multiple={multiple}
       onClick={() => onPickPersona?.(persona.id)}
-      art={<Avatar src={persona.avatarPath} name={persona.name} crop={persona.avatarCrop} />}
+      art={<PickerAvatar src={persona.avatarPath} name={persona.name} crop={persona.avatarCrop} />}
       title={persona.name || "?"}
       subtitle={persona.comment}
       badge={badge?.(persona.id)}
@@ -317,22 +343,23 @@ export function CharacterPickerList({
     />
   );
 
-  const noneRow = (onPickNone || defaultChoice) && !multiple && query === "" && (
+  const noneRow = ((onPickNone && !multiple) || defaultChoice) && query === "" && (
     <>
       {defaultChoice && (
         <PickRow
           picked={defaultChoice.picked}
+          multiple={multiple}
           onClick={defaultChoice.onPick}
           art={
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-dashed border-foreground/35 text-foreground/40">
-              <Link2 size="0.8rem" />
+              {defaultChoice.icon ?? <Link2 size="0.8rem" />}
             </span>
           }
           title={defaultChoice.label}
           subtitle={defaultChoice.subtitle}
         />
       )}
-      {onPickNone && (
+      {onPickNone && !multiple && (
         <PickRow
           picked={nonePicked ?? (personaIds.length === 0 && characterIds.length === 0)}
           onClick={onPickNone}
@@ -388,20 +415,34 @@ export function CharacterPickerList({
       </PickerFolder>
     );
   };
-  const characterList =
-    sole && !groupPickable(characterFolders[0]!.id) ? (
-      <Capped
-        listKey={`${listId}:single`}
-        items={characterContents.get(characterFolders[0]!.id)?.all ?? []}
-        render={(c) => characterRow(c, false)}
-      />
-    ) : (
-      <>
-        {characterTree.roots.map((group) => characterFolder(group))}
-        {ungroupedGroup && looseCharacters.length === 0 && characterFolder(ungroupedGroup)}
-        {looseCharacters.map((c) => characterRow(c, false))}
-      </>
-    );
+  // A scoped list (a chat's characters) is short and has its own order: flat, no folders.
+  const onlyRows = only
+    ? only.flatMap((id) => {
+        const character = allCharacters.find((c) => c.id === id);
+        return character && visibleCharacterIds.includes(id) ? [character] : [];
+      })
+    : null;
+  const characterList = onlyRows ? (
+    <>{onlyRows.map((c) => characterRow(c, false))}</>
+  ) : sole && !groupPickable(characterFolders[0]!.id) ? (
+    <Capped
+      listKey={`${listId}:single`}
+      items={characterContents.get(characterFolders[0]!.id)?.all ?? []}
+      render={(c) => characterRow(c, false)}
+    />
+  ) : (
+    <>
+      {characterTree.roots.map((group) => characterFolder(group))}
+      {ungroupedGroup && looseCharacters.length === 0 && characterFolder(ungroupedGroup)}
+      {looseCharacters.map((c) => characterRow(c, false))}
+    </>
+  );
+  // The caller's pinned characters sit in a fixed section above the rest.
+  const pinnedSection = pinned && pinnedCharacters.length > 0 && (
+    <PickerFolder header={<FolderLabel label={pinned.label} count={pinnedCharacters.length} />} addable={NO_IDS} open>
+      {pinnedCharacters.map((c) => characterRow(c, true))}
+    </PickerFolder>
+  );
 
   // A persona folder: its subfolders above its own personas, like the character folders.
   const personaFolder = (group: PickerGroup, nested = false): ReactNode => {
@@ -467,48 +508,43 @@ export function CharacterPickerList({
 
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col", className)}>
-      <PickerSearch
-        inputRef={searchRef}
-        listId={listId}
-        label={searchLabel}
-        value={search}
-        onChange={setSearch}
-        onKeyDown={onSearchKey}
-        autoFocus={autoFocusSearch}
-      />
-
-      {picked.length > 0 && (
-        <div className="flex max-h-24 shrink-0 flex-wrap gap-1.5 overflow-y-auto px-2 py-2">
-          {picked.map((item) => (
-            <span
-              key={item.id}
-              className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full bg-foreground/10 pl-0.5 pr-1 text-[0.6875rem] max-sm:h-9 max-sm:text-[13px]"
-            >
-              {item.src ? (
-                <img src={item.src} alt="" className="h-5 w-5 rounded-full object-cover" />
-              ) : (
-                <span className="h-5 w-5 rounded-full bg-foreground/15" />
-              )}
-              <span className="truncate">{item.name}</span>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => (isPersona ? onPickPersona?.(item.id) : onPickCharacter?.(item.id))}
-                aria-label={t("ui.characterselect.remove", { name: item.name })}
-                className="relative after:absolute after:-inset-3 after:content-[''] flex h-5 w-5 items-center justify-center rounded-full text-foreground/55 hover:bg-foreground/10 hover:text-foreground"
-              >
-                <X size="0.6875rem" />
-              </button>
-            </span>
-          ))}
-        </div>
+      {searchable && (
+        <PickerSearch
+          inputRef={searchRef}
+          listId={listId}
+          label={searchLabel}
+          value={search}
+          onChange={setSearch}
+          onKeyDown={onSearchKey}
+          autoFocus={autoFocusSearch}
+        />
       )}
+
+      {renderHeader?.(isPersona ? visiblePersonas.map((p) => p.id) : visibleCharacterIds)}
+
+      <PickerSelectedPills
+        disabled={busy}
+        pills={picked.map((item) => ({
+          id: item.id,
+          label: item.name,
+          leading: item.src ? (
+            <img src={item.src} alt="" className="h-5 w-5 rounded-full object-cover" />
+          ) : (
+            <span className="h-5 w-5 rounded-full bg-foreground/15" />
+          ),
+          removeLabel: t("ui.characterselect.remove", { name: item.name }),
+          onRemove: () => (isPersona ? onPickPersona?.(item.id) : onPickCharacter?.(item.id)),
+        }))}
+      />
 
       <div
         ref={listRef}
         id={listId}
         aria-busy={busy || undefined}
-        className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain border-t border-foreground/10 p-1"
+        className={cn(
+          "min-h-0 flex-1 overflow-y-auto overscroll-contain p-1",
+          searchable && "mt-2 border-t border-foreground/10",
+        )}
       >
         {loading ? (
           [70, 55, 80].map((width) => (
@@ -574,6 +610,7 @@ export function CharacterPickerList({
         ) : (
           <>
             {noneRow}
+            {pinnedSection}
             {characterList}
           </>
         )}

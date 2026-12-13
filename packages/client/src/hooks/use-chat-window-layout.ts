@@ -1,4 +1,3 @@
-// ──────────────────────────────────────────────
 // Per-chat window layout
 //
 // Each chat keeps its own window layout (places, sizes, pinned and locked state,
@@ -8,7 +7,6 @@
 //
 // With the shared-layout setting on, every chat of a mode loads and saves one layout kept in
 // app settings instead (`chat-window-shared-<mode>`); each chat's own layout stays as it was.
-// ──────────────────────────────────────────────
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getChatWindowSharedLayoutSettingsKey, type Chat, type ChatMode } from "@marinara-engine/shared";

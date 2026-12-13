@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Hook: Background Autonomous Polling
-// ──────────────────────────────────────────────
 // Polls for autonomous messages on inactive conversation chats.
 // Lives at the AppShell level so it persists across chat switches.
 // The active chat's autonomous messaging is handled by ConversationView.
@@ -327,11 +325,13 @@ export function useBackgroundAutonomousPolling() {
 
                 void showLocalMessageNotification({
                   enabled: useUIStore.getState().conversationBrowserNotifications,
+                  allowWhenFocused: uiState.notificationsWhenFocused,
                   characterName: charName,
                   tag: `marinara-chat-${chat.id}`,
                 });
                 showNativeMessageNotification({
                   enabled: useUIStore.getState().conversationMobileNotifications,
+                  allowWhenFocused: uiState.notificationsWhenFocused,
                   characterName: charName,
                   tag: `marinara-chat-${chat.id}`,
                 });

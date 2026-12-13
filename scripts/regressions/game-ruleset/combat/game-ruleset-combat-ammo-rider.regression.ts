@@ -11,10 +11,11 @@
  *   - The install gate.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 import {
   applyRulesetCombatChoice,
   createRulesetEncounter,
@@ -23,7 +24,6 @@ import {
   rulesetCombatOptions,
   rulesetFightItemChanges,
   rulesetSheetBuildSchema,
-  supportedCapabilityApi,
   type RulesetCombatEvent,
   type RulesetDefinition,
   type RulesetEncounterState,
@@ -36,16 +36,12 @@ process.env.DATA_DIR = dataDir;
 process.env.FILE_STORAGE_DIR = join(dataDir, "storage");
 const { getCapabilityPackageInstallIssue } =
   await import("../../../../packages/server/src/services/capability-packages/package-manager.service.js");
-const { createCombatDirector } = await import("../../../../packages/server/src/services/game/combat-director.service.js");
+const { createCombatDirector } =
+  await import("../../../../packages/server/src/services/game/combat-director.service.js");
 const { rankRulesetChoices } =
   await import("../../../../packages/server/src/services/game/ruleset-combat-director.service.js");
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 657);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   const slaying = () => ({
     plus: [
       {
@@ -224,7 +220,7 @@ try {
     assert.equal(taken["kit/arrow"], -1, "and back as a plain arrow");
   }
 
-  // ── The Engine keeps it for its kind (laptop handoff 2026-10-30: Nyx shot five at humans) ──
+  // ── The Engine keeps it for its kind (Nyx shot five at humans) ──
   {
     const unit = (id: string, side: "player" | "enemy") => ({
       id,

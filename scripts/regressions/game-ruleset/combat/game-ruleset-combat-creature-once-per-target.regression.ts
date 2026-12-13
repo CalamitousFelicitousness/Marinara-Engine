@@ -9,10 +9,11 @@
  *   - Refusals and the install gate.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 import {
   advanceRulesetTurn,
   applyRulesetCombatChoice,
@@ -22,7 +23,6 @@ import {
   rulesetCombatOptions,
   rulesetOptionTargets,
   rulesetSheetBuildSchema,
-  supportedCapabilityApi,
   type RulesetDefinition,
   type RulesetEncounterState,
   type RulesetStatBlock,
@@ -35,11 +35,6 @@ const { getCapabilityPackageInstallIssue } =
   await import("../../../../packages/server/src/services/capability-packages/package-manager.service.js");
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 674);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   const presence = (oncePerTarget: Record<string, unknown>) => ({
     id: "presence",
     name: "Frightful Presence",

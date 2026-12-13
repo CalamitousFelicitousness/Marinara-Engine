@@ -182,6 +182,23 @@ PID is dead is reclaimed automatically at next boot with a
 
 ## Known-failing specs: do not chase these
 
+**Regression suite measured 2026-12-13 after the upstream sync, app stopped:
+2024/2109 on a full run (64 timeouts, 21 failures); 77 of 85 passed at
+`--concurrency 2`.** Four failures were the merge's and are fixed. Seven of the
+eight left are listed below. The eighth, `server/archive-extraction-security`,
+fails only from Git Bash: its PATH finds GNU tar first, which reads `C:\...` as a
+remote `host:path` (`Cannot connect to C: resolve failed`). From PowerShell `tar`
+is `C:\Windows\System32\tar.exe` (bsdtar) and the lane passes. Run the suite from
+PowerShell, or re-run that lane there. `group-prompt-regex` failed one assertion
+under full load and passes alone.
+
+E2E on the same day: `settings-grouping`'s `TTS search opens its existing
+Connections control without changing configuration` failed once in a 24-test
+run and passed three of three alone. It presses Escape right after the Voice
+dialog appears, and the failure (search results gone, query kept) matches the
+search box hearing that Escape before `Modal` has moved focus inside; that cause
+is unconfirmed. Re-run it alone before chasing it.
+
 **Regression suite measured 2026-12-07 after the upstream sync, app stopped:
 2039/2128 on a full run; 79 of the 89 passed at `--concurrency 2`.** Two of
 the rest were the merge's and are fixed (`mari/chat-app-data`,

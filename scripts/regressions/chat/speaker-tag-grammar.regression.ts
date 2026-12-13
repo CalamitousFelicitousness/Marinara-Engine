@@ -133,18 +133,20 @@ assert.deepEqual(offenders, [], `speaker tag grammar duplicated outside ${GRAMMA
 for (const shape of ['/<speaker="([^"]*)">/g', 'text.includes("<speaker=")', "`</speaker>`", '"<speaker name="'])
   assert.match(shape, PRIVATE_GRAMMAR_RE, `detector missed ${shape}`);
 
-// ── The prompt asks for what the writer emits ──
+// The prompt asks for what the writer emits.
+const routeUtils = readFileSync(join(repoRoot, "packages/server/src/routes/generate/generate-route-utils.ts"), "utf8");
+assert.match(
+  routeUtils,
+  /wrap each character's dialogue in \$\{formatSpeakerTag\("name"\)\}/u,
+  "groupSpeakerInstruction must describe the tag with the writer, not a literal",
+);
 const generateRoutes = readFileSync(join(repoRoot, "packages/server/src/routes/generate.routes.ts"), "utf8");
 const chatsRoutes = readFileSync(join(repoRoot, "packages/server/src/routes/chats.routes.ts"), "utf8");
 for (const [label, source] of [
   ["live generation", generateRoutes],
   ["prompt preview", chatsRoutes],
 ] as const) {
-  assert.match(
-    source,
-    /wrap each character's dialogue in \$\{formatSpeakerTag\("name"\)\}/u,
-    `${label} must describe the tag with the writer, not a literal`,
-  );
+  assert.match(source, /groupSpeakerInstruction\(/u, `${label} must build its speaker instruction with the helper`);
 }
 // Nothing rewrites the model's output on the way in any more.
 assert.ok(!generateRoutes.includes("normalizeSpeakerTags"), "inbound rewriting is gone");

@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Peek Prompt Modal — collapsible section viewer
-// ──────────────────────────────────────────────
 import { useState, useMemo, useEffect, useRef, useId, useDeferredValue } from "react";
 import { X, ChevronRight, ChevronDown, Copy, Search, ArrowUp, ArrowDown } from "lucide-react";
 import { toast } from "sonner";
@@ -102,9 +99,7 @@ function prettifyTag(tag: string): string {
   return tag.replace(/[_-]/g, " ").replace(/(?<![\p{L}\p{M}\p{N}])\p{L}/gu, (c) => c.toUpperCase());
 }
 
-// ═══════════════════════════════════════════════
-//  Section types for the final display list
-// ═══════════════════════════════════════════════
+// Section types for the final display list
 
 /** One piece of a message: its injected block's name, and whether it continues the message before it. */
 interface PeekPiece {
@@ -203,9 +198,7 @@ function conversationHistoryDisplayRole(role: string, content: string): string {
   return isConversationMembershipNotice({ role, content, inChatHistory: true }) ? "system" : role;
 }
 
-// ═══════════════════════════════════════════════
-//  Parsing: works on the WHOLE messages array
-// ═══════════════════════════════════════════════
+// Parsing: works on the WHOLE messages array
 
 /**
  * Parse XML sections from a single message's content.
@@ -301,9 +294,9 @@ function splitPromptSegments(messages: PeekPiece[]): PromptSegment[] {
 
     while (remaining.length > 0) {
       if (inXmlChatHistory) {
-        const closeIdx = remaining.search(/\n?<\/chat_history>/i);
+        const closeIdx = remaining.search(/\n?<\/(?:chat|recent)_history>/i);
         if (closeIdx >= 0) {
-          const closeMatch = remaining.slice(closeIdx).match(/^\n?<\/chat_history>/i);
+          const closeMatch = remaining.slice(closeIdx).match(/^\n?<\/(?:chat|recent)_history>/i);
           pushSegment(message.role, remaining.slice(0, closeIdx), true);
           remaining = remaining.slice(closeIdx + (closeMatch?.[0].length ?? 0));
           inXmlChatHistory = false;
@@ -314,6 +307,20 @@ function splitPromptSegments(messages: PeekPiece[]): PromptSegment[] {
       }
 
       if (inMarkdownChatHistory) {
+        // Markdown history has no closing tag. A split history (Recent History) puts preset sections between its
+        // parts, and each starts its own message with its "## Heading": that heading, or the Recent History
+        // heading, ends the older part.
+        if (firstOfPiece && /^## (?!Last Message\b)/i.test(remaining.trimStart())) {
+          inMarkdownChatHistory = false;
+          continue;
+        }
+        const recentIdx = remaining.search(/^## Recent History\n?/im);
+        if (recentIdx > 0) {
+          pushSegment(message.role, remaining.slice(0, recentIdx), true);
+          remaining = remaining.slice(recentIdx);
+          inMarkdownChatHistory = false;
+          continue;
+        }
         const lastMessageIdx = remaining.search(/^## Last Message\n?/im);
         if (lastMessageIdx >= 0) {
           pushSegment(message.role, remaining.slice(0, lastMessageIdx), true);
@@ -325,8 +332,8 @@ function splitPromptSegments(messages: PeekPiece[]): PromptSegment[] {
         break;
       }
 
-      const xmlOpenIdx = remaining.search(/<chat_history>\n?/i);
-      const markdownOpenIdx = remaining.search(/^## Chat History\n?/im);
+      const xmlOpenIdx = remaining.search(/<(?:chat|recent)_history>\n?/i);
+      const markdownOpenIdx = remaining.search(/^## (?:Chat|Recent) History\n?/im);
       const hasXmlOpen = xmlOpenIdx >= 0;
       const hasMarkdownOpen = markdownOpenIdx >= 0;
       const useXmlOpen = hasXmlOpen && (!hasMarkdownOpen || xmlOpenIdx <= markdownOpenIdx);
@@ -334,7 +341,9 @@ function splitPromptSegments(messages: PeekPiece[]): PromptSegment[] {
 
       if (openIdx >= 0) {
         pushSegment(message.role, remaining.slice(0, openIdx), false);
-        const openMatch = remaining.slice(openIdx).match(useXmlOpen ? /<chat_history>\n?/i : /^## Chat History\n?/i);
+        const openMatch = remaining
+          .slice(openIdx)
+          .match(useXmlOpen ? /<(?:chat|recent)_history>\n?/i : /^## (?:Chat|Recent) History\n?/i);
         remaining = remaining.slice(openIdx + (openMatch?.[0].length ?? 0));
         if (useXmlOpen) inXmlChatHistory = true;
         else inMarkdownChatHistory = true;
@@ -471,9 +480,7 @@ function buildDisplaySections(messages: PeekPiece[], groupAllChatRoles = false):
   return result;
 }
 
-// ═══════════════════════════════════════════════
-//  UI Components
-// ═══════════════════════════════════════════════
+// UI Components
 
 function CollapsibleBlock({
   label,
@@ -657,9 +664,7 @@ function ChatHistoryMessage({ pieces, roleColor }: { pieces: ChatHistoryEntry[];
   );
 }
 
-// ═══════════════════════════════════════════════
-//  Parameter trace
-// ═══════════════════════════════════════════════
+// Parameter trace
 
 const TRACE_KEY_LABELS = {
   temperature: "ui.chat.peekpromptmodal.traceKeyTemperature",
@@ -882,9 +887,7 @@ function ParameterTracePanel({
   );
 }
 
-// ═══════════════════════════════════════════════
-//  Main Modal
-// ═══════════════════════════════════════════════
+// Main Modal
 
 export function PeekPromptModal({ data: originalData, onClose }: PeekPromptModalProps) {
   const { t: localizeUi } = useUiTranslation();

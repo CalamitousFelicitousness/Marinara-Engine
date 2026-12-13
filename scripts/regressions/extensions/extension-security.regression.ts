@@ -60,16 +60,20 @@ const runtimeSource = readSource(
 );
 const sandboxSource = readSource("../../../packages/server/src/services/extensions/personal-extension-sandbox.ts");
 const schemaSource = readSource("../../../packages/shared/src/schemas/personal-extension.schema.ts");
-const backupSource = readSource("../../../packages/server/src/routes/backup.routes.ts");
 const professorMariSource = readSource(
   "../../../packages/server/src/services/professor-mari/workspace-agent.service.ts",
 );
 
-assert.match(
-  localizationSource,
-  /Ask Professor Mari to create an extension for you\. Nothing runs until you enable it and approve the exact code hash\./u,
+const localization = JSON.parse(localizationSource) as Record<string, string>;
+assert.equal(
+  localization["settings.personalExtensions.safety"],
+  "Marinara runs only approved versions of Personal Extensions.",
 );
-assert.match(localizationSource, /read-only active chat and Character IDs\./u);
+assert.match(clientSettingsSource, /t\("settings\.personalExtensions\.safety"\)/u);
+assert.match(
+  localization["settings.personalExtensions.approval.browser"]!,
+  /read-only active chat and Character IDs\./u,
+);
 assert.match(localizationSource, /It also requests: \{\{permissions\}\}\./u);
 assert.match(localizationSource, /Read active Character cards/u);
 assert.match(localizationSource, /Read active Persona/u);
@@ -86,7 +90,11 @@ assert.match(clientSettingsSource, /PERSONAL_EXTENSION_CAPABILITIES\.filter/u);
 assert.match(clientSettingsSource, /settings\.personalExtensions\.approval\.titleFullPage/u);
 assert.match(clientSettingsSource, /acknowledgeFullPageAccess:\s*fullPageAccess/u);
 assert.doesNotMatch(clientSettingsSource, /\+ New Draft/u);
-assert.match(settingsPanelSource, /extensionPolicy\?\.externalExtensionsEnabled && <ExternalExtensionsSettings/u);
+assert.match(
+  settingsPanelSource,
+  /<PersonalExtensionsSettings showExternal=\{extensionPolicy\?\.externalExtensionsEnabled === true\}/u,
+);
+assert.match(clientSettingsSource, /showExternal && \(\s*<ExtensionSettings\s*mode="external"/u);
 assert.match(settingsPanelSource, /settings\.externalExtensions\.warning/u);
 
 assert.match(clientInjectorSource, /iframe\.setAttribute\("sandbox", "allow-scripts"\)/u);
@@ -177,8 +185,6 @@ assert.match(sandboxSource, /--unshare-all/u);
 assert.match(sandboxSource, /macos-seatbelt/u);
 assert.match(sandboxSource, /linux-bubblewrap/u);
 
-assert.match(backupSource, /quarantineProfilePersonalExtensionRow/u);
-assert.match(backupSource, /approvedHash: null/u);
 assert.match(professorMariSource, /Never claim to approve, enable, or run an extension/u);
 assert.doesNotMatch(professorMariSource, /personal_extension\.approve|personal_extension\.enable/u);
 

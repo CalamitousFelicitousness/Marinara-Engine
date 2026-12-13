@@ -54,7 +54,7 @@ test("desktop shortcut opens a focused command palette with useful initial optio
   await expect(omnibar.getByRole("dialog", { name: "Search Marinara" })).toBeVisible();
   await expect(input).toBeFocused();
   await expect(input).toHaveValue("");
-  // Slice 78: a fresh client gets the first-use examples and the what-to-type line. Slice 79b: Mari's head
+  // A fresh client gets the first-use examples and the what-to-type line. Mari's head
   // in the search bar is her one door (the footer pill is gone), so exactly one "Ask Prof. Mari" button.
   await expect(omnibar.locator('[data-result-id="try:search"]')).toBeVisible();
   await expect(omnibar.getByText(/^Type a name, a setting/)).toBeVisible();
@@ -447,6 +447,6 @@ test("Professor Mari consolidates privileged bootstrap failures", async ({ page 
     hasText: "Some of Professor Mari's tools are unavailable.",
   });
   await expect(toolsNote).toHaveCount(1);
-  await expect(toolsNote).toContainText("Settings → Advanced → Admin Access");
+  await expect(toolsNote).toContainText("Settings → Advanced → Server & Updates → Admin Access");
   await expect(page.locator("[data-sonner-toast]").filter({ hasText: "workspace tools" })).toHaveCount(0);
 });

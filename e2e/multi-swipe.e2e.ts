@@ -4,6 +4,7 @@
 // on the swipe control.
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { isolateSyncedUISettings, seedUIState } from "./ui-state-fixture.js";
 
 const ACTIVE_CHAT_KEY = "marinara-active-chat-id";
 const WHATS_NEW_SEEN_VERSION_KEY = "marinara:whats-new:seen-version";
@@ -12,21 +13,19 @@ const WHATS_NEW_SEEN_VERSION_KEY = "marinara:whats-new:seen-version";
 const APP_VERSION = (JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version;
 
 async function seedClient(page: Page, chatId: string, multiSwipeMax: number) {
+  // Settings a sibling spec synced to the shared server would replace the seeded count.
+  await isolateSyncedUISettings(page);
+  await seedUIState(page, { multiSwipeMax, hasCompletedOnboarding: true });
   await page.addInitScript(
-    ({ chatId: id, multiSwipeMax: max, activeChatKey, whatsNewKey, appVersion }) => {
+    ({ chatId: id, activeChatKey, whatsNewKey, appVersion }) => {
       localStorage.setItem(activeChatKey, id);
-      // Both first-run overlays sit over the composer and are localStorage-gated,
+      // The first-run overlays sit over the composer and are localStorage-gated,
       // so retire them here. Dismissing them by clicking instead would persist to
       // the shared server and change what sibling specs load into.
       localStorage.setItem(whatsNewKey, appVersion);
-      localStorage.setItem(
-        "marinara-engine-ui",
-        JSON.stringify({ state: { multiSwipeMax: max, hasCompletedOnboarding: true }, version: 95 }),
-      );
     },
     {
       chatId,
-      multiSwipeMax,
       activeChatKey: ACTIVE_CHAT_KEY,
       whatsNewKey: WHATS_NEW_SEEN_VERSION_KEY,
       appVersion: APP_VERSION,

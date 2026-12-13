@@ -1,12 +1,10 @@
 import { openAddConnection } from "../../lib/add-connection";
-// ──────────────────────────────────────────────
 // Quick Switcher Mobile — single chevron opens
 // a tabbed menu with Connections + Personas
 // (with persona group support). The Connections
 // tab is the shared chooser: Now pinned at the
 // top, a Connection's Browse opens its catalog in
 // place; a pick applies to this chat only.
-// ──────────────────────────────────────────────
 import { useState, useRef, useCallback, useMemo } from "react";
 import { ChevronUp, Link, CircleUser } from "lucide-react";
 import { Modal } from "../ui/Modal";
@@ -35,13 +33,13 @@ export function QuickSwitcherMobile({ contextBudget }: { contextBudget?: Profess
   const chatPick = useChatModelPick(activeChatId);
 
   const activeConnectionId = (chat as unknown as Record<string, unknown>)?.connectionId as string | null;
-  // One id from either library (#10015, D5): it is in one of the lists, and marks the card picked there.
+  // One id from either library (#10015): it is in one of the lists, and marks the card picked there.
   const playerId = chatPlayerCardId(chat);
   const characters = useMemo(() => (rawCharacters ?? []) as CharacterIdentityChoice[], [rawCharacters]);
   const playerCharacter = playerId ? characters.find((character) => character.id === playerId) : undefined;
   // Known: a played character, or a card the loaded character list holds, is a character; one the loaded list lacks is
   // a persona. Unknown while the list loads or is unavailable: the id goes to both lists, which keeps the picker's
-  // loading state and a persona's check, as before #10015 D5.
+  // loading state and a persona's check, as before #10015.
   const playerLibrary: "character" | "persona" | "unknown" = !playerId
     ? "unknown"
     : chat?.personaCharacterId || playerCharacter
@@ -95,7 +93,7 @@ export function QuickSwitcherMobile({ contextBudget }: { contextBudget?: Profess
             : localizeUi("ui.chat.quickswitchermobile.quickSwitcher")
         }
         className={cn(
-          "flex h-11 w-11 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/25",
+          "flex h-8 w-8 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/25",
           open
             ? "bg-foreground/10 text-foreground/75 ring-1 ring-foreground/20"
             : "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70",
@@ -148,14 +146,15 @@ export function QuickSwitcherMobile({ contextBudget }: { contextBudget?: Profess
 
             {tab === "connections" && (
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {/* Above the picker, not its list header: a phone hides the picker's Now row (and its header)
-                    while a pane is open, and the picker's Connections colours would recolour the meter. */}
+                {/* Above the picker, not its list header: the picker's Connections colours would recolour the
+                    meter. */}
                 {contextBudget && (
                   <div className="shrink-0 px-2 pt-1">
                     <ContextBudgetIndicator budget={contextBudget} useAccentColor />
                   </div>
                 )}
                 <ConnectionSwitcherBody
+                  rememberAs="chat"
                   onAdd={() => openAddConnection({ job: "main" })}
                   current={chatPick.current}
                   onApply={chatPick.apply}

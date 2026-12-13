@@ -1,5 +1,5 @@
 // Message action that appends files to an already-sent message, using the composer's file rules.
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Loader2, Paperclip } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -8,9 +8,10 @@ import { ApiError } from "../../lib/api-client";
 import {
   CHAT_ATTACHMENT_ACCEPT,
   CHAT_ATTACHMENT_MAX_BYTES,
-  isSupportedChatAttachment,
   prepareChatAttachment,
 } from "../../lib/chat-attachment-files";
+import { pickFiles } from "../../lib/pick-files";
+import { isSupportedChatAttachment } from "./composer/composer-attachments";
 import { MESSAGE_ACTION_ICON_SIZE, MessageActionButton } from "./MessageActionButton";
 
 export function MessageAttachButton({
@@ -23,7 +24,6 @@ export function MessageAttachButton({
   stopPropagation?: boolean;
 }) {
   const { t: localizeUi } = useTranslation();
-  const inputRef = useRef<HTMLInputElement>(null);
   const [reading, setReading] = useState(false);
   const append = useAppendMessageAttachments(chatId);
   const busy = reading || append.isPending;
@@ -65,50 +65,40 @@ export function MessageAttachButton({
     }
     if (attachments.length === 0) return;
 
-    append.mutate(
-      { messageId, attachments },
-      {
-        onError: (error) =>
-          toast.error(
-            localizeUi(
-              error instanceof ApiError && error.status === 409
-                ? "chat.message.attachments.busy"
-                : "chat.message.attachments.failed",
-            ),
+    // mutateAsync, not mutate's callbacks: a More row unmounts this button before the upload settles.
+    void append
+      .mutateAsync({ messageId, attachments })
+      .catch((error: unknown) =>
+        toast.error(
+          localizeUi(
+            error instanceof ApiError && error.status === 409
+              ? "chat.message.attachments.busy"
+              : "chat.message.attachments.failed",
           ),
-      },
-    );
+        ),
+      );
   };
 
   return (
-    <>
-      <MessageActionButton
-        icon={
-          busy ? (
-            <Loader2 size={MESSAGE_ACTION_ICON_SIZE} className="animate-spin" />
-          ) : (
-            <Paperclip size={MESSAGE_ACTION_ICON_SIZE} />
-          )
-        }
-        onClick={() => inputRef.current?.click()}
-        title={localizeUi("chat.message.attachments.add")}
-        disabled={busy}
-        stopPropagation={stopPropagation}
-      />
-      <input
-        ref={inputRef}
-        type="file"
-        multiple
-        accept={CHAT_ATTACHMENT_ACCEPT}
-        className="hidden"
-        // A programmatic click still bubbles through React to the message row's tap handlers.
-        onClick={(event) => event.stopPropagation()}
-        onChange={(event) => {
-          const files = Array.from(event.target.files ?? []);
-          event.target.value = "";
-          void attachFiles(files);
-        }}
-      />
-    </>
+    <MessageActionButton
+      icon={
+        busy ? (
+          <Loader2 size={MESSAGE_ACTION_ICON_SIZE} className="animate-spin" />
+        ) : (
+          <Paperclip size={MESSAGE_ACTION_ICON_SIZE} />
+        )
+      }
+      // The picker's input lives outside this button, so a More row that closes on click still gets the files.
+      onClick={() =>
+        pickFiles({
+          accept: CHAT_ATTACHMENT_ACCEPT,
+          multiple: true,
+          onSelect: (files) => void attachFiles(Array.from(files)),
+        })
+      }
+      title={localizeUi("chat.message.attachments.add")}
+      disabled={busy}
+      stopPropagation={stopPropagation}
+    />
   );
 }

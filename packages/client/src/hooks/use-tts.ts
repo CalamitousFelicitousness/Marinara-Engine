@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Hook: TTS Config & Voices
-// ──────────────────────────────────────────────
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api-client";
 import type {
@@ -59,12 +56,12 @@ const scopeQuery = (scope: TTSCatalogScope) => {
   return query ? `?${query}` : "";
 };
 
-// ── Config ───────────────────────────────────────
+// Config
 
 export function useTTSConfig() {
   return useQuery({
     queryKey: ttsKeys.config,
-    queryFn: () => api.get<TTSConfigResponse>("/tts/config"),
+    queryFn: ({ signal }) => api.get<TTSConfigResponse>("/tts/config", { signal }),
     staleTime: 60_000,
   });
 }
@@ -149,10 +146,17 @@ export function useEffectiveAudioRequest(connectionId: string, enabled: boolean)
 export function useUpdateTTSConfig() {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: ttsKeys.config,
+    scope: { id: "tts-config" },
     mutationFn: (config: TTSConfig) => api.put<void>("/tts/config", config),
-    onSuccess: () => {
+    // A read started before this write would land after it and show the old settings.
+    onMutate: () => qc.cancelQueries({ queryKey: ttsKeys.config, exact: true }),
+    onSettled: () => {
       // Playback settings feed the merged view, so it goes stale with them.
-      qc.invalidateQueries({ queryKey: ttsKeys.all });
+      // The settling write still counts here; a queued write refreshes when it settles.
+      if (qc.isMutating({ mutationKey: ttsKeys.config, exact: true }) === 1) {
+        void qc.invalidateQueries({ queryKey: ttsKeys.all });
+      }
     },
   });
 }
@@ -189,7 +193,7 @@ export function useUpdateTTSVoiceMode() {
   });
 }
 
-// ── Voices ───────────────────────────────────────
+// Voices
 
 export function useTTSVoices(source: TTSSource, scope: TTSCatalogScope, enabled: boolean) {
   return useQuery({
@@ -216,6 +220,6 @@ export function useTTSModels(source: TTSSource, scope: TTSCatalogScope, enabled:
   });
 }
 
-// ── Speak (fire-and-forget mutation used by tts-service) ─────────────────
+// Speak (fire-and-forget mutation used by tts-service)
 
 export { TTS_API_KEY_MASK };

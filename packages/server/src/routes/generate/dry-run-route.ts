@@ -51,7 +51,6 @@ import {
   roleplayHiddenWhisperMessageIds,
   latestRoleplayUserInput,
 } from "../../services/generation/roleplay-commands.js";
-import { randomUUID } from "crypto";
 import { createChatsStorage } from "../../services/storage/chats.storage.js";
 import {
   createAdvancedMemoryService,
@@ -97,7 +96,11 @@ import { createPromptsStorage } from "../../services/storage/prompts.storage.js"
 import { normalizePromptTimeZone } from "../../services/conversation/timezone.js";
 import { createCharactersStorage } from "../../services/storage/characters.storage.js";
 import { createAgentsStorage } from "../../services/storage/agents.storage.js";
-import { loadCharacterTrackerFieldsOff } from "../../services/agents/agent-tracker-context.js";
+import {
+  loadCharacterTrackerFieldsOff,
+  loadPersonaStatsFieldSettings,
+  resolveLivePromptPools,
+} from "../../services/agents/agent-tracker-context.js";
 import { createRegexScriptsStorage } from "../../services/storage/regex-scripts.storage.js";
 import { createAuthorNotePresetsStorage } from "../../services/storage/author-note-presets.storage.js";
 import {
@@ -171,6 +174,7 @@ import { applyAllSegmentEdits } from "../../services/game/segment-edits.js";
 import { applyRegexScriptsToPromptMessages } from "../../services/regex/regex-application.js";
 import { sendSseEvent, startSseReply } from "./sse.js";
 import {
+  keepsHistoryCacheBoundary,
   postProcessMessages,
   buildGenerationGuideInstruction,
   capSummarizedHistory,
@@ -205,6 +209,7 @@ import {
 import { buildGenerationPromptPresetCandidates, type PromptPresetCandidateSource } from "./prompt-preset-selection.js";
 import {
   appendSentMediaNotes,
+  appendUserMediaNotes,
   isSentVideoAttachment,
   CONVERSATION_NO_REPEAT_INSTRUCTION,
   conversationPromptHistoryContent,
@@ -231,7 +236,7 @@ import {
   readChatModelOverride,
   resolveChatConnectionOrFallback,
 } from "../../services/generation/connection-resolution.js";
-import { visionCaptionSettings } from "../../services/generation/job-fallback.js";
+import { readJobFallback, visionCaptionSettings } from "../../services/generation/job-fallback.js";
 import { readFeatureModelConnections } from "../../services/storage/feature-model-connections.js";
 import {
   DISABLED_IMAGE_CAPTIONING,
@@ -300,6 +305,7 @@ function formatTrackersContextBlock(args: {
   chatEnableAgents: boolean;
   activeAgentIds: string[];
   characterFieldsOff: readonly CharacterTrackerField[];
+  personaFieldSettings: Awaited<ReturnType<typeof loadPersonaStatsFieldSettings>>;
 }): string | null {
   return buildCommittedTrackerContextBlock({
     chatEnableAgents: args.chatEnableAgents,
@@ -309,6 +315,7 @@ function formatTrackersContextBlock(args: {
     chatMetadata: args.chatMeta,
     wrapFormat: args.wrapFormat,
     characterFieldsOff: args.characterFieldsOff,
+    personaFieldSettings: args.personaFieldSettings,
   });
 }
 
@@ -333,12 +340,14 @@ function wrapConversationHistoryAndLastMessageInPlace(
           c.includes("<last_message>") ||
           c.includes("</last_message>") ||
           c.includes("<chat_history>") ||
-          c.includes("</chat_history>")
+          c.includes("</chat_history>") ||
+          c.includes("<recent_history>")
         ) {
           return true;
         }
       } else {
-        if (c.includes("## Last Message") || c.includes("## Chat History")) return true;
+        if (c.includes("## Last Message") || c.includes("## Chat History") || c.includes("## Recent History"))
+          return true;
       }
     }
     return false;
@@ -674,7 +683,11 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     const baseUrl = resolveBaseUrl(conn);
     if (!baseUrl) return reply.status(400).send({ error: "No base URL configured for this connection" });
 
-    const chatMeta = parseExtra(chat.metadata) as Record<string, unknown>;
+    // Summary entries live in their own table (#10629).
+    const chatMeta: Record<string, unknown> = {
+      ...(parseExtra(chat.metadata) as Record<string, unknown>),
+      summaryEntries: await chats.getSummaryEntries(chat.id, chat.metadata),
+    };
     const modelAccessPolicy = resolveModelAccessPolicy({
       provider: conn.provider,
       model: conn.model,
@@ -715,6 +728,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       impersonate,
       impersonateBlockAgents: false,
     });
+    const personaFieldSettings = await loadPersonaStatsFieldSettings(createAgentsStorage(app.db));
     const supportsHiddenFromAI = chatMode === "conversation" || chatMode === "roleplay";
     let startIdx = 0;
     for (let i = allChatMessages.length - 1; i >= 0; i--) {
@@ -777,6 +791,14 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     const visibleGameStateAnchor = regenerateMessageId
       ? resolveRegenerationGameStateAnchor(scopedMessages, regenerateMessageId)
       : resolveVisibleGameStateAnchor(allChatMessages);
+    // A dry run without tracker injection sends no live values, so the cards keep theirs.
+    const { personaPoolsLive, liveCharacterPoolKeys } = await resolveLivePromptPools({
+      agentsEnabled: dryRunChatEnableAgents && resolvedInjectTrackers,
+      activeAgentIds: dryRunActiveAgentIds,
+      personaFieldSettings,
+      characterFieldsOff: await loadCharacterTrackerFieldsOff(createAgentsStorage(app.db)),
+      readSnapshot: () => loadLatestGameSnapshot(app, chatId, visibleGameStateAnchor, regenerateMessageId),
+    });
     const contextMessageLimit = chatMeta.contextMessageLimit as number | null;
     if (
       !advancedMemoryEnabled &&
@@ -910,6 +932,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       if (!isUserTurn) historyContent += describeAttachmentsForNonUserTurn(attachments);
       if (m.role === "assistant")
         historyContent = appendSentMediaNotes(historyContent, attachments, attachments, chatSpeakerNames);
+      else if (m.role === "user")
+        historyContent = appendUserMediaNotes(historyContent, attachments, personaSnapshotName);
       mappedMessages.push({
         id: typeof m.id === "string" ? m.id : null,
         role: m.role === "narrator" ? ("system" as const) : (m.role as "user" | "assistant" | "system"),
@@ -1768,6 +1792,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
               chatEnableAgents: dryRunChatEnableAgents,
               activeAgentIds: dryRunActiveAgentIds,
               characterFieldsOff: await loadCharacterTrackerFieldsOff(createAgentsStorage(app.db)),
+              personaFieldSettings,
             });
           })()
         : null;
@@ -1948,6 +1973,8 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         personaDescription,
         personaFields,
         sendPersonaPublicFace,
+        personaPoolsLive,
+        liveCharacterPoolKeys,
         personaStats: (() => {
           if (!persona?.personaStats) return undefined;
           if (typeof persona.personaStats !== "string") return persona.personaStats;
@@ -2275,6 +2302,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         chatEnableAgents: dryRunChatEnableAgents,
         activeAgentIds: dryRunActiveAgentIds,
         characterFieldsOff: await loadCharacterTrackerFieldsOff(createAgentsStorage(app.db)),
+        personaFieldSettings,
         placeSection: (agentType, content) => {
           const tokens = trackerSectionTokens.get(agentType);
           return !!tokens && replaceRuntimeAgentSection(finalMessages, tokens, content);
@@ -2353,7 +2381,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       }
     }
 
-    // ── Impersonate: same instruction block as POST /api/generate (no DB writes) ──
+    // Impersonate: same instruction block as POST /api/generate (no DB writes)
     if (impersonate) {
       const impersonateInstruction = buildImpersonateInstruction({
         customPrompt: body.impersonatePromptTemplate ?? chatMeta.impersonatePrompt,
@@ -2500,7 +2528,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
       () => resolveVisionCaptioningRuntime(imageCaptioningArgs),
     );
 
-    // ── Mirror /api/generate: normalize + fit prompt to context ──
+    // Mirror /api/generate: normalize + fit prompt to context
 
     // Collapse 3+ consecutive blank lines to save tokens
     for (const m of finalMessages) {
@@ -2513,6 +2541,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         content: string;
         contextKind?: "prompt" | "history" | "injection";
         scopedToUserRole?: boolean;
+        historyCacheBreakpoint?: boolean;
         images?: string[];
         files?: Array<{ type: string; data: string; filename?: string }>;
         providerMetadata?: Record<string, unknown>;
@@ -2523,11 +2552,24 @@ export async function registerDryRunRoute(app: FastifyInstance) {
         content: message.content,
         ...(message.contextKind ? { contextKind: message.contextKind } : {}),
         ...(message.scopedToUserRole ? { scopedToUserRole: true } : {}),
+        ...(message.historyCacheBreakpoint ? { historyCacheBreakpoint: true } : {}),
         ...(message.images?.length ? { images: message.images } : {}),
         ...(message.files?.length ? { files: message.files } : {}),
         ...(message.providerMetadata ? { providerMetadata: message.providerMetadata } : {}),
       }));
 
+    // The fallback the send path would use (Impersonate's own first, else the Main fallback), so Peek keeps the older
+    // history part's end apart exactly when the request does. A failed read only loses that, not the preview.
+    const impersonateFallbackConnection = impersonateConnectionOverride
+      ? await readFeatureModelConnections(app.db)
+          .then((features) =>
+            readJobFallback(connections, features, "impersonateFallbackConnectionId", impersonateConnectionOverride),
+          )
+          .catch(() => null)
+      : null;
+    const mainFallbackConnection =
+      impersonateFallbackConnection ?? (await connections.getFallbackForMain().catch(() => null));
+    const keepHistoryCacheBoundary = keepsHistoryCacheBoundary(conn, mainFallbackConnection);
     const prepareProviderMessages = (messages: ChatMessage[]): ChatMessage[] => {
       return postProcessMessages(
         messages,
@@ -2541,6 +2583,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
           ...chatOverrideParams,
         },
         prefillTurn.endsOnPrefill,
+        { keepHistoryCacheBoundary },
       );
     };
 
@@ -2697,7 +2740,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     // SSE streaming mode
     if (streaming) {
       const abortController = new AbortController();
-      const runId = randomUUID();
+      const runId = crypto.randomUUID();
       activeDryRuns.set(runId, { abortController, chatId });
 
       const onClose = () => {
@@ -2793,7 +2836,7 @@ export async function registerDryRunRoute(app: FastifyInstance) {
     // - Read it from the `x-dryrun-runid` response header and then call /dryRun/abort.
     const abortController = new AbortController();
     const providedRunId = typeof (body as any).runId === "string" ? ((body as any).runId as string).trim() : "";
-    const runId = providedRunId || randomUUID();
+    const runId = providedRunId || crypto.randomUUID();
     activeDryRuns.set(runId, { abortController, chatId });
 
     const onClose = () => {

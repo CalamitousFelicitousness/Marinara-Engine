@@ -19,12 +19,12 @@ import {
   FolderPlus,
   MoreHorizontal,
   Plus,
-  Search,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { librarySortOptions } from "../../lib/library-sort-options";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { SearchInput } from "./SearchInput";
 import { Select } from "./Select";
 
 /** Which panel's gradient the create button uses (`mari-panel-gradient--<tone>`). */
@@ -37,7 +37,7 @@ interface LibraryRowButton {
   onClick: () => void;
 }
 
-type ImportAction = { label: string; title: string; disabledReason?: string } & (
+type ImportAction = { label: string; title: string; disabledReason?: string; unified?: boolean } & (
   { onClick: () => void } | { accept: string; onChange: (event: ChangeEvent<HTMLInputElement>) => void }
 );
 
@@ -398,18 +398,28 @@ export function LibraryToolbar({
   const importBlocked = Boolean(importAction.disabledReason);
   const actionRowRef = useRef<HTMLDivElement>(null);
   const [moreMenu, setMoreMenu] = useState<{ x: number; y: number; keyboard: boolean } | null>(null);
+  const isUnified = importAction.unified === true;
   const actionLabels = {
     add: localizeUi("ui.librarytoolbar.add"),
-    import: localizeUi("ui.librarytoolbar.import"),
-    select: localizeUi("ui.librarytoolbar.select"),
+    import: isUnified ? localizeUi("ui.librarytoolbar.importExport") : localizeUi("ui.librarytoolbar.import"),
   };
   // The second argument only tells the fit check when to measure again: when a word changes (the language) or a
   // button comes or goes. The words themselves are read from the row.
-  const showIcons = useActionIconsFit(
-    actionRowRef,
-    [actionLabels.add, actionLabels.import, select ? actionLabels.select : ""].join("\n"),
-  );
+  const showIcons = useActionIconsFit(actionRowRef, [actionLabels.add, actionLabels.import].join("\n"));
   const moreLabel = moreActions?.label ?? localizeUi("ui.librarytoolbar.moreActions");
+  const allMoreItems: ContextMenuItem[] = [
+    ...(select
+      ? [
+          {
+            label: select.label,
+            icon: <Check size="0.75rem" />,
+            disabled: select.disabled,
+            onSelect: select.onToggle,
+          },
+        ]
+      : []),
+    ...(moreActions?.items ?? []),
+  ];
 
   return (
     <>
@@ -434,8 +444,7 @@ export function LibraryToolbar({
           </button>
         ))}
 
-      {/* Add, Import, Export and Select. Each labelled button shows a short word, and its icon while every word of
-          the row still fits beside one; Export keeps only its icon. */}
+      {/* Add and Import / Export: two equal halves aligned with the Download | Open Library row above. */}
       <div ref={actionRowRef} className="flex gap-2">
         <button
           type="button"
@@ -460,7 +469,7 @@ export function LibraryToolbar({
           aria-disabled={importBlocked || undefined}
           title={importAction.disabledReason ?? importAction.title}
         >
-          <ActionContent icon={Download} label={actionLabels.import} showIcon={showIcons} />
+          <ActionContent icon={isUnified ? ArrowUpDown : Download} label={actionLabels.import} showIcon={showIcons} />
         </button>
         {"onChange" in importAction && (
           <input
@@ -473,37 +482,17 @@ export function LibraryToolbar({
             onChange={importAction.onChange}
           />
         )}
-        {select && (
-          <button
-            type="button"
-            onClick={select.onToggle}
-            disabled={select.disabled}
-            data-library-toolbar-secondary=""
-            className={cn(SECONDARY_BUTTON, select.active && "mari-chrome-control--selected")}
-            aria-label={select.label}
-            aria-pressed={select.active}
-            title={select.title}
-          >
-            <ActionContent icon={Check} label={actionLabels.select} showIcon={showIcons} />
-          </button>
-        )}
       </div>
 
       <div className="flex gap-1.5">
-        <div className="relative min-w-0 flex-1">
-          <Search
-            size="0.8125rem"
-            className="mari-chrome-field-icon pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
-          />
-          <input
-            type="text"
-            placeholder={search.placeholder}
-            aria-label={search.placeholder}
-            value={search.value}
-            onChange={(event) => search.onChange(event.target.value)}
-            className="mari-chrome-field h-10 w-full py-0 pl-8 pr-3 text-xs md:h-9"
-          />
-        </div>
+        <SearchInput
+          value={search.value}
+          onChange={search.onChange}
+          label={search.placeholder}
+          placeholder={search.placeholder}
+          size="compact"
+          className="h-10 flex-1 md:h-9"
+        />
         {sort && (
           <div className="relative" title={localizeUi("ui.panels.agentspanel.sortOrder")}>
             {/* The sort icon below stands in for the Select's own chevron, so that one is hidden. */}
@@ -537,7 +526,7 @@ export function LibraryToolbar({
             />
           </div>
         )}
-        {moreActions && moreActions.items.length > 0 && (
+        {allMoreItems.length > 0 && (
           <>
             <button
               type="button"
@@ -545,7 +534,10 @@ export function LibraryToolbar({
                 const rect = event.currentTarget.getBoundingClientRect();
                 setMoreMenu({ x: rect.right, y: rect.bottom + 4, keyboard: event.detail === 0 });
               }}
-              className="mari-chrome-control mari-chrome-control--small h-10 w-10 shrink-0 justify-center p-0! md:h-9 md:w-9"
+              className={cn(
+                "mari-chrome-control mari-chrome-control--small h-10 w-10 shrink-0 justify-center p-0! md:h-9 md:w-9",
+                select?.active && "mari-chrome-control--selected",
+              )}
               title={moreLabel}
               aria-label={moreLabel}
               aria-haspopup="menu"
@@ -560,7 +552,7 @@ export function LibraryToolbar({
                 align="end"
                 autoFocus={moreMenu.keyboard}
                 onClose={() => setMoreMenu(null)}
-                items={moreActions.items}
+                items={allMoreItems}
               />
             )}
           </>

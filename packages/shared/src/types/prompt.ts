@@ -1,7 +1,3 @@
-// ──────────────────────────────────────────────
-// Prompt System Types
-// ──────────────────────────────────────────────
-
 import type { ThinkingTagPair } from "../utils/thinking-tags.js";
 import type { ScopedRegexMode } from "./regex.js";
 
@@ -84,6 +80,7 @@ export type MarkerType =
   | "lorebook"
   | "persona"
   | "chat_history"
+  | "recent_history"
   | "chat_summary"
   | "current_scene_summary"
   | "recalled_scenes"
@@ -114,6 +111,10 @@ export interface MarkerConfig {
   chatHistoryOptions?: {
     maxMessages?: number;
     includeSystemMessages?: boolean;
+  };
+  /** Recent History options: how many of the newest messages it takes from Chat History. */
+  recentHistoryOptions?: {
+    recentMessages?: number;
   };
   /** For agent_data markers: the agent type whose output to inject */
   agentType?: string;
@@ -199,14 +200,13 @@ export interface PromptSection {
   /** Configuration for marker sections (null for regular sections) */
   markerConfig: MarkerConfig | null;
 
-  // ── Injection ──
   injectionPosition: InjectionPosition;
   /** Depth from the bottom of chat (0 = after last message) */
   injectionDepth: number;
   /** Priority when multiple sections share the same depth */
   injectionOrder: number;
 
-  // ── Overrides ──
+  // Overrides
   /** If true, character cards cannot override this section */
   forbidOverrides: boolean;
   /** If true, this prompt block is sent without the preset's XML/Markdown wrapper (its group may still wrap it). Ignored for markers. */
@@ -361,6 +361,13 @@ export interface ChatMLMessage {
   content: string;
   /** Internal context-fitting hint: prompt data is preserved before chat history. */
   contextKind?: "prompt" | "history" | "injection";
+  /**
+   * Internal: which history marker sent this message when a preset splits it with Recent History. "past" goes at
+   * Chat History, "recent" at Recent History. Absent when the history is not split.
+   */
+  historyPart?: "past" | "recent";
+  /** Internal: ends the older history part, where the connection's history cache breakpoint goes. */
+  historyCacheBreakpoint?: boolean;
   /** Optional: name of the speaker for multi-character */
   name?: string;
   /** Internal speaker identity for group chat history role scoping. */

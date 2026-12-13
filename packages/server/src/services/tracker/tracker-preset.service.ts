@@ -43,6 +43,7 @@ import {
   type TrackerPreset,
 } from "@marinara-engine/shared";
 import { logger } from "../../lib/logger.js";
+import { isRecord } from "../../utils/large-json.js";
 import { createAppSettingsStorage } from "../storage/app-settings.storage.js";
 import { createCharactersStorage } from "../storage/characters.storage.js";
 import { createChatsStorage } from "../storage/chats.storage.js";
@@ -675,13 +676,9 @@ export interface TrackerRowState {
 
 type NamedRow = Record<string, unknown> & { name: string };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 function namedRows(value: unknown): NamedRow[] {
   return (Array.isArray(value) ? value : []).filter(
-    (row): row is NamedRow => isPlainRecord(row) && typeof row.name === "string" && !!comparableTrackerName(row.name),
+    (row): row is NamedRow => isRecord(row) && typeof row.name === "string" && !!comparableTrackerName(row.name),
   );
 }
 
@@ -748,17 +745,17 @@ export function foldManualTrackerEdit(
   if (after.presentCharacters !== undefined) {
     const previous = new Map<string, Record<string, unknown>>();
     for (const character of parseSnapshotList<unknown>(before.presentCharacters, [])) {
-      if (!isPlainRecord(character)) continue;
+      if (!isRecord(character)) continue;
       const key = characterMatchKey(character);
       if (key) previous.set(key, character);
     }
     for (const character of parseSnapshotList<unknown>(after.presentCharacters, [])) {
-      if (!isPlainRecord(character)) continue;
+      if (!isRecord(character)) continue;
       const prior = previous.get(characterMatchKey(character));
       if (!prior) continue;
       characterFields.compare(
-        isPlainRecord(prior.customFields) ? Object.keys(prior.customFields) : [],
-        isPlainRecord(character.customFields) ? Object.keys(character.customFields) : [],
+        isRecord(prior.customFields) ? Object.keys(prior.customFields) : [],
+        isRecord(character.customFields) ? Object.keys(character.customFields) : [],
         (name) => name,
       );
       characterStats.compare(namedRows(prior.stats), namedRows(character.stats), (row) => row.name);
@@ -773,7 +770,7 @@ export function foldManualTrackerEdit(
     );
   }
 
-  const afterPlayer = isPlainRecord(after.playerStats) ? after.playerStats : null;
+  const afterPlayer = isRecord(after.playerStats) ? after.playerStats : null;
   if (afterPlayer && Array.isArray(afterPlayer.customTrackerFields)) {
     const beforePlayer = parseSnapshotRecord<Record<string, unknown>>(before.playerStats);
     personaFields.compare(

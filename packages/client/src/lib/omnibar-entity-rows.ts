@@ -20,6 +20,7 @@ import type {
   CommandCenterCategoryLabels,
   CommandCenterChatModeLabels,
 } from "../components/command-center/command-center-visuals";
+import { isLanguageGenerationConnection } from "./connection-filters";
 import { readNamedRow, readString } from "./omnibar-row-readers";
 import { buildCharacterPreviewModel } from "./character-preview";
 import { parseCharacterDisplayData } from "./character-display";
@@ -60,7 +61,7 @@ export type OmnibarChatRowsInput = {
 };
 
 /**
- * Q6: a chat row's second line. The last speaker and one line of what they said when the Home
+ * A chat row's second line. The last speaker and one line of what they said when the Home
  * feed has it, so a recent chat says where it left off; otherwise its cast.
  */
 export function chatRowContextLine({
@@ -512,6 +513,29 @@ export function buildOmnibarConnectionRows({ connections, categoryLabels, t }: O
               : []),
           ],
         }),
+      },
+    ];
+  });
+}
+
+/** Language connections shared by Search's results and both settings entry points. */
+export function readOmnibarLanguageConnections(connections: readonly unknown[]) {
+  return connections.flatMap((value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const record = value as Record<string, unknown>;
+    const row = readNamedRow(record);
+    if (
+      !row ||
+      !isLanguageGenerationConnection({ provider: typeof record.provider === "string" ? record.provider : null })
+    )
+      return [];
+    return [
+      {
+        id: row.id,
+        name: row.name,
+        model: typeof record.model === "string" ? record.model : "",
+        isDefault: String(record.isDefault) === "true",
+        defaultForAgents: String(record.defaultForAgents) === "true",
       },
     ];
   });

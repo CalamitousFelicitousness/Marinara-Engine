@@ -6,9 +6,6 @@ import {
   LOREBOOK_IMAGE_MAX_BYTES,
   LOREBOOK_EXPORT_IMAGE_MAX_BYTES,
 } from "../services/lorebook/lorebook-images.js";
-// ──────────────────────────────────────────────
-// Routes: Lorebooks
-// ──────────────────────────────────────────────
 import { createAppSettingsStorage } from "../services/storage/app-settings.storage.js";
 import { DECISION_SETTINGS_KEYS } from "../services/decision/decision-default.js";
 import {
@@ -21,9 +18,9 @@ import type { FastifyInstance } from "fastify";
 import type { DB } from "../db/connection.js";
 import { eq } from "../db/file-query.js";
 import { lorebookEntries } from "../db/schema/index.js";
-import { existsSync } from "fs";
-import { mkdir, readFile, writeFile } from "fs/promises";
-import { extname, join } from "path";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { extname } from "node:path";
 import { logger } from "../lib/logger.js";
 import { validationDetails } from "../middleware/error-handler.js";
 import {
@@ -41,6 +38,7 @@ import {
   canReparentFolder,
   estimateTextTokens,
   expandLorebookIncludes,
+  exportLorebookText,
   parseLorebookDecisionActivation,
   stripMacroComments,
   type CreateLorebookEntryInput,
@@ -48,6 +46,7 @@ import {
   type Lorebook,
   type LorebookEntry,
   type LorebookFolder,
+  base64ToBytes,
 } from "@marinara-engine/shared";
 import type { ExportEnvelope } from "@marinara-engine/shared";
 import { setLorebooksEnabledSchema, type SetLorebooksEnabledResult } from "@marinara-engine/shared";
@@ -95,18 +94,21 @@ import {
   resolveMemoryRecallEmbeddingSource,
   resolvePseudoEmbeddingSource,
 } from "../services/memory-recall-embedding.js";
-import { sidecarModelService } from "../services/sidecar/sidecar-model.service.js";
+import { localModels } from "../services/sidecar/local-models.js";
 import { normalizeTimestampOverrides } from "../services/import/import-timestamps.js";
 import { DATA_DIR } from "../utils/data-dir.js";
+import { dataPath } from "../platform/data-layout.js";
 import { uniqueExportName } from "../utils/export-stream.js";
 import { extensionFromImageMime, isAllowedImageBuffer, resolveInside, toSafeExportName } from "../utils/security.js";
+import { parseImageUpload } from "../utils/image-sniffing.js";
 import { parseLibraryPageQuery } from "../utils/list-pagination.js";
 import { createSeededRandom } from "../services/lorebook/seeded-random.js";
 import { lorebookTextRoutes } from "./lorebook-text.routes.js";
 import AdmZip from "adm-zip";
 import { notFound } from "../utils/not-found.js";
+import { parseJsonRecord } from "../utils/large-json.js";
 
-const LOREBOOK_IMAGES_DIR = join(DATA_DIR, "lorebooks", "images");
+const LOREBOOK_IMAGES_DIR = dataPath(DATA_DIR, "lorebookImages");
 /** Pasted test text is capped; the scanner only looks at recent context anyway. */
 const LOREBOOK_TEST_MAX_TEXT = 200_000;
 /** Request cap for the test route: room for the capped text in any encoding, far below the upload limit. */
@@ -122,19 +124,6 @@ function parseCsvQuery(value: unknown) {
 
 type ExportFormat = "native" | "compatible";
 type EntryTransferOperation = "copy" | "move";
-
-function parseImageUpload(image: string): { buffer: Buffer; hintedExt: string } {
-  let base64 = image;
-  let hintedExt = "png";
-  if (base64.startsWith("data:")) {
-    const match = base64.match(/^data:image\/([\w.+-]+);base64,/i);
-    if (match?.[1]) {
-      hintedExt = match[1].replace("+xml", "");
-      base64 = base64.slice(base64.indexOf(",") + 1);
-    }
-  }
-  return { buffer: Buffer.from(base64, "base64"), hintedExt };
-}
 
 function getSafeLorebookImagePath(filename: string): string | null {
   if (!filename || filename.includes("..") || filename.includes("/") || filename.includes("\\")) return null;
@@ -196,21 +185,8 @@ type CachedLorebookScan = {
   totalEntries: number;
 };
 
-function parseRecord(raw: unknown): Record<string, unknown> {
-  if (!raw) return {};
-  if (typeof raw === "string") {
-    try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
-    }
-  }
-  return typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-}
-
 function normalizeCachedLorebookScan(raw: unknown): CachedLorebookScan | null {
-  const value = parseRecord(raw);
+  const value = parseJsonRecord(raw);
   if (
     !Object.prototype.hasOwnProperty.call(value, "activatedEntries") &&
     !Object.prototype.hasOwnProperty.call(value, "budgetSkippedEntries")
@@ -220,9 +196,9 @@ function normalizeCachedLorebookScan(raw: unknown): CachedLorebookScan | null {
 
   const activatedEntries = Array.isArray(value.activatedEntries)
     ? value.activatedEntries.flatMap((entry): CachedLorebookScanEntry[] => {
-        const candidate = parseRecord(entry);
+        const candidate = parseJsonRecord(entry);
         if (typeof candidate.id !== "string") return [];
-        const provider = parseRecord(candidate.providerEntry);
+        const provider = parseJsonRecord(candidate.providerEntry);
         const providerEntry: CachedLorebookScanEntry["providerEntry"] =
           provider.id === candidate.id &&
           typeof provider.lorebookId === "string" &&
@@ -272,7 +248,7 @@ function normalizeCachedLorebookScan(raw: unknown): CachedLorebookScan | null {
 
   const budgetSkippedEntries = Array.isArray(value.budgetSkippedEntries)
     ? value.budgetSkippedEntries.flatMap((entry): Array<Record<string, unknown>> => {
-        const candidate = parseRecord(entry);
+        const candidate = parseJsonRecord(entry);
         return typeof candidate.id === "string" ? [candidate] : [];
       })
     : [];
@@ -443,7 +419,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
   // Markdown / CSV import and export (/import-text, /:id/import-text, /:id/export-text).
   await app.register(lorebookTextRoutes);
 
-  // ── Lorebooks CRUD ──
+  // Lorebooks CRUD
 
   app.get("/", async (req) => {
     const query = req.query as Record<string, string>;
@@ -495,7 +471,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
       .header("Content-Type", data.slice(5, data.indexOf(";")))
       .header("Cache-Control", "private, max-age=31536000, immutable")
       .header("X-Content-Type-Options", "nosniff")
-      .send(Buffer.from(data.slice(separator + 1), "base64"));
+      .send(base64ToBytes(data.slice(separator + 1)));
   });
 
   // A reference picture that belongs to no lorebook entry: wardrobe items store the returned path in their card
@@ -617,7 +593,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     return reply.status(204).send();
   });
 
-  // ── Export ──
+  // Export
 
   app.get<{ Params: { id: string }; Querystring: { format?: ExportFormat } }>("/:id/export", async (req, reply) => {
     const lb = (await storage.getById(req.params.id)) as Record<string, unknown> | null;
@@ -650,7 +626,10 @@ export async function lorebooksRoutes(app: FastifyInstance) {
   });
 
   app.post("/export-bulk", async (req, reply) => {
-    const { ids, format = "native" } = req.body as { ids?: string[]; format?: ExportFormat };
+    const { ids, format = "native" } = req.body as {
+      ids?: string[];
+      format?: ExportFormat | "markdown" | "csv";
+    };
     if (!Array.isArray(ids) || ids.length === 0) {
       return reply.status(400).send({ error: "ids array is required" });
     }
@@ -662,6 +641,19 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     for (const id of ids) {
       const lb = (await storage.getById(id)) as Record<string, unknown> | null;
       if (!lb) continue;
+      const safeStem = toSafeExportName(String(lb.name || "lorebook"), `lorebook-${exportedCount + 1}`);
+      if (format === "markdown" || format === "csv") {
+        const entries = (await storage.listEntries(id)) as LorebookEntry[];
+        const folders = (await storage.listFolders(id)) as LorebookFolder[];
+        const text = exportLorebookText(format, { name: String(lb.name ?? ""), entries, folders });
+        const content = format === "csv" ? `\uFEFF${text}` : text;
+        zip.addFile(
+          uniqueExportName(usedNames, safeStem, format === "csv" ? "csv" : "md"),
+          Buffer.from(content, "utf-8"),
+        );
+        exportedCount++;
+        continue;
+      }
       const entries = await embedLorebookImages(
         (await storage.listEntries(id)) as Array<Record<string, unknown>>,
         exportBudget,
@@ -669,11 +661,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
       const folders = await storage.listFolders(id);
       if (format === "compatible") {
         zip.addFile(
-          uniqueExportName(
-            usedNames,
-            toSafeExportName(String(lb.name || "lorebook"), `lorebook-${exportedCount + 1}`),
-            "json",
-          ),
+          uniqueExportName(usedNames, safeStem, "json"),
           Buffer.from(JSON.stringify(buildCompatibleLorebookExport(lb, entries), null, 2), "utf-8"),
         );
         exportedCount++;
@@ -686,11 +674,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
         data: { lorebook: lb, entries, folders },
       };
       zip.addFile(
-        uniqueExportName(
-          usedNames,
-          toSafeExportName(String(lb.name || "lorebook"), `lorebook-${exportedCount + 1}`),
-          "marinara.json",
-        ),
+        uniqueExportName(usedNames, safeStem, "marinara.json"),
         Buffer.from(JSON.stringify(envelope, null, 2), "utf-8"),
       );
       exportedCount++;
@@ -700,16 +684,21 @@ export async function lorebooksRoutes(app: FastifyInstance) {
       return notFound(reply, "No lorebooks found for the provided ids");
     }
 
+    const zipPrefix =
+      format === "compatible"
+        ? "compatible"
+        : format === "markdown"
+          ? "markdown"
+          : format === "csv"
+            ? "csv"
+            : "marinara";
     return reply
       .header("Content-Type", "application/zip")
-      .header(
-        "Content-Disposition",
-        `attachment; filename="${format === "compatible" ? "compatible-lorebooks.zip" : "marinara-lorebooks.zip"}"`,
-      )
+      .header("Content-Disposition", `attachment; filename="${zipPrefix}-lorebooks.zip"`)
       .send(zip.toBuffer());
   });
 
-  // ── Entries CRUD ──
+  // Entries CRUD
 
   app.get<{ Params: { id: string }; Querystring: { sourceMessageId?: string | string[] } }>(
     "/:id/entries",
@@ -847,7 +836,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     }
   });
 
-  // ── Bulk operations ──
+  // Bulk operations
 
   app.post<{ Params: { id: string } }>("/:id/entries/bulk", async (req, reply) => {
     try {
@@ -1017,7 +1006,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     return storage.reorderEntries(req.params.id, entryIds, folderId);
   });
 
-  // ── Folders ──
+  // Folders
 
   app.get<{ Params: { id: string } }>("/:id/folders", async (req) => {
     return storage.listFolders(req.params.id);
@@ -1088,7 +1077,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     return storage.reorderFolders(req.params.id, folderIds);
   });
 
-  // ── Search ──
+  // Search
 
   app.get("/search/entries", async (req) => {
     const { q: query = "", limit } = req.query as Record<string, unknown>;
@@ -1118,13 +1107,13 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     }));
   });
 
-  // ── Active entries (for prompt injection) ──
+  // Active entries (for prompt injection)
 
   app.get("/active/entries", async () => {
     return storage.listActiveEntries();
   });
 
-  // ── Fill in {{include::...}} in a message the user is sending (#7607) ──
+  // Fill in {{include::...}} in a message the user is sending (#7607)
   // Only the includes: the client then fills in every other macro, the included entry's too, so a
   // {{random}} in the entry is rolled once and stored. Comments go first, as in resolveMacros.
 
@@ -1136,7 +1125,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     return { text: includes ? expandLorebookIncludes(stripMacroComments(text), includes) : text };
   });
 
-  // ── Scan chat for activated entries ──
+  // Scan chat for activated entries
 
   app.get<{ Params: { chatId: string } }>("/scan/:chatId", async (req) => {
     const { chatId } = req.params;
@@ -1196,11 +1185,11 @@ export async function lorebooksRoutes(app: FastifyInstance) {
       try {
         const swipes = await chatsStorage.getSwipes(latestGeneratedMessage.id);
         const activeSwipe = swipes.find((swipe: any) => swipe.index === latestGeneratedMessage.activeSwipeIndex);
-        cachedScan = normalizeCachedLorebookScan(parseRecord(activeSwipe?.extra).lorebookScan);
+        cachedScan = normalizeCachedLorebookScan(parseJsonRecord(activeSwipe?.extra).lorebookScan);
       } catch {
         cachedScan = null;
       }
-      cachedScan ??= normalizeCachedLorebookScan(parseRecord(latestGeneratedMessage.extra).lorebookScan);
+      cachedScan ??= normalizeCachedLorebookScan(parseJsonRecord(latestGeneratedMessage.extra).lorebookScan);
 
       if (cachedScan) {
         // Entries stored without text (opt-in LOREBOOK_COMPACT_STORED_SCANS) fall back to the entry's stored text.
@@ -1482,7 +1471,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     };
   });
 
-  // ── Test tool: which entries of this lorebook would fire on some text, and why ──
+  // Test tool: which entries of this lorebook would fire on some text, and why
 
   app.post<{ Params: { id: string }; Body: { text?: unknown; chatId?: unknown } }>(
     "/:id/test",
@@ -1508,7 +1497,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
         activeCharacterIds = asStringArray(chat.characterIds);
         const characterRows = await createCharactersStorage(app.db).getByIds(activeCharacterIds);
         activeCharacterTags = characterRows.flatMap((row) => {
-          const data = parseRecord(row.data);
+          const data = parseJsonRecord(row.data);
           return Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : [];
         });
         generationTriggers = resolveScanGenerationTriggers(chat.mode).filter((trigger) => trigger !== "test_scan");
@@ -1534,7 +1523,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     },
   );
 
-  // ── Activation statistics (counted during real generations) ──
+  // Activation statistics (counted during real generations)
 
   app.get<{ Params: { id: string } }>("/:id/activation-stats", async (req, reply) => {
     const lorebook = await storage.getById(req.params.id);
@@ -1546,7 +1535,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     );
   });
 
-  // ── Vector status: entries whose vectors came from a model other than the Embeddings default ──
+  // Vector status: entries whose vectors came from a model other than the Embeddings default
   // Chats that use the default skip those entries when matching by meaning, so the editor offers a re-vectorize.
   app.get<{ Params: { id: string } }>("/:id/vector-status", async (req, reply) => {
     const lorebook = await storage.getById(req.params.id);
@@ -1571,7 +1560,7 @@ export async function lorebooksRoutes(app: FastifyInstance) {
     };
   });
 
-  // ── Vectorize: generate embeddings for all entries in a lorebook ──
+  // Vectorize: generate embeddings for all entries in a lorebook
 
   app.post<{ Params: { id: string } }>("/:id/vectorize", async (req, reply) => {
     // `model` is still accepted from older clients but ignored: the server resolves it below.
@@ -1625,10 +1614,10 @@ export async function lorebooksRoutes(app: FastifyInstance) {
       : vectorizableEntries;
     if (!entries.length) return { vectorized: 0, total: allEntries.length, skipped: allEntries.length };
 
-    const sidecarProfileModel = sidecarModelService.getConfiguredModelRef() ?? LOCAL_SIDECAR_MODEL;
+    const sidecarProfileModel = localModels.chat.getConfiguredModelRef() ?? LOCAL_SIDECAR_MODEL;
     const embeddingSpaceId =
       remoteSource?.spaceId ??
-      createMemoryRecallEmbeddingSpaceId("sidecar", sidecarProfileModel, sidecarModelService.getResolvedBackend());
+      createMemoryRecallEmbeddingSpaceId("sidecar", sidecarProfileModel, localModels.chat.getResolvedBackend());
     const embedDocuments = async (batchTexts: string[]): Promise<number[][]> => {
       if (!remoteSource) {
         return getLocalSidecarProvider().embed(

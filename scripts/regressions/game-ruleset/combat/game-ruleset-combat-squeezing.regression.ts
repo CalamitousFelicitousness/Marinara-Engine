@@ -10,10 +10,10 @@
  *   - Import refusals, and the install gate.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
 import {
   applyRulesetCombatChoice,
   createRulesetEncounter,
@@ -22,7 +22,6 @@ import {
   rulesetCombatant,
   rulesetFootprint,
   rulesetReachableCells,
-  supportedCapabilityApi,
   type RulesetCombatCell,
   type RulesetDefinition,
   type RulesetEncounterState,
@@ -30,21 +29,18 @@ import {
 } from "../../../../packages/shared/src/index.js";
 import type { TacticalGrid } from "../../../../packages/shared/src/features/tactical-combat/types.js";
 
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 const dataDir = mkdtempSync(join(tmpdir(), "marinara-squeezing-"));
 process.env.DATA_DIR = dataDir;
 process.env.FILE_STORAGE_DIR = join(dataDir, "storage");
 const { getCapabilityPackageInstallIssue } =
   await import("../../../../packages/server/src/services/capability-packages/package-manager.service.js");
-const { createCombatDirector } = await import("../../../../packages/server/src/services/game/combat-director.service.js");
+const { createCombatDirector } =
+  await import("../../../../packages/server/src/services/game/combat-director.service.js");
 const { rankRulesetChoices } =
   await import("../../../../packages/server/src/services/game/ruleset-combat-director.service.js");
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 681);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   const fiveE = (squeezing = true, edit: (doc: Record<string, any>) => void = () => {}): Record<string, any> => {
     const doc = JSON.parse(fiveEText) as Record<string, any>;
     doc.sheet.live.conditions.push({ id: "squeezed", label: "Squeezed" }, { id: "amorphous", label: "Amorphous" });
@@ -341,8 +337,7 @@ try {
     assert.ok(best?.to && best.to.x >= 13, `from open ground: ${JSON.stringify(best?.to)}`);
   }
 
-  // ── A blow planned from a gap is reached from as much of it as fits there (cloud AI fights
-  //    2026-10-25: a Draft Horse walked up to strike beside the water, squeezed on arriving, could not
+  // ── A blow planned from a gap is reached from as much of it as fits there (a Draft Horse walked up to strike beside the water, squeezed on arriving, could not
   //    reach, and readied instead) ──
   {
     const definition = parsed(fiveE());

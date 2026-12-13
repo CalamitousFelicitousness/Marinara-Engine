@@ -1,10 +1,8 @@
-// ──────────────────────────────────────────────
-// Bubble message layout (Messenger-style)
-// ──────────────────────────────────────────────
 import type { ReactNode } from "react";
 import { User } from "lucide-react";
 import { normalizeTextForMatch, splitGroupedSegmentDisplayLines } from "@marinara-engine/shared";
 import { cn } from "../../lib/utils";
+import { nameColorStyle } from "../../lib/inline-name-colors";
 import { PendingTypingDots } from "./PendingTypingDots";
 import {
   MESSAGE_SELECTION_CHECKBOX_CLASS,
@@ -19,7 +17,6 @@ import {
   ConversationMessageTranslation,
   ConversationMessageName,
   diceRollReplacesMessageContent,
-  nameColorStyle,
   formatTimestamp,
   type MessageRenderContext,
 } from "./ConversationMessageShared";
@@ -83,6 +80,9 @@ export function ConversationMessageBubble({
     bubbleCornerClass,
     shouldHideUserAvatar,
   } = ctx;
+  // A message that is only media (a selfie or video sent without text) shows the media without an empty bubble.
+  const mediaOnly =
+    !isStreaming && !renderedContent.trim() && !extra.diceRollResult && (extra.attachments?.length ?? 0) > 0;
 
   return (
     <>
@@ -179,10 +179,11 @@ export function ConversationMessageBubble({
           )}
         </div>
 
-        {/* Body column — header + bubble + attachments (no swipes) */}
+        {/* Body column — header + bubble + attachments (no swipes). Both sides share the grouped reply's cap
+            (ConversationMessageGrouped), set by `.mari-conversation-bubble-cap` in globals.css. */}
         <div
           className={cn(
-            "mari-message-body min-w-0 flex max-w-[72%] flex-initial flex-col",
+            "mari-message-body mari-conversation-bubble-cap min-w-0 flex flex-initial flex-col",
             isUser ? "items-end" : "items-start",
           )}
         >
@@ -285,7 +286,7 @@ export function ConversationMessageBubble({
                 ));
               })}
             </div>
-          ) : (
+          ) : mediaOnly ? null : (
             <div
               className={cn(
                 "mari-message-content mari-chat-style-text text-[0.9375rem] leading-relaxed break-words whitespace-pre-wrap",

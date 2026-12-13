@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Message marks: bookmark, pin to context, private note
-// ──────────────────────────────────────────────
 import {
   MAX_BOOKMARK_LABEL_LENGTH,
   MAX_PINNED_CONTEXT_MESSAGES,
@@ -120,6 +117,7 @@ export function MessageMarksAction({
         className={cn(marks.any && ACTIVE_ICON_CLASS)}
         ariaPressed={open}
         stopPropagation={stopPropagation}
+        hasPopup
       />
       {open &&
         createPortal(

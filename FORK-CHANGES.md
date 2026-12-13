@@ -242,7 +242,7 @@ A second start against the same data directory failed with `StorageWriterLeaseEr
 start now asks the lease holder to shut down:
 
 - `StorageWriterLeaseError.holderPid` names the holder when it is a live process on this host
-  (`packages/server/src/db/file-backed-store.ts`, which also exports `pidDefinitelyExited`).
+  (`packages/server/src/platform/writer-lease.ts`, which also exports `pidDefinitelyExited`).
 - `POST /api/admin/shutdown` in `packages/server/src/routes/admin.routes.ts` is loopback-only,
   requires `{ confirm: true, pid }` naming the server's own PID, and exits 0 through the same
   graceful close and deadline as Restart.
@@ -320,8 +320,9 @@ instance needs `PROVIDER_LOCAL_URLS_ENABLED`, which is on by default. SearXNG an
 with an HTML 403 when `json` is missing from `search.formats`, so the status is checked before the
 content type and the error names that setting.
 
-Upstream-owned files touched: `config/runtime-config.ts` (the settings file, with the atomic write
-pulled out of `saveRequestTimeoutSettings` into `writeSettingsFile`), `services/tools/tool-executor.ts`
+Upstream-owned files touched: `platform/env.ts` (the settings file, with the atomic write pulled out
+of `saveRequestTimeoutSettings` into `writeSettingsFile`; only `runtime-config.ts` may import
+`env.ts`, so the three public functions are re-exported there), `services/tools/tool-executor.ts`
 (`runWebSearch()` and one function per engine), `routes/admin.routes.ts`, `lib/connection-jobs.ts`
 and `ConnectionDefaults.tsx`. The card (`settings/WebSearchSettings.tsx`), its hooks and the shared
 schema are fork-owned. Covered by `scripts/regressions/agents/web-search-searxng.regression.ts`.
@@ -363,7 +364,9 @@ other settings.
 
 Eleven upstream tests (twelve desktop runs) exercise the window. `e2e/fork-excluded-tests.ts` lists
 their titles, and `playwright.config.ts`, an upstream file, passes them to `grepInvert` anchored to
-the desktop projects. `e2e/tracker-panel-only.e2e.ts` covers the dice instead and fails with the
+the desktop projects. A project's `grepInvert` replaces the top-level one, so upstream's phone
+projects carry the list beside their `@desktop-only` filter, joined into one `RegExp` because
+upstream's `tooling/playwright-config` lane reads that filter as a single pattern. `e2e/tracker-panel-only.e2e.ts` covers the dice instead and fails with the
 gate open.
 
 ### Client builds skip the type check and size their own heap
@@ -376,9 +379,10 @@ a heap: 2048 MiB, or half of device (or container) memory but never under 1536 M
 `-percentage` forms) and the container limit come from upstream #7786.
 
 Upstream type-checks in every client build and gives desktop builds 3072 MiB through
-`resolveDesktopClientBuildHeapMb`, which the fork drops: without `tsc` the build needs only Vite's
-heap, and that function keeps Node's default whenever half of memory does not exceed it, with no
-1536 MiB floor. The client tsconfig has
+`resolveDesktopClientBuildHeapMb`, which the client build does not use: without `tsc` the build needs
+only Vite's heap, and that function keeps Node's default whenever half of memory does not exceed it,
+with no 1536 MiB floor. The function stays in `build-heap.mjs`, as upstream's, for the server build's
+`tsc` (#10634), which runs out at 1984 MiB; `packages/server/scripts/build.mjs` is upstream's file. The client tsconfig has
 `noEmit`, so in a launcher or in-app-updater build the check produces nothing, yet a full
 `tsc -b --force` runs out of memory at 2048 MiB and passes at 2560. Node's default limit is about
 2 GiB on an 8 GB machine, so `start.sh` failed with `JavaScript heap out of memory` while rebuilding
@@ -562,6 +566,14 @@ format 12), so `name-conflicts.ts` matches each kind against its own library,
 and both importers treat an overwrite target in the other library as absent and
 create instead. `characters/import-name-conflicts` pins the separation.
 
+Persona cards also arrive through the character card routes
+(`/st-character/inspect` and `/st-character/batch` with `?library=persona`,
+upstream #10439). Inspect reports the conflict kind from that `library`, and
+`importCharacterBuffer` overwrites a target only in the import's own library; a
+persona Replace writes through `overwritePersonaCard`, sharing the card merge with
+the character path through `cardUpdateWrite`. Without the library check a persona
+named like a character offered Replace and overwrote the character.
+
 A persona overwrite runs inside upstream's wardrobe-picture rollback (cd49cea5fa) in
 `importPersona`. That catch deletes only the files the import wrote, under fresh ids,
 never pictures the persona being replaced still uses.
@@ -610,7 +622,7 @@ paths. Upstream's `profile-import-asset-security` lane covers only the flat
 The validator fix itself is upstream's (#5587). This fork shipped an equivalent
 fix independently in `011468e1a` and dropped it at the 2026-08-29 sync for
 upstream's, which scopes the exemption to `game-assets/` rather than any
-`*/.native`. That narrower scope is complete: `db/seed-game-assets.ts:78` is the
+`*/.native`. That narrower scope is complete: `platform/seed-game-assets.ts` is the
 only writer and it recurses from `GAME_ASSETS_DIR` only, so no marker reaches
 the top-level `sprites/` root the fork's version also allowed. Do not re-add the
 broader match.
@@ -1756,6 +1768,67 @@ and on the server `routes/chats.routes.ts`, `routes/chat-insights.routes.ts`,
 `scripts/regressions/chat-global-search.regression.ts`.
 
 Covered by `chat/chat-branch-promote`, `chat/chat-branch-preview` and `chat-global-search`.
+
+### Sync with upstream, 2026-12-13
+
+568 upstream commits, merge base `df475515be`, through `de8c0d4ca7`. v2.5.3 on both sides; storage
+format 12 to 13 (chat summary entries in their own table, #10640; no fork writer returns them). 181
+overlapping files, 58 conflicts. Upstream moved logic out of route files and into `platform/`, so most
+fork patches followed their code into files no conflict pointed at.
+
+- **Moved with upstream's refactors.** `author_note_presets` and `tracker_presets` register in
+  `db/file-table-rows.ts` (#10730); without them every generation throws `Unsupported table`, and only
+  `launcher/format-guard` notices. `holderPid` and `pidDefinitelyExited` live in
+  `platform/writer-lease.ts` (#10695), the web search settings file in `platform/env.ts` (#10684),
+  `TTS_SOURCE_IDS` in `services/backup/profile-rows.ts` (#10736), and the audio test and model-list
+  branches in `services/connections/connection-tests.ts` (which takes `db`) and the `/:id/models`
+  route (#10742).
+- **Retired names.** `game.routes.ts` reads `trimmedStringOrNull` (#10661) and the NanoGPT music poll
+  uses `sleep` (#10653). `services/tts/tts-endpoints.ts` re-exports upstream's `isNanoGptBaseUrl`,
+  `openAiVoiceUrl` and header helpers, so upstream's host check applies to the fork's TTS paths.
+- **Saves report failure.** `ConnectionDefaults.tsx` returns `setRole(...)`, so the picker's "now uses"
+  toast waits on the save (ad1655636a); `BuiltinTtsDetail.tsx` awaits `onChange` the same way.
+  `use-tts.ts` takes #10553's queued `/tts/config` writes without the optimistic Voice job write.
+- **Message actions (5767ae4d6d).** Upstream's pinned bar and More menu render inside the fork's
+  extracted bars. Regenerate keeps the multiswipe gesture, Attach is a More action (`attach` in
+  `message-action-pins.ts`, unpinned by default) picked through `lib/pick-files.ts`, the voice item
+  opens takes through `MessageAudioMenuWindowButton`, and the chunk counter renders outside the bar.
+  Tap-to-reveal (#10589) stays off while a message speaks.
+- **Trackers.** `use-stat-icons.ts` keeps upstream's persona pools key (ed105fbb5e) inside the fork's
+  memoized lookup.
+- **Voice job.** Upstream's "Choose a model" shows in `VoiceJobSettings` only while speech is off, and
+  its four Voice job e2e tests drive the fork's per-connection surface.
+- **Gates.** `node-imports:check` and `helper-copies:check` run in `pnpm check` beside
+  `dev-ports:check`; the fork's six private `isRecord` copies import the shared helper.
+- **Kept out.** `settings-registry.ts` keeps the `tracker-replace-hud-icons` deletion, and 29 catalog
+  keys the fork deleted stay deleted although upstream reworded them. `connections-panel-controls` is
+  gone upstream (#10619), so no lane pins audio's Max requests per minute.
+- **Restored.** The job labels read "Voice" and "Dictation", as upstream made them in 631659a34d. An
+  earlier sync kept the old "Voice (Text to Speech)" and "Dictation (Speech to Text)" in `en.json`, so
+  the settings dialogs carried names upstream's specs never look for.
+- **Multiswipe spec.** `e2e/multi-swipe.e2e.ts` seeds the store through `seedUIState` and
+  `isolateSyncedUISettings`. Its hand-written v95 blob missed the fixture's defaults, so the chat window
+  introduction covered the composer on fresh data, and a sibling spec's synced settings replaced the
+  seeded candidate count.
+- **Excluded.** Upstream's `a narrow Connections page keeps Connections pinned...` (186a341294) opens
+  the "On this device" PocketTTS row the fork removed, so it joins `REPLACED_DESIGN_TESTS`.
+- **Lanes.** `group-prompts` and `speaker-tag-grammar` expect `<speaker name="...">`,
+  `profile-import-native-marker` imports from `platform/profile-import-staging.ts`, and
+  `characters/import-name-conflicts` covers persona Replace. Upstream's `chat/chat-profile-bulk-apply`
+  seeds temperature as `chatParameterOverrides`. `localization-key-literals` reads a literal that
+  prefixes catalog keys as a key builder (`KEY` in upstream's `composer-command-forms.ts`).
+- **Tracker line height.** The persona stats field editor in `PersonaInventoryPanel.tsx`
+  (ed105fbb5e) takes the tracker font scale and a unitless line height, as
+  `roleplay/tracker-line-height-scale` requires of every tracker surface.
+
+Patches in upstream files from this sync: `file-table-rows.ts`, `writer-lease.ts`, `env.ts`,
+`runtime-config.ts`, `profile-rows.ts`, `connection-tests.ts`, `connections.routes.ts`,
+`generate-route-utils.ts`, `game.routes.ts`, `generative-audio-providers.ts`, `speaker-segments.ts`,
+`markdown-code.ts`, `message-action-pins.ts`, `ConnectionDefaults.tsx`, `BuiltinTtsDetail.tsx`,
+`ChatMessage.tsx`, `ConversationMessageActions.tsx`, `ConversationMessageGrouped.tsx`,
+`MessageActionButton.tsx`, `use-stat-icons.ts`, `PersonaInventoryPanel.tsx`, `build-heap.mjs`,
+`playwright.config.ts`, and the lanes `group-prompts`, `chat-profile-bulk-apply`, `settings-grouping`,
+`add-connection-voice`. `multi-swipe.e2e.ts` is the fork's own.
 
 ### Sync with upstream, 2026-12-07
 
@@ -3071,8 +3144,10 @@ Behaviour worth knowing:
 
 Patches to upstream files, all of which a merge can revert silently:
 
-- `packages/server/src/services/llm/base-provider.ts`: `deepMergeRequestBody`, `isPlainRecord` and
-  `isUnsafeRequestBodyKey` move to `lib/request-body-merge.ts` and are imported back. A prototype
+- `packages/server/src/services/llm/base-provider.ts`: `deepMergeRequestBody` and
+  `isUnsafeRequestBodyKey` move to `lib/request-body-merge.ts` and are imported back. The file keeps
+  upstream's private `isPlainRecord`, which `scripts/helper-copies.txt` lists; the extracted module
+  re-exports the shared `isRecord` under that name. A prototype
   pollution guard that exists twice is one that eventually disagrees with itself. **On a conflict take
   upstream verbatim and re-express any change it makes to the merge inside the extracted module.**
 - `packages/server/src/services/llm/rate-limit-aware-provider.ts`: the pacing cursor, `abortableDelay`
@@ -3143,14 +3218,19 @@ Details worth keeping:
   it. Searching for the closer restores the original early exit.
 - **A name containing a double quote is now representable**, because `formatSpeakerTag` switches to
   single quotes and the readers accept either.
-- Both prompt sites build the instruction from `formatSpeakerTag`, so the text can no longer drift
-  from what the app parses. The preview still adds its `Available characters` clause, which live
-  generation still omits.
+- Both prompt sites call `groupSpeakerInstruction` (`generate-route-utils.ts`, upstream #10594),
+  which builds the text from `formatSpeakerTag`, so it can no longer drift from what the app parses.
+  Live generation and the preview both name the available characters.
+- Upstream's `splitRoleplaySpeakerParts` (`speaker-segments.ts`) compiles its pattern from
+  `speakerOpenTagRegex` and `speakerCloseTagRegex`, and `createSpeakerPartSplitter`
+  (`lib/markdown-code.ts`) prefilters case-insensitively, so a `<speaker name="...">` reply splits
+  and colours like the bare spelling. `roleplay/grouped-speaker-segments` pins it.
 
 Patches to upstream-edited files, all of them replacing a private copy of the grammar with the
 shared one: `generate.routes.ts`, `chats.routes.ts`, `generate-route-utils.ts`, `game.routes.ts`,
 `ChatMessage.tsx`, `ConversationView.tsx`, `GameSurface.tsx`, `tts-dialogue.ts`,
-`speaker-segments.ts`, and three assertions in `code-scanning-content-parsing.regression.ts` that
+`speaker-segments.ts`, `markdown-code.ts`, the `group-prompts` lane's example tag, and three
+assertions in `code-scanning-content-parsing.regression.ts` that
 pinned the decoder's old output.
 
 ### Character cards collapse to a header

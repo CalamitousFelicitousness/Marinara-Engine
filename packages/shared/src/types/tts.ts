@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// TTS Types
-// ──────────────────────────────────────────────
 import { z } from "zod";
 import { AUDIO_PURPOSES, type AudioPurpose } from "../constants/audio-purposes.js";
 import { TTS_SOURCE_IDS, type TTSSourceId } from "../constants/tts-sources.js";
@@ -523,7 +520,7 @@ export interface TTSEffectiveConfigResponse {
   speechEnabled: boolean;
 }
 
-// ── Speech to text ──────────────────────────────
+// Speech to text
 
 /** App-settings key for the speech-to-text server that Calls can use instead of Local Whisper. */
 export const SPEECH_TO_TEXT_SETTINGS_KEY = "speech-to-text";

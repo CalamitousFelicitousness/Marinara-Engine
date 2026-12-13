@@ -1,5 +1,5 @@
 /**
- * Ruleset combat, slice C5d (#6707): contests, driven with scripted dice.
+ * Ruleset combat (#6707): contests, driven with scripted dice.
  *
  * What is pinned here:
  *   - Both sides throw the fight's own attack dice and add the best check they may use; the higher
@@ -33,7 +33,6 @@ import {
   rulesetContestChance,
   rulesetOptionTargets,
   rulesetSheetBuildSchema,
-  supportedCapabilityApi,
   type RulesetCombatChoice,
   type RulesetCombatEvent,
   type RulesetCombatRoller,
@@ -44,6 +43,7 @@ import {
   type TacticalGrid,
   type TacticalTerrain,
 } from "../../../../packages/shared/src/index.js";
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 
 const dataDir = mkdtempSync(join(tmpdir(), "marinara-ruleset-contests-"));
 const previousDataDir = process.env.DATA_DIR;
@@ -64,8 +64,10 @@ try {
 
   const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
   const emberText = read("../../../../docs/examples/rulesets/ember-roads.json");
-  const fiveEText = read("../../../../docs/development/ruleset-5e-2014.example.json");
-  const english = JSON.parse(read("../../../../packages/client/src/localization/locales/en.json")) as Record<string, string>;
+  const english = JSON.parse(read("../../../../packages/client/src/localization/locales/en.json")) as Record<
+    string,
+    string
+  >;
 
   const parsedOrThrow = (document: unknown, what: string): RulesetDefinition => {
     const parsed = parseRulesetDefinition(document);
@@ -486,7 +488,7 @@ try {
     });
     assert.deepEqual(eventsOf(shove(crowded, 6, 6, 1, 1).events, "pushed")[0]!.to, { x: 3, y: 2 });
 
-    // Height (combat C6b): a shove up a step of two levels or more stops short of it; a shove off one is a
+    // Height: a shove up a step of two levels or more stops short of it; a shove off one is a
     // fall where it lands, by the ruleset's own falling rule (here two paces a level, a d6 for every two
     // paces of the drop, shaken after).
     const falling = parsedOrThrow(
@@ -676,7 +678,6 @@ try {
 
   // ── Every new key needs 1.43 to install ──
   {
-    assert.ok(supportedCapabilityApi.minor >= 43);
     const manifest = (minor: number) => ({
       schemaVersion: 2,
       capabilityApi: { major: 1, minor },
@@ -711,7 +712,7 @@ try {
   }
 
   // A fall in a dice-pool system is thrown as its harm is: successes against the target, never the faces
-  // added up (combat C6b). Gravewatch with a shove and falls of a d10 for every 3 yards of drop.
+  // added up. Gravewatch with a shove and falls of a d10 for every 3 yards of drop.
   {
     const doc = JSON.parse(read("../../../../docs/examples/rulesets/gravewatch.json"));
     delete doc.combat.initiative.each;

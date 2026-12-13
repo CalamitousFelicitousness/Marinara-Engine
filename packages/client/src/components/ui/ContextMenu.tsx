@@ -1,15 +1,14 @@
-// ──────────────────────────────────────────────
 // ContextMenu — small portal-rendered right-click menu
 //
 // Anchored at a point rather than an element (see `Popover` for that). Rows, keys and dismissal are shared with
 // `Popover`: `MenuItems`, `moveMenuFocus` and `useDismiss`.
-// ──────────────────────────────────────────────
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../../lib/utils";
 import { useDismiss } from "../../hooks/use-dismiss";
 import { BOTTOM_SHEET_CLASS } from "./neutral-surface-styles";
 import { MenuItems, moveMenuFocus, POPOVER_Z_INDEX, type MenuItem } from "./Popover";
+import { NARROW_TOUCH_PHONE_QUERY } from "../../hooks/use-match-media";
 
 export type ContextMenuItem = MenuItem;
 
@@ -25,6 +24,13 @@ interface ContextMenuProps {
   autoFocus?: boolean;
   /** "end" puts the menu's right edge at x, so a button near the right edge opens it leftward. */
   align?: "start" | "end";
+  /** "above" puts the menu's bottom edge at y, for an opener near the bottom such as a footer button. */
+  side?: "below" | "above";
+  /** Its stacking layer. Defaults to the popover layer; a menu opened inside Prof. Mari's omnibar passes one above it. */
+  zIndex?: number | string;
+  /** The press outside that closes it goes no further, so it never also opens the row under it. A layer over the page
+   *  can't do this alone: a touch closes the menu on lift, and its click then lands on whatever is under the finger. */
+  catchOutside?: boolean;
 }
 
 // The button under the last left press, so a menu knows which button opened it.
@@ -56,30 +62,40 @@ export function ContextMenu({
   destructiveTone = "destructive",
   autoFocus = false,
   align = "start",
+  side = "below",
+  zIndex = POPOVER_Z_INDEX,
+  catchOutside = false,
 }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement | null>(null);
   const opener = useRef(lastPressedButton);
   const [pos, setPos] = useState({ left: x, top: y });
   // On a touch phone the menu is an action sheet: rows a thumb can hit, no hunting near the finger.
-  const [sheet] = useState(() => window.matchMedia("(max-width: 639px) and (pointer: coarse)").matches);
+  const [sheet] = useState(() => window.matchMedia(NARROW_TOUCH_PHONE_QUERY).matches);
 
   // Escape, a press outside, back, and a press on the opener (which only closes).
-  useDismiss(ref, true, onClose, { openerRef: opener });
+  useDismiss(ref, true, onClose, { openerRef: opener, swallowOutsideClick: catchOutside });
 
   // Flip / clamp the menu so it always stays inside the viewport. A layout effect, so it never paints at the
   // unadjusted spot first.
+  // It places again when its size changes (items that load late), so a menu above its opener never grows over it.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    let left = align === "end" ? x - rect.width : x;
-    let top = y;
-    if (left + rect.width > window.innerWidth - 4) left = window.innerWidth - rect.width - 4;
-    if (top + rect.height > window.innerHeight - 4) top = window.innerHeight - rect.height - 4;
-    if (left < 4) left = 4;
-    if (top < 4) top = 4;
-    setPos({ left, top });
-  }, [x, y, align]);
+    const place = () => {
+      const rect = el.getBoundingClientRect();
+      let left = align === "end" ? x - rect.width : x;
+      let top = side === "above" ? y - rect.height : y;
+      if (left + rect.width > window.innerWidth - 4) left = window.innerWidth - rect.width - 4;
+      if (top + rect.height > window.innerHeight - 4) top = window.innerHeight - rect.height - 4;
+      if (left < 4) left = 4;
+      if (top < 4) top = 4;
+      setPos((old) => (old.left === left && old.top === top ? old : { left, top }));
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [x, y, align, side]);
 
   // Keyboard users land inside the menu, and return to where they were when it closes.
   useEffect(() => {
@@ -125,14 +141,14 @@ export function ContextMenu({
   return createPortal(
     <>
       {/* Catches the outside tap: the outside-press handler closes the menu and the tap lands here, not on the page. */}
-      {sheet && <div aria-hidden="true" className="fixed inset-0 bg-black/55" style={{ zIndex: POPOVER_Z_INDEX }} />}
+      {sheet && <div aria-hidden="true" data-layer-backdrop className="fixed inset-0 bg-black/55" style={{ zIndex }} />}
       <div
         ref={ref}
         role="menu"
         style={
           sheet
-            ? { position: "fixed", left: 0, right: 0, bottom: 0, zIndex: POPOVER_Z_INDEX }
-            : { position: "fixed", left: pos.left, top: pos.top, zIndex: POPOVER_Z_INDEX }
+            ? { position: "fixed", left: 0, right: 0, bottom: 0, zIndex }
+            : { position: "fixed", left: pos.left, top: pos.top, zIndex }
         }
         className={
           sheet

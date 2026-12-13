@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // TTS Configuration Card (Connections Panel)
-// ──────────────────────────────────────────────
 import { useState, useEffect, useMemo, useRef } from "react";
 import { Volume2, Check, Loader2, Play, Square, ChevronDown, ChevronUp, Download, Trash2 } from "lucide-react";
 import { cn } from "../../../lib/utils";
@@ -31,7 +29,7 @@ import { useTranslation as useUiTranslation } from "react-i18next";
 import { INPUT_CLS } from "../../connections/audio/voice-controls";
 import { AudioConnectionPicker } from "../../connections/audio/AudioConnectionPicker";
 
-// ── Sub-components ───────────────────────────────
+// Sub-components
 
 function FieldRow({ label, help, children }: { label: string; help?: string; children: React.ReactNode }) {
   return (
@@ -110,7 +108,7 @@ function ToggleRow({ label, checked, onChange }: { label: string; checked: boole
   return <SettingsCheckbox label={label} checked={checked} onChange={onChange} align="between" />;
 }
 
-// ── Main card ─────────────────────────────────────
+// Main card
 
 export function TTSConfigCard({ defaultExpanded = false }: { defaultExpanded?: boolean } = {}) {
   const { t: localizeUi } = useUiTranslation();
@@ -393,7 +391,7 @@ export function TTSConfigCard({ defaultExpanded = false }: { defaultExpanded?: b
         expanded && "border-sky-400/30",
       )}
     >
-      {/* ── Header ── */}
+      {/* Header */}
       <div className="flex items-center gap-2.5">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-blue-500 text-white shadow-sm">
           <Volume2 size="1rem" />
@@ -442,7 +440,7 @@ export function TTSConfigCard({ defaultExpanded = false }: { defaultExpanded?: b
         </div>
       </div>
 
-      {/* ── Expanded body ── */}
+      {/* Expanded body */}
       {expanded && (
         <div className="mt-3 space-y-4 border-t border-sky-400/10 pt-3">
           {/* Which saved engine speaks. Its settings live on the connection. */}

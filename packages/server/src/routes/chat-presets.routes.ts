@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Routes: Chat settings profiles (legacy route/storage names use "chat preset")
-// ──────────────────────────────────────────────
 import type { FastifyInstance } from "fastify";
 import { toSafeExportName } from "../utils/security.js";
 import {
@@ -84,7 +82,7 @@ export async function chatPresetsRoutes(app: FastifyInstance) {
   // Make sure system defaults exist before serving any request.
   await storage.ensureDefaults();
 
-  // ── List / Get ──
+  // List / Get
 
   app.get("/", async (req) => {
     const query = req.query as { mode?: string };
@@ -107,7 +105,7 @@ export async function chatPresetsRoutes(app: FastifyInstance) {
     return maskPresetSecrets(preset);
   });
 
-  // ── Create / Update ──
+  // Create / Update
 
   app.post<{ Querystring: { fromChatId?: string } }>("/", async (req) => {
     const input = createChatPresetSchema.parse(req.body);
@@ -168,20 +166,31 @@ export async function chatPresetsRoutes(app: FastifyInstance) {
     if (preset.mode !== chat.mode) {
       return reply.status(409).send({ error: "Settings profile mode does not match chat mode" });
     }
-    const body = (req.body ?? {}) as { connectionId?: unknown; keepPersona?: unknown };
+    const body = (req.body ?? {}) as {
+      connectionId?: unknown;
+      keepPersona?: unknown;
+      keepModel?: unknown;
+      keepPromptPreset?: unknown;
+    };
     const connectionId =
       typeof body.connectionId === "string" ? body.connectionId : body.connectionId === null ? null : undefined;
     const keepPersona = body.keepPersona === true;
     // The profile's persona switches who the user plays the way Chat Settings does. applyToChat skips a card that
     // no longer exists (or, in a Game, one moved to Characters), so only a card it applies is a change. The card is
-    // filed by its library, like applyToChat does (#10015, D5).
+    // filed by its library, like applyToChat does (#10015).
     const personaId = keepPersona ? null : preset.settings.personaId;
     const profileCard = personaId ? await createCharactersStorage(app.db).getById(personaId) : null;
     const announceIdentityChange =
       profileCard && (chat.mode !== "game" || profileCard.library === "persona")
         ? await prepareChatIdentityChange(app, chat, chatPlayerFields(profileCard))
         : null;
-    const updated = await storage.applyToChat(req.params.id, req.params.chatId, { connectionId, keepPersona });
+    // The chats list's bulk apply keeps each chat's own Model and prompt preset unless asked to switch them (#10603).
+    const updated = await storage.applyToChat(req.params.id, req.params.chatId, {
+      connectionId,
+      keepPersona,
+      keepModel: body.keepModel === true,
+      keepPromptPreset: body.keepPromptPreset === true,
+    });
     if (!updated) return notFound(reply, "Settings profile or chat not found");
     await announceIdentityChange?.();
     return maskChatRowSecrets(updated);
@@ -201,7 +210,7 @@ export async function chatPresetsRoutes(app: FastifyInstance) {
     return { updated: chatIds.length, chatIds, failed };
   });
 
-  // ── Delete ──
+  // Delete
 
   app.delete<{ Params: { id: string } }>("/:id", async (req, reply) => {
     const removed = await storage.remove(req.params.id);
@@ -213,7 +222,7 @@ export async function chatPresetsRoutes(app: FastifyInstance) {
     return reply.status(204).send();
   });
 
-  // ── Export ──
+  // Export
 
   app.get<{ Params: { id: string } }>("/:id/export", async (req, reply) => {
     const preset = await storage.getById(req.params.id);
@@ -238,7 +247,7 @@ export async function chatPresetsRoutes(app: FastifyInstance) {
       .send(envelope);
   });
 
-  // ── Import ──
+  // Import
 
   app.post("/import", async (req, reply) => {
     const body = req.body as Partial<ExportEnvelope<ChatSettingsProfileExportPayload>> | null;

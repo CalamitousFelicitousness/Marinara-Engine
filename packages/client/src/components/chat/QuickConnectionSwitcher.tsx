@@ -1,12 +1,10 @@
-// ──────────────────────────────────────────────
 // Quick Connection Switcher — the composer chip shows the model the chat
 // runs (its maker, and whether it follows Main or is this chat's own pick);
 // it opens the shared two-pane chooser. A pick applies to this chat only.
-// ──────────────────────────────────────────────
 import { openAddConnection } from "../../lib/add-connection";
 import { useState, useRef, useCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
-import { Dices, Link, X } from "lucide-react";
+import { Link, X } from "lucide-react";
 import { useUpdateChat, useChat } from "../../hooks/use-chats";
 import { useChatStore } from "../../stores/chat.store";
 import { useDismiss } from "../../hooks/use-dismiss";
@@ -182,26 +180,6 @@ export function QuickConnectionSwitcher({
               </h2>
               <button
                 type="button"
-                data-switcher-shuffle
-                onClick={handleToggleRandom}
-                aria-pressed={isRandom}
-                aria-label={localizeUi("connections.switcher.shuffle")}
-                title={localizeUi(
-                  isRandom
-                    ? "ui.chat.quickconnectionswitcher.randomPoolActiveClickToDisable"
-                    : "ui.chat.quickconnectionswitcher.useRandomConnectionFromPool",
-                )}
-                className={cn(
-                  "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg outline-none transition-colors hover:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-foreground/25 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11",
-                  isRandom
-                    ? "text-[var(--marinara-chat-chrome-accent)]"
-                    : "text-foreground/55 hover:text-foreground/80",
-                )}
-              >
-                <Dices size="1rem" aria-hidden />
-              </button>
-              <button
-                type="button"
                 onClick={close}
                 aria-label={localizeUi("common.close")}
                 className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-foreground/55 outline-none transition-colors hover:bg-foreground/10 hover:text-foreground/80 focus-visible:ring-1 focus-visible:ring-foreground/25 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
@@ -210,12 +188,13 @@ export function QuickConnectionSwitcher({
               </button>
             </div>
             <ConnectionSwitcherBody
+              rememberAs="chat"
               onAdd={() => openAddConnection({ job: "main" })}
               current={chatPick.current}
               onApply={chatPick.apply}
               onDone={close}
               showLocalModel={chatMode !== "game" && import.meta.env.VITE_MARINARA_LITE !== "true"}
-              shuffle={{ active: isRandom }}
+              shuffle={{ active: isRandom, onToggle: handleToggleRandom }}
               followDefault={{ active: chatPick.followsMain, onSelect: chatPick.useDefault }}
               listHeader={
                 contextBudget && (

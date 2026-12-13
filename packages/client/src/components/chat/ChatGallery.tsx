@@ -1,6 +1,3 @@
-// ──────────────────────────────────────────────
-// Chat Gallery — Image grid for per-chat generated images
-// ──────────────────────────────────────────────
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
@@ -46,10 +43,12 @@ import { ChatImageDeleteDialog } from "./ChatImageDeleteDialog";
 import { ChatImagePreview } from "./ChatImagePreview";
 import { useGalleryStore } from "../../stores/gallery.store";
 import { toast } from "sonner";
+import { toastError } from "../../lib/error-text";
 import { ImageUploadDropzone } from "../ui/ImageUploadDropzone";
 import { buildCardAssetMarkdown, dispatchCardAssetInsert } from "../../lib/card-asset-links";
 import { showConfirmDialog } from "../../lib/app-dialogs";
 import { cn, copyToClipboard } from "../../lib/utils";
+import type { ConversationSelfieRequest } from "../../lib/selfie-command-args";
 import { downloadUrlToDevice, shouldUseIosImageShare } from "../../lib/file-download";
 import {
   ChatImageLightbox,
@@ -71,7 +70,7 @@ interface ChatGalleryProps {
   illustrateAgents?: Array<{ id: string; name: string }>;
   onIllustrateWithAgent?: (agentType: string) => void | Promise<void>;
   /** Generate an on-demand Conversation selfie. */
-  onGenerateSelfie?: (characterId?: string) => void | Promise<void>;
+  onGenerateSelfie?: (request?: ConversationSelfieRequest) => void | Promise<void>;
   selfieCharacters?: Array<{ id: string; name: string }>;
   /** Run Illustrator in its background prompt mode. */
   onGenerateBackground?: () => void | Promise<void>;
@@ -392,7 +391,7 @@ export function ChatGallery({
     try {
       await illustrate();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.imageGenerationFailed"));
+      toastError(error, localizeUi("ui.chat.chatgallery.imageGenerationFailed"));
     } finally {
       setChatIllustrating(chatId, false);
     }
@@ -404,10 +403,10 @@ export function ChatGallery({
     const characterId = selfieCharacters.length > 1 ? selectedSelfieCharacterId : selfieCharacters[0]?.id;
     setChatGeneratingSelfie(chatId, true);
     try {
-      await onGenerateSelfie(characterId);
+      await onGenerateSelfie({ characterId });
       toast.success(localizeUi("ui.chat.chatgallery.selfieGenerated"));
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.selfieGenerationFailed"));
+      toastError(error, localizeUi("ui.chat.chatgallery.selfieGenerationFailed"));
     } finally {
       setChatGeneratingSelfie(chatId, false);
     }
@@ -420,9 +419,7 @@ export function ChatGallery({
     try {
       await onGenerateBackground();
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.backgroundGenerationFailed"),
-      );
+      toastError(error, localizeUi("ui.chat.chatgallery.backgroundGenerationFailed"));
     } finally {
       setChatGeneratingBackground(chatId, false);
     }
@@ -439,7 +436,7 @@ export function ChatGallery({
       await onGenerateVideo(selfieCharacters.length > 1 ? selectedSelfieCharacterId : selfieCharacters[0]?.id);
       await sceneVideosQuery.refetch();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.videoGenerationFailed"));
+      toastError(error, localizeUi("ui.chat.chatgallery.videoGenerationFailed"));
     } finally {
       setChatGeneratingVideo(chatId, false);
     }
@@ -452,9 +449,7 @@ export function ChatGallery({
     try {
       await onGenerateStoryboard();
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.storyboardGenerationFailed"),
-      );
+      toastError(error, localizeUi("ui.chat.chatgallery.storyboardGenerationFailed"));
     } finally {
       setChatGeneratingStoryboard(chatId, false);
     }
@@ -470,7 +465,7 @@ export function ChatGallery({
       await onAnimateImage(image, selfieCharacters.length > 1 ? selectedSelfieCharacterId : selfieCharacters[0]?.id);
       await sceneVideosQuery.refetch();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.videoGenerationFailed"));
+      toastError(error, localizeUi("ui.chat.chatgallery.videoGenerationFailed"));
     } finally {
       setChatGeneratingVideo(chatId, false);
     }
@@ -538,7 +533,7 @@ export function ChatGallery({
         toast.success(localizeUi("ui.chat.chatgallery.videoDeleted"));
       } catch (error) {
         if (wasPinned) pinVideo({ ...video, chatId });
-        toast.error(error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.failedToDeleteVideo"));
+        toastError(error, localizeUi("ui.chat.chatgallery.failedToDeleteVideo"));
       } finally {
         setDeletingVideoId(null);
       }
@@ -1302,10 +1297,7 @@ export function ChatGallery({
                         { name: target.name },
                       ),
                     ),
-                  onError: (error) =>
-                    toast.error(
-                      error instanceof Error ? error.message : localizeUi("ui.chat.chatgallery.couldNotAssign"),
-                    ),
+                  onError: (error) => toastError(error, localizeUi("ui.chat.chatgallery.couldNotAssign")),
                 },
               );
             },

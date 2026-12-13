@@ -18,6 +18,7 @@ import {
 } from "@marinara-engine/shared";
 import { api } from "../../../lib/api-client";
 import { randomStatColor } from "../../../lib/random-stat-color";
+import { readBlobAsDataUrl } from "../../../lib/read-file";
 import { shallowRecordEqual } from "../../../lib/shallow-record-equal";
 import { useGameStateStore } from "../../../stores/game-state.store";
 import { useUIStore } from "../../../stores/ui.store";
@@ -121,6 +122,7 @@ export function useTrackerMutations({
   activeChatId,
   customFields,
   personaStats,
+  personaPools,
   presentCharacters,
   quests,
   patchField,
@@ -132,6 +134,7 @@ export function useTrackerMutations({
   activeChatId: string | null;
   customFields: CustomTrackerField[];
   personaStats: CharacterStat[];
+  personaPools: CharacterStat[];
   presentCharacters: PresentCharacter[];
   quests: QuestProgress[];
   patchField: (field: GameStatePatchField, value: unknown) => void;
@@ -181,6 +184,10 @@ export function useTrackerMutations({
     [personaStats, readCurrentGameState],
   );
   const readCustomFields = useCallback(() => readPlayerStats()?.customTrackerFields ?? [], [readPlayerStats]);
+  const readPersonaPools = useCallback(
+    () => readCurrentGameState()?.personaPools ?? personaPools,
+    [personaPools, readCurrentGameState],
+  );
 
   const captureSnapshotTarget = useCallback((): PortraitSnapshotTarget | null => {
     const current = readCurrentGameState();
@@ -256,47 +263,40 @@ export function useTrackerMutations({
       const uploadToken = ++sharedPortraitActionSerial;
       sharedPortraitActionTokenByKey.set(actionKey, uploadToken);
 
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const dataUrl = typeof reader.result === "string" ? reader.result : "";
-        if (!dataUrl) {
-          if (sharedPortraitActionTokenByKey.get(actionKey) === uploadToken) {
-            sharedPortraitActionTokenByKey.delete(actionKey);
-          }
-          return;
-        }
-        if (sharedPortraitActionTokenByKey.get(actionKey) !== uploadToken) return;
-        if (!matchesSnapshotTarget(targetSnapshot)) return;
+      void readBlobAsDataUrl(file).then(
+        async (dataUrl) => {
+          if (sharedPortraitActionTokenByKey.get(actionKey) !== uploadToken) return;
+          if (!matchesSnapshotTarget(targetSnapshot)) return;
 
-        try {
-          const response = await api.post<{ avatarPath: string }>(`/avatars/npc/${activeChatId}`, {
-            name: character.name,
-            avatar: dataUrl,
-            ...(cardId ? { scenePortrait: true } : {}),
-          });
-          savePortraitPath(
-            actionKey,
-            characterId,
-            fallbackIndex,
-            uploadToken,
-            response.avatarPath,
-            Boolean(cardId),
-            targetSnapshot,
-          );
-        } catch {
-          // Match the original HUD widget behavior: failed avatar uploads leave tracker data unchanged.
-        } finally {
+          try {
+            const response = await api.post<{ avatarPath: string }>(`/avatars/npc/${activeChatId}`, {
+              name: character.name,
+              avatar: dataUrl,
+              ...(cardId ? { scenePortrait: true } : {}),
+            });
+            savePortraitPath(
+              actionKey,
+              characterId,
+              fallbackIndex,
+              uploadToken,
+              response.avatarPath,
+              Boolean(cardId),
+              targetSnapshot,
+            );
+          } catch {
+            // Match the original HUD widget behavior: failed avatar uploads leave tracker data unchanged.
+          } finally {
+            if (sharedPortraitActionTokenByKey.get(actionKey) === uploadToken) {
+              sharedPortraitActionTokenByKey.delete(actionKey);
+            }
+          }
+        },
+        () => {
           if (sharedPortraitActionTokenByKey.get(actionKey) === uploadToken) {
             sharedPortraitActionTokenByKey.delete(actionKey);
           }
-        }
-      };
-      reader.onerror = () => {
-        if (sharedPortraitActionTokenByKey.get(actionKey) === uploadToken) {
-          sharedPortraitActionTokenByKey.delete(actionKey);
-        }
-      };
-      reader.readAsDataURL(file);
+        },
+      );
     },
     [
       activeChatId,
@@ -544,6 +544,12 @@ export function useTrackerMutations({
     ]);
   }, [patchField, readPersonaStats]);
 
+  const updatePersonaPools = useCallback(
+    (pools: CharacterStat[]) =>
+      patchField("personaPools", reconcileListUpdate(readPersonaPools(), personaPools, pools)),
+    [patchField, personaPools, readPersonaPools],
+  );
+
   const updateCustomFields = useCallback(
     (fields: CustomTrackerField[]) =>
       patchPlayerStats("customTrackerFields", reconcileListUpdate(readCustomFields(), customFields, fields)),
@@ -565,6 +571,7 @@ export function useTrackerMutations({
     updateCharacter,
     updateCustomFields,
     updatePersonaStats,
+    updatePersonaPools,
     updateQuest,
   };
 }

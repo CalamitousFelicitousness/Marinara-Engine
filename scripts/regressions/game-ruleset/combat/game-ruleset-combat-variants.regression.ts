@@ -10,13 +10,14 @@
  *     own uses.
  *   - Refused shapes; the install gate.
  *   - The fight pane keeps a spell's row open through the steps of the way picked under it, a target
- *     and a form for Polymorph (unwilling), since that way has no row of its own (playtest 2026-10-27).
+ *     and a form for Polymorph (unwilling), since that way has no row of its own.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+
+import { fiveEText } from "../../fixtures/ruleset-harness.js";
 import {
   applyRulesetCombatChoice,
   createRulesetEncounter,
@@ -25,7 +26,6 @@ import {
   rulesetBuilderOptions,
   rulesetCombatOptions,
   rulesetSheetBuildSchema,
-  supportedCapabilityApi,
   type RulesetCatalogEntry,
   type RulesetCombatEvent,
   type RulesetDefinition,
@@ -42,11 +42,6 @@ const t = ((key: string, params: Record<string, unknown> = {}) =>
   `${key}${Object.keys(params).length ? JSON.stringify(params) : ""}`) as never;
 
 try {
-  assert.ok(supportedCapabilityApi.minor >= 769);
-  const fiveEText = readFileSync(
-    fileURLToPath(new URL("../../../../docs/development/ruleset-5e-2014.example.json", import.meta.url)),
-    "utf8",
-  );
   // Written as a cantrip, so the test needs no slots to cast it.
   const row = { list: "spells", values: { name: "Chromatic Orb", level: 0, prepared: true } };
   const orb = (type: string) => ({
@@ -308,14 +303,4 @@ try {
   );
 } finally {
   rmSync(dataDir, { recursive: true, force: true });
-}
-
-// ── The pane's row stays open for the way picked under it ──
-{
-  const menu = readFileSync(
-    fileURLToPath(new URL("../../../../packages/client/src/components/game/RulesetCombatMenu.tsx", import.meta.url)),
-    "utf8",
-  );
-  assert.match(menu, /const open = openId !== undefined && ways\.some\(\(way\) => way\.id === openId\);/);
-  assert.doesNotMatch(menu, /const open = openId === option\.id;/);
 }

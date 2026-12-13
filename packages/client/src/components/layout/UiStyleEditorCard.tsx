@@ -1,9 +1,7 @@
-// ──────────────────────────────────────────────
 // UiStyleEditorCard: the floating editor for one picked interface region or block.
 // Edits preview live and only persist on Save (like TrackerCardColorSettings).
 // Desktop: a draggable card placed beside the region. Phone: a sheet docked at the
 // bottom, or at the top when the edited part sits in the lower half.
-// ──────────────────────────────────────────────
 import {
   useEffect,
   useLayoutEffect,
@@ -31,14 +29,15 @@ import {
   type UiStyleTargetId,
 } from "../../lib/ui-style-overrides";
 import { ColorPicker } from "../ui/ColorPicker";
+import { Slider } from "../ui/Slider";
 import { cn } from "../../lib/utils";
+import { showConfirmDialog } from "../../lib/app-dialogs";
 import {
   SETTINGS_BUTTON_CLASS,
   SETTINGS_COMPACT_PRIMARY_BUTTON_CLASS,
   SETTINGS_ICON_BUTTON_CLASS,
 } from "../panels/settings/SettingControls";
 import { UiStylePartSelect } from "../panels/settings/UiStyleSettings";
-import { showConfirmDialog } from "../../lib/app-dialogs";
 
 type ColorKey = "background" | "color" | "borderColor";
 type NumberKey = "borderRadius" | "borderWidth" | "opacity" | "blur" | "fontSize";
@@ -281,8 +280,21 @@ export function UiStyleEditorCard({
     };
   }, [mobile]);
 
+  const closePending = useRef(false);
   const requestClose = async () => {
-    if (dirty && !(await showConfirmDialog({ message: t("settings.appearance.uiStyles.discardConfirm") }))) return;
+    if (closePending.current) return;
+    closePending.current = true;
+    const confirmed =
+      !dirty ||
+      (await showConfirmDialog({
+        title: t("settings.controls.uiElementStyles.label"),
+        message: t("settings.appearance.uiStyles.discardConfirm"),
+        confirmLabel: t("settings.appearance.uiStyles.discard"),
+        cancelLabel: t("settings.appearance.uiStyles.keepEditing"),
+        tone: "destructive",
+      }));
+    closePending.current = false;
+    if (!confirmed || !cardRef.current?.isConnected) return;
     setPreview(null);
     setSelectedTarget(null);
   };
@@ -295,7 +307,7 @@ export function UiStyleEditorCard({
       const origin = event.target as Node | null;
       if (origin !== document.body && !(origin && cardRef.current?.contains(origin))) return;
       event.preventDefault();
-      closeRef.current();
+      void closeRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -532,14 +544,13 @@ export function UiStyleEditorCard({
                 <span className={ROW_LABEL_CLASS} title={label}>
                   {label}
                 </span>
-                <input
-                  type="range"
+                <Slider
                   aria-label={label}
                   min={min}
                   max={max}
                   value={value ?? field.fallback}
-                  onChange={(event) => updateField(field.key, Number(event.target.value))}
-                  className="h-1.5 w-full min-w-0 cursor-pointer accent-[var(--primary)]"
+                  onChange={(next) => updateField(field.key, next)}
+                  className="h-1.5 w-full min-w-0 cursor-pointer"
                 />
                 <span className="justify-self-end font-mono text-[0.5625rem] tabular-nums text-[var(--muted-foreground)]">
                   {valueText}

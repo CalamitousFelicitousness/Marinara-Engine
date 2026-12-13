@@ -1,7 +1,5 @@
-// ──────────────────────────────────────────────
 // Marker Expander — Resolves special marker
 // sections into actual content at assembly time.
-// ──────────────────────────────────────────────
 import type { DB } from "../../db/connection.js";
 import type { CapabilityLorebookContext } from "../capability-packages/capability-lorebook-claims.service.js";
 import { logger } from "../../lib/logger.js";
@@ -23,6 +21,7 @@ import type {
   MacroContext,
   ResolveMacroOptions,
 } from "@marinara-engine/shared";
+import { characterHasLivePools } from "../agents/agent-tracker-context.js";
 import { createCharactersStorage } from "../storage/characters.storage.js";
 import { createAgentsStorage } from "../storage/agents.storage.js";
 import type { SwipeOverride } from "../storage/lorebook-provenance.js";
@@ -68,6 +67,8 @@ export interface MarkerContext {
   sendPersonaPublicFace?: boolean;
   /** Raw personaStats JSON (for rpgStats injection) */
   personaStats?: any;
+  personaPoolsLive?: boolean;
+  liveCharacterPoolKeys?: ReadonlySet<string>;
   chatMessages: ChatMLMessage[];
   /** Optional scan-only messages for lorebook matching. */
   lorebookScanMessages?: ChatMLMessage[];
@@ -217,6 +218,8 @@ export async function expandMarker(
     case "world_info_after":
       return expandLorebook(config, ctx);
     case "chat_history":
+    case "recent_history":
+      // The assembler decides how a preset with Recent History splits the history; on its own, either sends all.
       return expandChatHistory(config, ctx);
     case "chat_summary":
       if (ctx.advancedMemory) return { content: advancedMemoryMarkerContent(config.type, ctx.advancedMemory) };
@@ -244,7 +247,7 @@ export async function expandMarker(
   }
 }
 
-// ── Character ──────────────────────────────────
+// Character
 
 async function expandCharacter(
   config: MarkerConfig,
@@ -257,6 +260,7 @@ async function expandCharacter(
     const row = await charStorage.getById(charId, ctx.chatId);
     if (!row) continue;
     const data = JSON.parse(row.data) as CharacterData;
+    const poolsLive = characterHasLivePools(ctx.liveCharacterPoolKeys, charId, data.name);
     const profile = characterMacroProfileFromData(data);
     const characterMacroContext = macroContextForCharacterProfile(ctx.macroCtx, profile);
 
@@ -291,7 +295,7 @@ async function expandCharacter(
       if (field === "post_history_instructions") continue; // Injected after chat history by the assembler.
       // Skip per-character scenario when a group scenario override is active
       if (field === "scenario" && ctx.groupScenarioOverrideText) continue;
-      const value = cardPromptText(getCharacterField(data, field));
+      const value = cardPromptText(getCharacterField(data, field, poolsLive));
       if (value) {
         const resolved = resolveMacros(
           value,
@@ -315,7 +319,9 @@ async function expandCharacter(
 
     // Auto-include RPG attributes if enabled and not already in fields
     if (!fields.includes("stats") && !fields.includes("rpg_attributes")) {
-      const statsText = formatRpgStatsForPrompt(data.extensions?.rpgStats as RPGStatsConfig | undefined);
+      const statsText = formatRpgStatsForPrompt(data.extensions?.rpgStats as RPGStatsConfig | undefined, {
+        pools: !poolsLive,
+      });
       if (statsText) {
         charParts.push(wrapContent(resolveSanitizedPromptLeaf(statsText, ctx), "rpg_attributes", ctx.wrapFormat, 2));
       }
@@ -375,7 +381,7 @@ export function characterMacroProfileFromData(data: CharacterData): CharacterMac
   };
 }
 
-function getCharacterField(data: CharacterData, field: string): string {
+function getCharacterField(data: CharacterData, field: string, poolsLive = false): string {
   switch (field) {
     case "name":
       return data.name;
@@ -399,13 +405,13 @@ function getCharacterField(data: CharacterData, field: string): string {
     case "appearance":
       return data.extensions?.appearance ?? "";
     case "stats":
-      return formatRpgStatsForPrompt(data.extensions?.rpgStats as RPGStatsConfig | undefined);
+      return formatRpgStatsForPrompt(data.extensions?.rpgStats as RPGStatsConfig | undefined, { pools: !poolsLive });
     default:
       return "";
   }
 }
 
-// ── Persona ────────────────────────────────────
+// Persona
 
 async function expandPersona(
   _config: MarkerConfig,
@@ -431,7 +437,7 @@ async function expandPersona(
   // Include RPG attributes if enabled
   if (ctx.personaStats?.rpgStats?.enabled) {
     const rpg = ctx.personaStats.rpgStats as RPGStatsConfig;
-    const statsText = formatRpgStatsForPrompt(rpg);
+    const statsText = formatRpgStatsForPrompt(rpg, { pools: !ctx.personaPoolsLive });
     if (statsText) {
       parts.push(wrapContent(resolveSanitizedPromptLeaf(statsText, ctx), "rpg_attributes", ctx.wrapFormat, 2));
     }
@@ -480,7 +486,7 @@ function personaCardFieldParts(ctx: MarkerContext, macroOptions?: ResolveMacroOp
   return parts;
 }
 
-// ── Lorebook / World Info ──────────────────────
+// Lorebook / World Info
 
 export async function ensureLorebookScan(ctx: MarkerContext): Promise<LorebookScanResult | null> {
   if (ctx.disableLorebooks === true) {
@@ -597,9 +603,56 @@ async function expandLorebook(config: MarkerConfig, ctx: MarkerContext): Promise
   }
 }
 
-// ── Chat History ───────────────────────────────
+// Chat History
 
-async function expandChatHistory(config: MarkerConfig, ctx: MarkerContext): Promise<ExpandedMarker> {
+/**
+ * Which part of the chat history a history marker sends. A preset with Recent History splits the history: Chat
+ * History sends the older messages ("past") and Recent History the newest `recentMessages` ("recent").
+ */
+export type ChatHistoryPart = { kind: "all" } | { kind: "past" | "recent"; recentMessages: number };
+
+/** History wrapper labels, in the order a split history sends them. */
+const HISTORY_WRAPPERS = {
+  past: { xml: "chat_history", markdown: "## Chat History" },
+  recent: { xml: "recent_history", markdown: "## Recent History" },
+} as const;
+
+/** Wrap one run of history messages; `lastMessage` gives its final message the Last Message wrapper. */
+function wrapHistoryRun(
+  messages: ChatMLMessage[],
+  wrapper: (typeof HISTORY_WRAPPERS)[keyof typeof HISTORY_WRAPPERS],
+  wrapFormat: WrapFormat,
+  lastMessage: boolean,
+): ChatMLMessage[] {
+  if (messages.length === 0 || wrapFormat === "none") return messages;
+  const out = [...messages];
+  const lastMessageIdx = out.length - 1;
+  const historyEnd = lastMessage ? lastMessageIdx : out.length;
+  if (wrapFormat === "xml") {
+    if (historyEnd > 0) {
+      out[0] = { ...out[0]!, content: `<${wrapper.xml}>\n${out[0]!.content}` };
+      out[historyEnd - 1] = { ...out[historyEnd - 1]!, content: `${out[historyEnd - 1]!.content}\n</${wrapper.xml}>` };
+    }
+    if (lastMessage) {
+      out[lastMessageIdx] = {
+        ...out[lastMessageIdx]!,
+        content: `<last_message>\n${out[lastMessageIdx]!.content}\n</last_message>`,
+      };
+    }
+  } else {
+    if (historyEnd > 0) out[0] = { ...out[0]!, content: `${wrapper.markdown}\n${out[0]!.content}` };
+    if (lastMessage) {
+      out[lastMessageIdx] = { ...out[lastMessageIdx]!, content: `## Last Message\n${out[lastMessageIdx]!.content}` };
+    }
+  }
+  return out;
+}
+
+export async function expandChatHistory(
+  config: MarkerConfig,
+  ctx: MarkerContext,
+  part: ChatHistoryPart = { kind: "all" },
+): Promise<ExpandedMarker> {
   const opts = config.chatHistoryOptions ?? {};
   let messages = [...ctx.chatMessages];
 
@@ -608,9 +661,15 @@ async function expandChatHistory(config: MarkerConfig, ctx: MarkerContext): Prom
     messages = messages.filter((m) => m.role !== "system");
   }
 
-  // Limit messages if configured
+  // Limit messages if configured. The limit counts the whole history, before Recent History takes its share.
   if (opts.maxMessages && opts.maxMessages > 0) {
     messages = messages.slice(-opts.maxMessages);
+  }
+
+  // Count from the newest message, so the older part only ever grows at its end and stays a cacheable prefix.
+  if (part.kind !== "all") {
+    const recentStart = Math.max(0, messages.length - Math.max(1, Math.floor(part.recentMessages)));
+    messages = part.kind === "past" ? messages.slice(0, recentStart) : messages.slice(recentStart);
   }
 
   messages = messages.map((message) => {
@@ -621,42 +680,33 @@ async function expandChatHistory(config: MarkerConfig, ctx: MarkerContext): Prom
     };
   });
 
-  // Add chat_history / last_message wrapping based on format
-  if (messages.length > 0 && ctx.wrapFormat !== "none") {
-    // Everything before the final chat turn is "chat history"; the final turn gets
-    // "last_message" wrapping, regardless of whether it is user or assistant.
-    const lastMessageIdx = messages.length - 1;
-    const historyEnd = lastMessageIdx;
-
-    if (ctx.wrapFormat === "xml") {
-      if (historyEnd > 0) {
-        messages[0] = { ...messages[0]!, content: `<chat_history>\n${messages[0]!.content}` };
-        messages[historyEnd - 1] = {
-          ...messages[historyEnd - 1]!,
-          content: `${messages[historyEnd - 1]!.content}\n</chat_history>`,
-        };
-      }
-      messages[lastMessageIdx] = {
-        ...messages[lastMessageIdx]!,
-        content: `<last_message>\n${messages[lastMessageIdx]!.content}\n</last_message>`,
-      };
-    } else if (ctx.wrapFormat === "markdown") {
-      if (historyEnd > 0) {
-        messages[0] = { ...messages[0]!, content: `## Chat History\n${messages[0]!.content}` };
-      }
-      messages[lastMessageIdx] = {
-        ...messages[lastMessageIdx]!,
-        content: `## Last Message\n${messages[lastMessageIdx]!.content}`,
-      };
-    }
+  // Everything before the final chat turn is "chat history"; the final turn gets "last_message" wrapping,
+  // regardless of whether it is user or assistant. A split history wraps each part on its own: the older part
+  // is all chat history, the newest part is recent history ending on the last message.
+  if (part.kind === "past") {
+    messages = wrapHistoryRun(messages, HISTORY_WRAPPERS.past, ctx.wrapFormat, false);
+  } else {
+    messages = wrapHistoryRun(
+      messages,
+      part.kind === "recent" ? HISTORY_WRAPPERS.recent : HISTORY_WRAPPERS.past,
+      ctx.wrapFormat,
+      true,
+    );
   }
 
   // Chat history is special — it returns multiple messages to be inserted directly,
   // not a single content block. The assembler handles this.
-  return { content: "", messages: messages.map((message) => ({ ...message, contextKind: "history" as const })) };
+  return {
+    content: "",
+    messages: messages.map((message) => ({
+      ...message,
+      contextKind: "history" as const,
+      ...(part.kind === "all" ? {} : { historyPart: part.kind }),
+    })),
+  };
 }
 
-// ── Dialogue Examples ──────────────────────────
+// Dialogue Examples
 
 async function expandDialogueExamples(_config: MarkerConfig, ctx: MarkerContext): Promise<ExpandedMarker> {
   const charStorage = createCharactersStorage(ctx.db);
@@ -683,14 +733,14 @@ async function expandDialogueExamples(_config: MarkerConfig, ctx: MarkerContext)
   return { content: parts.join("\n\n") };
 }
 
-// ── Chat Summary ───────────────────────────────
+// Chat Summary
 
 function expandChatSummary(ctx: MarkerContext, macroOptions?: ResolveMacroOptions): ExpandedMarker {
   const summary = resolveChatSummaryMacros(ctx.chatSummary ?? "", ctx.macroCtx, macroOptions, ctx.chatSummaryReaders);
   return { content: sanitizePromptLeaf(summary, ctx.wrapFormat) };
 }
 
-// ── Agent Data ─────────────────────────────────
+// Agent Data
 
 async function expandAgentData(config: MarkerConfig, ctx: MarkerContext): Promise<ExpandedMarker> {
   if (!ctx.enableAgents) return { content: "" };

@@ -1,6 +1,4 @@
-// ──────────────────────────────────────────────
 // Middleware: HTTP Basic Auth + safe-by-default remote lockdown
-// ──────────────────────────────────────────────
 // Set BASIC_AUTH_USER and BASIC_AUTH_PASS to enable HTTP Basic Authentication
 // on every request from non-loopback, non-allowlisted IPs.
 //
@@ -164,7 +162,7 @@ function safeEqual(a: Buffer, b: Buffer): boolean {
   return timingSafeEqual(a, b);
 }
 
-// ── Wrong-password throttle ──
+// Wrong-password throttle
 // Kept apart from the /api rate limits, which skip the page and static files.
 
 /** Different wrong passwords one client address may try in a window before it gets 429. */
@@ -224,13 +222,12 @@ function requestSession(request: FastifyRequest, config: CachedConfig): RemoteSe
   return token && key ? findSession(key, token) : null;
 }
 
-/** Direct HTTPS, or HTTPS as reported by a local proxy. Only ever adds Secure, so a wrong report cannot widen access. */
-function isHttpsRequest(request: FastifyRequest): boolean {
+/** A forwarded HTTPS hop only adds Secure to cookies. It conveys no trust in the client or proxy. */
+export function shouldUseSecureCookies(request: FastifyRequest): boolean {
   if (request.protocol === "https") return true;
-  if (!isForwardedLoopbackRequest(request)) return false;
   const proto = request.headers["x-forwarded-proto"];
-  const value = Array.isArray(proto) ? proto[0] : proto;
-  return value?.split(",")[0]?.trim().toLowerCase() === "https";
+  const values = Array.isArray(proto) ? proto : [proto ?? ""];
+  return values.some((value) => value.split(",").some((hop) => hop.trim().toLowerCase() === "https"));
 }
 
 function startBrowserSession(
@@ -242,7 +239,7 @@ function startBrowserSession(
   const key = sessionLoginKey(config);
   if (!key) return false;
   const token = createSession(key, request.headers["user-agent"], method);
-  const secure = isHttpsRequest(request) ? "; Secure" : "";
+  const secure = shouldUseSecureCookies(request) ? "; Secure" : "";
   reply.header(
     "Set-Cookie",
     `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure}`,
@@ -786,10 +783,6 @@ function isTrustedPeer(request: FastifyRequest): boolean {
   return getRequestAccess(request).trustedPeer;
 }
 
-export function hasBasicAuthConfigured(): boolean {
-  return loadConfig() !== null;
-}
-
 export function isBasicAuthSatisfied(request: FastifyRequest): boolean {
   const policy = getRequestAccess(request);
   if (policy.trustedPeer) return true;
@@ -832,7 +825,7 @@ function redirectToLogin(request: FastifyRequest, reply: FastifyReply) {
   reply.redirect(`/login?next=${encodeURIComponent(safeNextPath(request.url))}`, 302);
 }
 
-// ── Fastify onRequest hook ──
+// Fastify onRequest hook
 
 export async function basicAuthHook(request: FastifyRequest, reply: FastifyReply) {
   // Exempt the health endpoint so external probes still work. Its reply adds
@@ -985,7 +978,7 @@ export function hasBrowserSession(request: FastifyRequest): boolean {
   return config !== null && requestSession(request, config) !== null;
 }
 
-// ── Pairing codes ──
+// Pairing codes
 
 const PAIRING_CODE_LENGTH = 8;
 export const PAIRING_CODE_TTL_MS = 5 * 60_000;
@@ -1024,7 +1017,7 @@ function redeemPairingCode(hash: Buffer, loginKey: string): "ok" | "expired" | "
   return match.expiresAt <= Date.now() ? "expired" : "ok";
 }
 
-// ── Login page ──
+// Login page
 
 type PageError = { field: "password" | "code"; text: string };
 
@@ -1111,7 +1104,7 @@ export async function loginRoutes(app: FastifyInstance) {
       // The hook skips this page, so a Basic header is not compared here: it would never be counted.
       if (!config || isTrustedPeer(request) || requestSession(request, config)) return reply.redirect(next, 302);
       if (!cookieValue(request, PRE_AUTH_COOKIE)) {
-        const secure = isHttpsRequest(request) ? "; Secure" : "";
+        const secure = shouldUseSecureCookies(request) ? "; Secure" : "";
         reply.header(
           "Set-Cookie",
           `${PRE_AUTH_COOKIE}=${randomBytes(16).toString("base64url")}; Path=/login; HttpOnly; SameSite=Lax${secure}`,
@@ -1231,7 +1224,7 @@ export async function loginRoutes(app: FastifyInstance) {
     const config = loadConfig();
     const session = config && requestSession(request, config);
     if (session) endSession(session.id);
-    const secure = isHttpsRequest(request) ? "; Secure" : "";
+    const secure = shouldUseSecureCookies(request) ? "; Secure" : "";
     reply.header("Set-Cookie", `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`);
     return reply.redirect("/login", 303);
   });

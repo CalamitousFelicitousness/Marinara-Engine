@@ -80,6 +80,7 @@ import {
 } from "./shared";
 import { Spinner } from "../../ui/Spinner";
 import { Checkbox } from "../../ui/Checkbox";
+import { FINE_POINTER_QUERY } from "../../../hooks/use-match-media";
 
 export interface CreateConnectionModalProps {
   open: boolean;
@@ -253,7 +254,7 @@ export function CreateConnectionModalContent({
       firstStep.current = false;
       return;
     }
-    const fine = window.matchMedia?.("(pointer: fine)").matches;
+    const fine = window.matchMedia?.(FINE_POINTER_QUERY).matches;
     if (step === 2 && fine && keyRef.current) keyRef.current.focus();
     else if (step !== 3 || !fine) headingRef.current?.focus();
   }, [step, provider, job]);
@@ -300,9 +301,10 @@ export function CreateConnectionModalContent({
   // Adding for Main sets Main on Done, so the box would say the same thing twice.
   const offerMain = !hasMain && !alreadyMain && !modelsFor?.chat && job !== "main";
   // The picker that opened Add waits for its job to be set; Undo restores the job's previous model.
-  const assignJob = (connectionId: string, model: string) => {
+  const assignJob = async (connectionId: string, model: string) => {
     if (!jobFor?.assign) return;
-    jobFor.assign(connectionId);
+    // A failed save (Voice) has shown its error; "now uses" would be wrong. Add still closes: the account is saved (#10474).
+    if ((await jobFor.assign(connectionId)) === false) return;
     toast.success(
       t("connections.picker.nowUses", {
         job: job ? t(jobLabelKey(JOB[job])) : t("connections.picker.model"),
@@ -330,7 +332,7 @@ export function CreateConnectionModalContent({
                   ? "video"
                   : "chat"),
       );
-    if (jobPick) assignJob(jobPick.connectionId, modelName(jobPick.modelId));
+    if (jobPick) await assignJob(jobPick.connectionId, modelName(jobPick.modelId));
     // Added for the Decision job ("Use this key for decisions", a feature with no Decision model): the model that
     // passed its test becomes the Decision model, with Undo, as a pick in "Model for Decision" does.
     const decisionPick = job === "decision" ? picks.find((pick) => pick.kind === "decision") : undefined;
@@ -698,7 +700,7 @@ export function CreateConnectionModalContent({
         if (job === "music")
           return source === "elevenlabs" ? finishAdded(current) : editInstead(current.accountId, current.connectionId);
         if (!forJob?.assign && !newChatMode) return openUseFor(current);
-        assignJob(current.connectionId, selectedMedia.name);
+        await assignJob(current.connectionId, selectedMedia.name);
         await finishAdded(current);
         return;
       }
@@ -874,7 +876,7 @@ export function CreateConnectionModalContent({
   };
 
   // ── Step 1: the service list ──
-  // ── Step 2: access for the chosen service ──
+  // Step 2: access for the chosen service
   // Already connected: the user picks one of those connections or makes a new one before any field shows.
   const failure =
     tested && !tested.success && provider ? failureReason(provider, tested.message ?? "", tested.errorCode) : null;
@@ -883,7 +885,7 @@ export function CreateConnectionModalContent({
   const canContinueAnyway = !!failure && (!requiresAccessKey || !!apiKey.trim()) && (!isLocal || !!baseUrl.trim());
   const resetTest = () => setTested(null);
 
-  // ── Step 3: star models ──
+  // Step 3: star models
   const accountRows = (accountId: string) => allRows.filter((row) => row.accountId === accountId);
   const chat = modelsFor?.chat;
   const targetRows = target ? accountRows(target.accountId) : [];
